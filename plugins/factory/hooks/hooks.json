@@ -24,6 +24,18 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "matcher": "(^|:)(architect|planner|coder|reviewer|security|qa|po)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/usage.sh\" subagent-start",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "matcher": "(^|:)(architect|planner|coder|reviewer|security|qa|po)$",

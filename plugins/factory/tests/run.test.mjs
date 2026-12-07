@@ -13,6 +13,9 @@ const args = process.argv.slice(2);
 const id = process.env.FACTORY_TICKET;
 const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + '\\n');
 log({ id, start: Date.now(), args, cwd: process.cwd(), base: process.env.FACTORY_BASE_REF, local: process.env.FACTORY_LOCAL, session: process.env.FACTORY_SESSION_ID });
+const file0 = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
+const files = process.env['FAKE_FILES_' + id.replace('-', '_')];
+if (files) fs.writeFileSync(file0, fs.readFileSync(file0, 'utf8').replace(/^files_changed:.*$/m, 'files_changed: ' + files));
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP || 0) * 1000);
 const file = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
 const outcome = process.env['FAKE_OUTCOME_' + id.replace('-', '_')] || 'pr-open';
@@ -33,7 +36,7 @@ function run(cmd, args, cwd) {
   return r.stdout.trim();
 }
 
-function project({ testCommand = 'true' } = {}) {
+function project({ testCommand = 'true', extraConfig = {} } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'factory-run-')));
   const home = join(base, 'pilot');
   const bin = join(base, 'bin');
@@ -49,6 +52,7 @@ function project({ testCommand = 'true' } = {}) {
   const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
   Object.assign(config, { git_host: 'github', default_branch: 'main', slot_env: ['PORT={port}', 'DB_PATH=./data/slot-{slot}.db'] });
   config.commands = { install: '', test: testCommand, lint: '', build: '' };
+  Object.assign(config, extraConfig);
   writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config, null, 2));
   copyFileSync(join(plugin, 'templates/session-settings.json'), join(home, 'factory/session-settings.json'));
   copyFileSync(join(plugin, 'templates/ticket.md'), join(home, 'factory/tickets/_TEMPLATE.md'));
@@ -160,6 +164,45 @@ test('parallel keeps tickets that share an expected file apart', () => {
   const start2 = events.find((e) => e.id === 'T-002' && e.start).start;
   const end1 = events.find((e) => e.id === 'T-001' && e.end).end;
   assert.ok(start2 >= end1, 'T-002 starts only after T-001 finished');
+});
+
+test('parallel pauses the later of two running tickets that change the same file', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  ticket(p, 'T-002');
+  const r = factory(p, ['parallel'], { FAKE_SLEEP: '4', FAKE_FILES_T_001: '[src/shared.js]', FAKE_FILES_T_002: '[src/shared.js, src/other.js]' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.equal(field(p, 'T-002', 'status'), 'ready', 'the paused ticket goes back to ready');
+  assert.equal(field(p, 'T-002', 'depends_on'), '[T-001]', 'and waits for the earlier ticket to merge');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-002.md'), 'utf8'), /paused, overlaps T-001 on src\/shared\.js/);
+  assert.ok(!calls(p).some((c) => c.id === 'T-002' && c.end), 'the paused session was stopped before it finished');
+});
+
+test('cleanup tears down the slot and removes worktrees, branches and runtime copies of finished tickets', () => {
+  const p = project({
+    extraConfig: {
+      slot_setup_command: 'echo "setup {slot} {port}" > slot-setup.txt',
+      slot_teardown_command: `echo "teardown {slot} {port}" > "${'$'}TEARDOWN_LOG"`,
+    },
+  });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const worktree = join(p.base, 'factory-worktrees', 'pilot', 'T-001');
+  assert.equal(readFileSync(join(worktree, 'slot-setup.txt'), 'utf8'), 'setup 1 3101\n', 'slot set-up ran with the slot and port');
+  writeFileSync(p.merged, 'https://github.com/acme/pilot/pull/1\n');
+  assert.equal(factory(p, ['status']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  ticket(p, 'T-002', { status: 'done' });
+  copyFileSync(join(p.home, 'factory/tickets/T-002.md'), join(p.home, 'factory/archive/T-002.md'));
+  const teardownLog = join(p.base, 'teardown.txt');
+  const r = factory(p, ['cleanup'], { TEARDOWN_LOG: teardownLog });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(teardownLog, 'utf8'), 'teardown 1 3101\n');
+  assert.equal(existsSync(worktree), false, 'the worktree is removed');
+  assert.equal(spawnSync('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/factory/T-001'], { cwd: p.home }).status, 1, 'the branch is deleted');
+  assert.equal(existsSync(join(p.home, 'factory/tickets/T-002.md')), false, 'the runtime copy of an archived ticket is removed');
+  assert.equal(existsSync(join(p.home, 'factory/archive/T-002.md')), true);
 });
 
 test('a red baseline stops the ticket before any session starts', () => {

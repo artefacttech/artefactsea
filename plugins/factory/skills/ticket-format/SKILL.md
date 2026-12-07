@@ -31,7 +31,7 @@ Each session writes only its own ticket file. Inside a ticket session, the main 
 | Work log, `files_changed` | coder |
 | Gate results, `loop_count` | Main session, from the gate agents' replies |
 | `pr` | `/factory:ticket` |
-| Timestamps | Main session, around each step |
+| Timestamps | `usage.sh` for agent steps; the main session for `rebase` and `pr` |
 | Needs human | Whoever sets status `needs-human` |
 | Usage table, `tokens_total`, `cost_usd` | `usage.sh` only |
 
@@ -85,11 +85,11 @@ Findings:
 
 ## Timestamps
 
-- The main session adds one row per step to the Timestamps table: `| coder | 2026-12-08T10:02:11Z | 2026-12-08T10:09:40Z |`.
-- Take times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
-- Write the start time when the step starts and the end time when it ends.
+- The Timestamps table has one row per step: `| coder | 2026-12-08T10:02:11Z | 2026-12-08T10:09:40Z |`.
+- The usage hook writes the agent rows: the start when an agent launches, the end when it returns. Agents and the main session never write agent rows.
+- The main session writes rows only for its own steps, `rebase` and `pr`, with times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - The row without an end time is the current step. `factory/run.sh status` and the board read it from there.
-- Step names: `architect`, `planner`, `coder`, `reviewer`, `security`, `qa`, `po`, `rebase`, `pr`. Add the round to gate steps: `reviewer r2`.
+- Step names: `architect`, `planner`, `coder`, `reviewer`, `security`, `qa`, `po`, `rebase`, `pr`. Gate rounds follow each other in the table.
 
 ## Knowledge used
 

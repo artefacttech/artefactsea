@@ -179,6 +179,33 @@ test('usage counts each message once, prices it and updates the ticket', () => {
   assert.match(ticket, /^status: running$/m);
 });
 
+const timestampRows = (f) =>
+  readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8')
+    .split('## Timestamps')[1]
+    .split('\n## ')[0]
+    .split('\n')
+    .filter((line) => /^\| [a-z]/.test(line) && !line.startsWith('| step'))
+    .map((line) => line.split('|').map((cell) => cell.trim()).slice(1, 4));
+
+test('usage opens a Timestamps row when an agent starts and closes it when that agent stops', () => {
+  const f = factory();
+  for (const agent of ['reviewer', 'security', 'qa']) {
+    assert.equal(hook(usage, 'subagent-start', { agent_type: `factory:${agent}`, agent_id: agent }, f).status, 0);
+  }
+  assert.equal(hook(usage, 'subagent-start', { agent_type: '', agent_id: 'helper' }, f).status, 0);
+  const file = transcript(f, 'qa.jsonl', [assistant('q1', 'claude-sonnet-5-5', { input_tokens: 1, output_tokens: 1 }, '2026-12-08T10:00:00Z')]);
+  assert.equal(hook(usage, 'subagent', { agent_type: 'factory:qa', agent_id: 'qa', agent_transcript_path: file }, f).status, 0);
+  let rows = timestampRows(f);
+  assert.deepEqual(rows.map((r) => r[0]), ['reviewer', 'security', 'qa'], 'one row per factory agent, none for the helper');
+  assert.deepEqual(rows.map((r) => Boolean(r[2])), [false, false, true], 'only the qa row is closed');
+  assert.match(rows[2][1], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  assert.equal(hook(usage, 'subagent-start', { agent_type: 'factory:qa', agent_id: 'qa2' }, f).status, 0);
+  assert.equal(hook(usage, 'subagent', { agent_type: 'factory:qa', agent_id: 'qa2', agent_transcript_path: file }, f).status, 0);
+  rows = timestampRows(f);
+  assert.equal(rows.length, 4, 'a second round adds a new row');
+  assert.ok(rows.every((r, i) => (i < 2 ? !r[2] : Boolean(r[2]))), 'the second qa stop closes the newer qa row');
+});
+
 test('usage ignores agents that are not factory agents', () => {
   const f = factory();
   const file = transcript(f, 'helper.jsonl', [assistant('m', 'claude-haiku-5-5', { input_tokens: 1, output_tokens: 1 }, '2026-12-08T10:00:00Z')]);

@@ -35,7 +35,7 @@ Run `printenv | grep ^FACTORY_`.
 
 - Before each step, read `status` in `T`. Stop when it is `needs-human`. The usage hook sets it when the ticket reaches its budget.
 - When the session budget is too low for the next step, set `needs-human` with the reason "budget reached", name the next step, and stop.
-- Before you launch an agent, add a Timestamps row with the step name and the start time from `date -u +%Y-%m-%dT%H:%M:%SZ`. Write the end time when the agent returns.
+- The usage hook writes a Timestamps row for every agent: the start time when the agent launches and the end time when it returns. Do not write agent rows yourself. Add rows only for your own steps, `rebase` and `pr`, with times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - Launch agents with the Agent tool by their plugin names: `factory:architect`, `factory:planner`, `factory:coder`, `factory:reviewer`, `factory:security`, `factory:qa`, `factory:po`.
 - Every agent prompt names the ticket id, the absolute path of `T`, the absolute path of `W`, and the task. Gate prompts also name the round number and the absolute path of `D(N)`.
 - Launch only factory agents. Wait for each reply before the next step. Only the three gate checks run together.

@@ -51,6 +51,7 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 ## Isolation
 
 - Each running ticket gets a slot from 1 to 3, with its own worktree, port and env file.
+- `slot_setup_command` and `slot_teardown_command` in `factory/config.json` create and drop a slot's database when tests need a database server.
 - Slot ports start at {{BASE_PORT}}.
 - Slot env file `{{ENV_FILE}}`: {{SLOT_ENV}}.
 - Tests: {{TEST_ISOLATION}}.

@@ -21,8 +21,17 @@ function quit(message) {
 if (!home) quit('FACTORY_HOME is not set, so usage was not saved.');
 
 const agentType = String(input.agent_type ?? '').split(':').pop();
-if (mode === 'subagent' && !FACTORY_AGENTS.has(agentType)) quit();
-const agent = mode === 'subagent' ? agentType : 'main';
+const forSubagent = mode === 'subagent' || mode === 'subagent-start';
+if (forSubagent && !FACTORY_AGENTS.has(agentType)) quit();
+const agent = forSubagent ? agentType : 'main';
+const now = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+// SubagentStart: open the agent's Timestamps row. SubagentStop closes it in updateTicket.
+if (mode === 'subagent-start') {
+  const file = `${home}/factory/tickets/${ticket}.md`;
+  if (existsSync(file)) withLock(() => writeAtomic(file, addTimestamp(readFileSync(file, 'utf8'), agent, now())));
+  process.exit(0);
+}
 const agentId = mode === 'subagent' ? String(input.agent_id ?? 'unknown') : 'main';
 const sessionId = String(input.session_id ?? process.env.FACTORY_SESSION_ID ?? 'unknown');
 const transcript = mode === 'subagent' ? input.agent_transcript_path : input.transcript_path;
@@ -141,6 +150,33 @@ function setSection(text, name, body) {
   return text.slice(0, after) + body + '\n' + (next < 0 ? '' : text.slice(next));
 }
 
+function addTimestamp(text, step, start) {
+  const heading = '\n## Timestamps\n';
+  const at = text.indexOf(heading);
+  if (at < 0) return `${text.trimEnd()}\n${heading}| step | start | end |\n|---|---|---|\n| ${step} | ${start} | |\n`;
+  const after = at + heading.length;
+  const next = text.indexOf('\n## ', after);
+  const end = next < 0 ? text.length : next;
+  const body = text.slice(after, end).replace(/\s+$/, '');
+  return `${text.slice(0, after)}${body}\n| ${step} | ${start} | |\n${text.slice(end)}`;
+}
+
+function closeTimestamp(text, step, finish) {
+  const lines = text.split('\n');
+  const start = lines.indexOf('## Timestamps');
+  if (start < 0) return text;
+  let stop = lines.findIndex((line, i) => i > start && line.startsWith('## '));
+  if (stop < 0) stop = lines.length;
+  for (let i = stop - 1; i > start; i--) {
+    const open = /^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*\|\s*$/.exec(lines[i]);
+    if (open && open[1] === step) {
+      lines[i] = `| ${step} | ${open[2]} | ${finish} |`;
+      return lines.join('\n');
+    }
+  }
+  return text;
+}
+
 function updateTicket(rows) {
   const file = `${home}/factory/tickets/${ticket}.md`;
   if (!existsSync(file)) return false;
@@ -164,6 +200,7 @@ function updateTicket(rows) {
   ].join('\n');
 
   let text = readFileSync(file, 'utf8');
+  if (mode === 'subagent') text = closeTimestamp(text, agent, now());
   text = setField(text, 'tokens_total', tokens);
   text = setField(text, 'cost_usd', total.toFixed(4));
   text = setSection(text, 'Usage', table);

@@ -108,3 +108,9 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | /factory:init | Runs anywhere | Interactive session only | Headless sessions cannot approve writes under `.claude/` |
 | Vendor mode | Relative marketplace path | Relative path written by hand | `claude plugin marketplace add` stores an absolute path |
 | ticket-splitting source | `to-issues` | `to-tickets` | Upstream merged `to-issues` into `to-tickets` |
+| Timestamps | Each agent records its start and end | `usage.sh` writes agent rows on SubagentStart and SubagentStop; the main session writes only `rebase` and `pr` | A budget stop left T-001 without gate end times and a po row |
+| Slot databases | Create and remove a database per slot | `slot_setup_command` and `slot_teardown_command` in `factory/config.json`, with `{slot}` and `{port}` | One mechanism for any database; file databases inside the worktree need neither |
+| CodeGraph tools in agents | Tool names | `mcp__codegraph__*` | One rule covers all 8 tools and survives renames between versions |
+| Secret files | `.env*` denied except the worktree's own env file | That env file is denied too | Agents never need it; tests load it through the test command |
+| /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
+| Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |

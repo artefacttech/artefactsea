@@ -220,6 +220,8 @@ function syncMerges() {
   return merged;
 }
 
+const fillSlot = (text, slot, port) => String(text).replaceAll('{slot}', slot).replaceAll('{port}', port);
+
 // B8 steps 1 and 2: create the worktree, give it a slot, install, index, and check the baseline.
 function prepare(ticket, slot, local) {
   const dir = join(WORKTREES, ticket.id);
@@ -233,11 +235,15 @@ function prepare(ticket, slot, local) {
     if (!r.ok) return needsHuman(ticket, `worktree set-up failed: ${tail(r, 5)}`), null;
   }
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
-  const lines = (config.slot_env ?? []).map((line) => line.replaceAll('{slot}', slot).replaceAll('{port}', port));
+  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (fresh && config.commands?.install) {
     const r = shell(config.commands.install, dir);
     if (!r.ok) return needsHuman(ticket, `install failed in ${dir}:\n${tail(r)}`), null;
+  }
+  if (fresh && config.slot_setup_command) {
+    const r = shell(fillSlot(config.slot_setup_command, slot, port), dir);
+    if (!r.ok) return needsHuman(ticket, `slot set-up failed for slot ${slot}:\n${tail(r)}`), null;
   }
   if (config.codegraph) {
     const command = fresh ? config.codegraph_index_command : config.codegraph_update_command;
@@ -557,6 +563,11 @@ function cleanup() {
       say(`${t.id}: removed the runtime copy, the archive holds the ticket`);
     }
     const dir = join(WORKTREES, t.id);
+    const slot = /slot-(\d+)/.exec(t.database ?? '')?.[1];
+    if (existsSync(dir) && config.slot_teardown_command && slot) {
+      const r = shell(fillSlot(config.slot_teardown_command, slot, t.port ?? ''), dir);
+      say(r.ok ? `${t.id}: slot ${slot} torn down` : `${t.id}: slot ${slot} teardown failed: ${tail(r, 3)}`);
+    }
     if (existsSync(dir)) {
       const r = git(['worktree', 'remove', '--force', dir]);
       say(r.ok ? `${t.id}: removed ${dir}` : `${t.id}: could not remove ${dir}: ${r.err}`);
