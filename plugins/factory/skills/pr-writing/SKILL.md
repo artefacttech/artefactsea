@@ -1,9 +1,150 @@
 ---
 name: pr-writing
-description: Writes the PR title and description for a factory ticket from its criteria, plan, work log and gate results. Use when a ticket passes the QC gate.
+description: Opens the pull request for a factory ticket that passed the QC gate. Verifies the tests, writes the PR title and description from the ticket's acceptance criteria, plan, work log and gate results, pushes branch factory/<id> and runs gh pr create, or writes factory/logs/<id>-pr.md in local mode. Returns the PR link. Use after a full gate pass and the rebase. Never merges.
 user-invocable: false
 ---
 
-# Pr Writing
+# PR writing
 
-Stub. FACTORY_BUILD.md B6.1 defines this skill.
+Verify the tests. Write the PR from the ticket. Push the ticket branch. Open the PR. Return the link. A person reviews and merges. The factory never merges.
+
+## Inputs
+
+- The ticket file `$FACTORY_HOME/factory/tickets/<id>.md`.
+- The checkout on branch `factory/<id>`, after the rebase in `/factory:ticket`.
+- The `repo-conventions` skill: default branch, test command, commit and PR title rules.
+
+## Step 1: Check the preconditions
+
+Stop and report to the caller when any check fails.
+
+1. The latest round in "Gate results" shows `reviewer: PASS`, `security: PASS`, `qa: PASS` and `po: ACCEPT`.
+2. `git rev-parse --abbrev-ref HEAD` prints `factory/<id>`.
+3. `git status --porcelain` prints nothing. Uncommitted changes never enter a PR unseen. Report the listed files.
+4. `git log --oneline <base>..HEAD` lists at least one commit. `<base>` is `origin/<default-branch>`, or `<default-branch>` when the repository has no remote. Keep this commit list for Step 3.
+
+## Step 2: Verify the tests
+
+Run the full test command from `repo-conventions` on this tree. A green run earlier in the session proves only the tree it ran on.
+
+When tests fail, stop. Push nothing. Report:
+
+```
+Tests failing (<N> failures). Must fix before the PR:
+<failing test names and their first error lines>
+```
+
+## Step 3: Write the title and the description
+
+**Title:** `<id>: <ticket title>`. When `repo-conventions` sets a PR title format, use it and keep the ticket id. Keep the title under 72 characters.
+
+**Description:** fill this template with facts from the ticket.
+
+```markdown
+## Summary
+<1 to 3 sentences from the Request: what changes for the user>
+
+Ticket <id>, <line> line. Opened by the factory. A person reviews and merges.
+
+## Acceptance criteria
+- [x] AC1: <criterion>. Evidence: <test name or file:line>
+- [x] AC2: <criterion>. Evidence: <test name or file:line>
+
+## Changes
+- <one line per plan step or commit: what changed and in which files>
+
+## Design
+<the Architecture note decision in 1 or 2 sentences>
+
+## Tests
+- `<test command>`: <N> passed, 0 failed
+- Added: <test names>
+
+## QC gate
+- Rounds: <N>. Final: reviewer PASS, security PASS, qa PASS, po ACCEPT.
+- Open minor findings: <finding lines, or none>
+- Declined findings: <finding and reason from the Work log, or none>
+
+## Knowledge used
+- <lines copied from the ticket>
+```
+
+| Section | Taken from |
+|---|---|
+| Summary | Request, `title`, `line` |
+| Acceptance criteria | Acceptance criteria, the po verdict and the qa criteria-to-test map in the last round |
+| Changes | Plan steps, `files_changed`, the commit list from Step 1 |
+| Design | Architecture note. Leave the section out when the note is empty. |
+| Tests | Work log test results and the Step 2 run |
+| QC gate | Gate results, `loop_count`, the `declined` lines in the Work log |
+| Knowledge used | Knowledge used |
+
+Rules:
+
+- Copy facts. Make no claim the ticket or the test run does not support.
+- Leave out empty sections.
+- Leave out absolute local paths, `FACTORY_HOME`, ports, database names and secrets. The ticket file is not in git, so do not link to it.
+- The repository can have a PR template: `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md` or `docs/pull_request_template.md`. When one exists, put the facts under its headings. Add the sections it lacks at the end.
+
+## Step 4: Publish
+
+Read `local_mode` in the ticket frontmatter.
+
+### Normal mode (`local_mode: false`)
+
+1. Write the description to `$FACTORY_HOME/factory/logs/<id>-pr-body.md`.
+2. Check for an open PR: `gh pr view factory/<id> --json url`. When one exists, push in item 3, skip item 4, and return its URL. Never open a second PR for one branch.
+3. Push only the ticket branch: `git push -u origin factory/<id>`.
+4. Open the PR:
+   ```bash
+   gh pr create --base <default-branch> --head factory/<id> --title "<title>" --body-file "$FACTORY_HOME/factory/logs/<id>-pr-body.md"
+   ```
+5. `gh pr create` prints the PR URL. That URL is the PR link.
+
+A rejected push means the remote branch moved. Stop and report it. Never force-push.
+
+### Local mode (`local_mode: true`)
+
+1. Push nothing. Run no `gh` command.
+2. Write `$FACTORY_HOME/factory/logs/<id>-pr.md`: the title as `# <title>` on line 1, a blank line, then the description.
+3. The PR link is `local: factory/logs/<id>-pr.md`.
+
+## Step 5: Return the link
+
+Return three lines to the caller:
+
+```
+PR: <link>
+Title: <title>
+Tests: <test command>, <N> passed, 0 failed
+```
+
+`/factory:ticket` records the link in `pr` and sets `status: pr-open`. This skill writes neither field.
+
+## Never
+
+- Never merge. No `gh pr merge`, no `git merge`.
+- Never push the default branch or any branch other than `factory/<id>`.
+- Never force-push.
+- Never delete a branch. Never remove or prune the worktree. `factory/run.sh cleanup` owns cleanup after `/factory:retro`.
+- Never post comments or reviews on the PR.
+
+## Common rationalizations
+
+| Excuse | Reality |
+|---|---|
+| "Tests passed earlier this session" | Run the suite on the tree you push. A green run proves only the tree it ran on. |
+| "They obviously want it merged" | A person merges. The factory opens the PR and stops. |
+| "The push was rejected, so a force-push fixes it" | The remote moved. Stop and report. |
+| "The PR is open, so the worktree is clutter" | Review fixes happen in that worktree. `factory/run.sh cleanup` removes it after the merge. |
+| "The base branch is obviously main" | Take the default branch from `repo-conventions`. |
+| "The description can say the edge cases work" | Write only what a test, a gate verdict or the Work log shows. |
+
+## Provenance
+
+- Source repository: https://github.com/obra/superpowers
+- Source path: `skills/finishing-a-development-branch/SKILL.md`
+- Commit: `22f0b463e7a5e579904dd6211a520321035526f7` (default branch `main`)
+- Licence: MIT, Copyright (c) 2025 Jesse Vincent. Text in `licenses/obra-superpowers-LICENSE`.
+- Date copied: 2026-12-08
+- Changes: Kept the method: verify the tests, stop on red, push the branch, open the PR with the forge CLI, follow the repository's PR template, report the URL. Removed the merge, keep-as-is and discard options, the options menu, the environment detection, the question about the base branch, the announcement, and every worktree and branch cleanup step (`git checkout`, `git pull`, `git merge`, `git branch -d/-D`, `git worktree remove`, `git worktree prune`). Added the gate-pass precondition, the PR title and description template filled from the ticket's criteria, plan, work log and gate results, the check for an existing PR, local mode with `factory/logs/<id>-pr.md`, and the rule that `/factory:ticket` records `pr` and `status`. The default branch comes from `repo-conventions`. Rationalizations rewritten for the factory. Rewritten in short declarative sentences.

@@ -1,0 +1,207 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+
+const plugin = join(import.meta.dirname, '..');
+
+const FAKE_CLAUDE = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const id = process.env.FACTORY_TICKET;
+const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + '\\n');
+log({ id, start: Date.now(), args, cwd: process.cwd(), base: process.env.FACTORY_BASE_REF, local: process.env.FACTORY_LOCAL, session: process.env.FACTORY_SESSION_ID });
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP || 0) * 1000);
+const file = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
+const outcome = process.env['FAKE_OUTCOME_' + id.replace('-', '_')] || 'pr-open';
+let text = fs.readFileSync(file, 'utf8').replace(/^status:.*$/m, 'status: ' + outcome);
+if (outcome === 'pr-open') text = text.replace(/^pr:.*$/m, 'pr: https://github.com/acme/pilot/pull/' + Number(id.slice(2)));
+fs.writeFileSync(file, text);
+log({ id, end: Date.now() });
+console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: args[args.indexOf('--session-id') + 1], total_cost_usd: 0.25 }));
+`;
+
+const FAKE_GH = `#!/bin/sh
+if grep -qx "$3" "$FAKE_MERGED" 2>/dev/null; then echo '{"state":"MERGED"}'; else echo '{"state":"OPEN"}'; fi
+`;
+
+function run(cmd, args, cwd) {
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+  assert.equal(r.status, 0, `${cmd} ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+function project({ testCommand = 'true' } = {}) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'factory-run-')));
+  const home = join(base, 'pilot');
+  const bin = join(base, 'bin');
+  run('git', ['init', '-q', '--bare', '-b', 'main', join(base, 'origin.git')], base);
+  run('git', ['clone', '-q', join(base, 'origin.git'), home], base);
+  run('git', ['config', 'user.email', 'factory@example.com'], home);
+  run('git', ['config', 'user.name', 'factory test'], home);
+  writeFileSync(join(home, 'README.md'), 'pilot\n');
+  writeFileSync(join(home, '.gitignore'), 'factory/tickets/T-*.md\nfactory/logs/\n.env\n');
+  mkdirSync(join(home, 'factory/tickets'), { recursive: true });
+  mkdirSync(join(home, 'factory/memory'), { recursive: true });
+  mkdirSync(join(home, 'factory/archive'), { recursive: true });
+  const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
+  Object.assign(config, { git_host: 'github', default_branch: 'main', slot_env: ['PORT={port}', 'DB_PATH=./data/slot-{slot}.db'] });
+  config.commands = { install: '', test: testCommand, lint: '', build: '' };
+  writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config, null, 2));
+  copyFileSync(join(plugin, 'templates/session-settings.json'), join(home, 'factory/session-settings.json'));
+  copyFileSync(join(plugin, 'templates/ticket.md'), join(home, 'factory/tickets/_TEMPLATE.md'));
+  writeFileSync(join(home, 'factory/memory/INDEX.md'), '');
+  writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  chmodSync(join(home, 'factory/run.sh'), 0o755);
+  run('git', ['add', '-A'], home);
+  run('git', ['commit', '-q', '-m', 'baseline'], home);
+  run('git', ['push', '-q', 'origin', 'main'], home);
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'claude'), FAKE_CLAUDE);
+  writeFileSync(join(bin, 'gh'), FAKE_GH);
+  chmodSync(join(bin, 'claude'), 0o755);
+  chmodSync(join(bin, 'gh'), 0o755);
+  return { base, home, bin, log: join(base, 'calls.jsonl'), merged: join(base, 'merged.txt') };
+}
+
+function ticket(p, id, fields = {}) {
+  const values = { title: `ticket ${id}`, line: 'small', status: 'ready', depends_on: '[]', files_expected: '[]', budget_usd: '1.00', ...fields };
+  let text = readFileSync(join(plugin, 'templates/ticket.md'), 'utf8').replace('id: T-000', `id: ${id}`);
+  for (const [key, value] of Object.entries(values)) text = text.replace(new RegExp(`^${key}:.*$`, 'm'), `${key}: ${value}`);
+  writeFileSync(join(p.home, 'factory/tickets', `${id}.md`), text);
+}
+
+function factory(p, args, env = {}) {
+  return spawnSync(join(p.home, 'factory/run.sh'), args, {
+    cwd: p.home,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${p.bin}:${process.env.PATH}`, FAKE_LOG: p.log, FAKE_MERGED: p.merged, FACTORY_WATCH_SECONDS: '1', ...env },
+  });
+}
+
+const field = (p, id, key) => readFileSync(join(p.home, 'factory/tickets', `${id}.md`), 'utf8').match(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm'))?.[1];
+const calls = (p) => (existsSync(p.log) ? readFileSync(p.log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+
+test('sequential runs a ready ticket in its own worktree with the factory flags, and holds back its dependent', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  ticket(p, 'T-002', { depends_on: '[T-001]' });
+  const r = factory(p, ['sequential']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.equal(field(p, 'T-002', 'status'), 'ready', 'the dependent waits for the merge of T-001');
+  const [first] = calls(p).filter((c) => c.start);
+  assert.equal(first.cwd, join(p.base, 'factory-worktrees', 'T-001'));
+  assert.equal(first.base, 'origin/main');
+  for (const flag of ['--setting-sources', 'project,local', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--max-budget-usd', '1.00']) assert.ok(first.args.includes(flag), flag);
+  assert.equal(first.args[first.args.indexOf('-p') + 1], '/factory:ticket T-001');
+  assert.equal(run('git', ['branch', '--show-current'], first.cwd), 'factory/T-001');
+  assert.equal(readFileSync(join(first.cwd, '.env'), 'utf8'), 'PORT=3101\nDB_PATH=./data/slot-1.db\n');
+  assert.equal(field(p, 'T-001', 'worktree'), first.cwd);
+  const settings = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8'));
+  assert.ok(settings.permissions.allow.includes(`Edit(/${p.home}/factory/tickets/T-001.md)`));
+  assert.ok(settings.permissions.deny.includes(`Edit(/${first.cwd}/.claude/**)`));
+  assert.ok(settings.permissions.deny.includes(`Edit(/${p.home}/factory/memory/**)`));
+  assert.ok(!settings.permissions.deny.includes('Bash(git push *)'), 'push is allowed outside local mode');
+  const result = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.results.jsonl'), 'utf8'));
+  assert.equal(result.session_id, first.session);
+  const board = readFileSync(join(p.home, 'factory/BOARD.md'), 'utf8');
+  assert.match(board, /## Awaiting Merge \(1\)\n\n[^]*\[\[T-001\]\]/);
+  assert.match(board, /## To Do \(1\)\n\n[^]*\[\[T-002\]\]/);
+});
+
+test('local mode denies push and PR creation in the session settings', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential', '--local']).status, 0);
+  const settings = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8'));
+  assert.ok(settings.permissions.deny.includes('Bash(git push *)'));
+  assert.ok(settings.permissions.deny.includes('Bash(gh pr create *)'));
+  assert.equal(field(p, 'T-001', 'local_mode'), 'true');
+  assert.equal(calls(p)[0].local, '1');
+});
+
+test('a merge marks the ticket merged, makes open PRs stale, and releases the dependent', () => {
+  const p = project();
+  ticket(p, 'T-001', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/1' });
+  ticket(p, 'T-002', { depends_on: '[T-001]' });
+  ticket(p, 'T-003', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/3' });
+  writeFileSync(p.merged, 'https://github.com/acme/pilot/pull/1\n');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.deepEqual(calls(p).filter((c) => c.start).map((c) => c.id).sort(), ['T-002', 'T-003'], 'the dependent and the stale ticket both run');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-003.md'), 'utf8'), /stale after T-001 merged/);
+});
+
+test('parallel runs three tickets at once and starts the fourth when a slot frees', () => {
+  const p = project();
+  for (const id of ['T-001', 'T-002', 'T-003', 'T-004']) ticket(p, id);
+  const r = factory(p, ['parallel'], { FAKE_SLEEP: '2' });
+  assert.equal(r.status, 0, r.stderr);
+  const events = calls(p);
+  const starts = Object.fromEntries(events.filter((e) => e.start).map((e) => [e.id, e.start]));
+  const ends = Object.fromEntries(events.filter((e) => e.end).map((e) => [e.id, e.end]));
+  const firstThree = ['T-001', 'T-002', 'T-003'];
+  assert.ok(Math.max(...firstThree.map((id) => starts[id])) < Math.min(...firstThree.map((id) => ends[id])), 'three sessions overlap in time');
+  assert.ok(starts['T-004'] >= Math.min(...firstThree.map((id) => ends[id])), 'the fourth waits for a free slot');
+  const ports = new Set(firstThree.map((id) => field(p, id, 'port')));
+  assert.deepEqual([...ports].sort(), ['3101', '3102', '3103']);
+  for (const id of [...firstThree, 'T-004']) assert.equal(field(p, id, 'status'), 'pr-open');
+});
+
+test('parallel keeps tickets that share an expected file apart', () => {
+  const p = project();
+  ticket(p, 'T-001', { files_expected: '[src/routes.js]' });
+  ticket(p, 'T-002', { files_expected: '[src/routes.js, src/app.js]' });
+  assert.equal(factory(p, ['parallel'], { FAKE_SLEEP: '1' }).status, 0);
+  const events = calls(p);
+  const start2 = events.find((e) => e.id === 'T-002' && e.start).start;
+  const end1 = events.find((e) => e.id === 'T-001' && e.end).end;
+  assert.ok(start2 >= end1, 'T-002 starts only after T-001 finished');
+});
+
+test('a red baseline stops the ticket before any session starts', () => {
+  const p = project({ testCommand: 'echo "2 failing"; exit 1' });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /## Needs human\nred baseline[^]*2 failing/);
+  assert.equal(calls(p).length, 0);
+});
+
+test('a session that ends mid-line leaves the ticket with needs-human', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential'], { FAKE_OUTCOME_T_001: 'qc-gate' }).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /the session ended with status qc-gate/);
+});
+
+test('memcheck passes on linked notes and fails on a broken link or a missing index line', () => {
+  const p = project();
+  ticket(p, 'T-001', { status: 'done' });
+  writeFileSync(join(p.home, 'factory/memory/currency.md'), '---\ntype: memory\n---\n# Currency\n\n- Round IDR half up. Learned in [[T-001]].\n');
+  writeFileSync(join(p.home, 'factory/memory/INDEX.md'), '- [[currency]]: rounding rules\n');
+  assert.equal(factory(p, ['memcheck']).status, 0);
+  writeFileSync(join(p.home, 'factory/memory/testing.md'), '# Testing\n\n- See [[missing-note]].\n');
+  const r = factory(p, ['memcheck']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /links \[\[missing-note\]\]/);
+  assert.match(r.stderr, /testing\.md is missing from INDEX\.md/);
+});
+
+test('report groups usage per ticket and agent and compares with the reported session cost', () => {
+  const p = project();
+  ticket(p, 'T-001', { line: 'bug' });
+  mkdirSync(join(p.home, 'factory/logs'), { recursive: true });
+  const header = 'ticket_id,session_id,agent,model,input,output,cache_read,cache_create,started,finished,agent_id,cache_create_1h,cost_usd';
+  writeFileSync(join(p.home, 'factory/usage.csv'), `${header}\nT-001,s1,coder,claude-opus-5-5,10,100,1000,0,a,b,c1,0,0.150000\nT-001,s1,main,claude-sonnet-5-5,10,10,100,0,a,b,main,0,0.050000\n`);
+  writeFileSync(join(p.home, 'factory/logs/T-001.results.jsonl'), JSON.stringify({ ticket_id: 'T-001', session_id: 's1', total_cost_usd: 0.2 }) + '\n');
+  const r = factory(p, ['report']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Per agent\n[^]*coder[^]*0\.1500/);
+  assert.match(r.stdout, /Per line\n[^]*bug[^]*0\.2000/);
+  assert.match(r.stdout, /T-001\s+s1\s+0\.2000\s+0\.2000\s+0\.0%/);
+});

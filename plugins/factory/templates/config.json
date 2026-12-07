@@ -19,5 +19,8 @@
   },
   "env_file": ".env",
   "slot_env": ["PORT={port}"],
-  "codegraph": false
+  "main_model": "claude-sonnet-5-5",
+  "codegraph": false,
+  "codegraph_index_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 init --yes",
+  "codegraph_update_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 sync --quiet"
 }

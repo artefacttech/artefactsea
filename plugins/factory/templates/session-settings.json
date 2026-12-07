@@ -1,6 +1,7 @@
 {
   "permissions": {
     "allow": [
+      "Bash(printenv *)",
       "Read(/{{WORKTREE}}/**)",
       "Edit(/{{WORKTREE}}/**)",
       "Read(/{{FACTORY_HOME}}/factory/tickets/{{TICKET}}.md)",
