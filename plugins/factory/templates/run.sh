@@ -261,8 +261,16 @@ function sessionSettings(ticket, dir, local) {
     for (const root of new Set([dir, HOME])) deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
   }
   if (local) deny.push(...(template.local_mode?.deny ?? []));
+  // Headless sessions ignore a project's allow rules until someone accepts the folder's trust prompt.
+  // Settings passed with --settings apply regardless, so the project's rules travel with the session.
+  const projectFile = join(dir, '.claude', 'settings.json');
+  if (existsSync(projectFile)) {
+    const project = JSON.parse(readFileSync(projectFile, 'utf8')).permissions ?? {};
+    allow.push(...(project.allow ?? []));
+    deny.push(...(project.deny ?? []));
+  }
   const file = join(LOGS, `${ticket.id}.settings.json`);
-  writeFileSync(file, JSON.stringify({ permissions: { allow, deny } }, null, 2) + '\n');
+  writeFileSync(file, JSON.stringify({ permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } }, null, 2) + '\n');
   return file;
 }
 
