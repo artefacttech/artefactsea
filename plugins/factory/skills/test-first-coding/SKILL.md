@@ -208,7 +208,7 @@ After each commit:
 
 - Run `git log -1 --oneline` to confirm the commit exists. The guard may have blocked it.
 - Append one line to the Work log: `- <short hash> <subject>: <test command> <N> passed, <M> failed`.
-- Set `files_changed` to the output of `git diff --name-only <default_branch>...HEAD`, in flow style. `default_branch` is in `config.json`. The dispatcher compares `files_changed` across running tickets to find overlap, so keep it current.
+- Set `files_changed` to the output of `git diff --name-only <base ref>...HEAD`, in flow style. The base ref is the value of `FACTORY_BASE_REF` (`printenv FACTORY_BASE_REF`). The dispatcher compares `files_changed` across running tickets to find overlap, so keep it current.
 
 ## Bug line
 

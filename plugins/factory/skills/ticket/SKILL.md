@@ -19,6 +19,7 @@ Run `printenv | grep ^FACTORY_`.
   - `W` is `$FACTORY_WORKTREE`, your working directory, on branch `factory/<id>`.
   - `D(N)` is the diff file `$FACTORY_HOME/factory/logs/<id>-round<N>.diff`.
 - Give every agent absolute paths. Agents cannot expand variables.
+- Write the values `printenv` showed into every command. Never write `$FACTORY_HOME` or another variable in a command: permission rules match the literal text, and a command with a variable is denied. Below, `$NAME` means "the value of NAME".
 
 ## 2. Start
 

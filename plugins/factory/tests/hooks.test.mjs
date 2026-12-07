@@ -186,6 +186,20 @@ test('usage ignores agents that are not factory agents', () => {
   assert.equal(existsSync(join(f.home, 'factory/usage.csv')), false);
 });
 
+test('usage at the end of the main session counts a subagent that never reported, once', () => {
+  const f = factory();
+  const main = transcript(f, 'session-1.jsonl', [assistant('m1', 'claude-sonnet-5-5', { input_tokens: 10, output_tokens: 10 }, '2026-12-08T10:00:00Z')]);
+  const subagents = join(f.base, 'session-1', 'subagents');
+  mkdirSync(subagents, { recursive: true });
+  writeFileSync(join(subagents, 'agent-killed.jsonl'), JSON.stringify(assistant('k1', 'claude-opus-5-5', { input_tokens: 100, output_tokens: 1000 }, '2026-12-08T10:01:00Z')) + '\n');
+  writeFileSync(join(subagents, 'agent-killed.meta.json'), JSON.stringify({ agentType: 'factory:coder' }));
+  writeFileSync(join(subagents, 'agent-helper.jsonl'), JSON.stringify(assistant('h1', 'claude-haiku-5-5', { input_tokens: 5, output_tokens: 5 }, '2026-12-08T10:02:00Z')) + '\n');
+  writeFileSync(join(subagents, 'agent-helper.meta.json'), JSON.stringify({ agentType: 'claude-code-guide' }));
+  for (let run = 0; run < 2; run++) assert.equal(hook(usage, 'main', { transcript_path: main }, f).status, 0);
+  const rows = readFileSync(join(f.home, 'factory/usage.csv'), 'utf8').trim().split('\n').slice(1);
+  assert.deepEqual(rows.map((r) => r.split(',')[2]).sort(), ['coder', 'main'], 'the killed coder is counted once and the non-factory helper is not');
+});
+
 test('usage stops the ticket when its cost passes the budget', () => {
   const f = factory({ budget: '0.001' });
   const file = transcript(f, 'main.jsonl', [

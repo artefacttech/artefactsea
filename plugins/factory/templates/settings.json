@@ -35,6 +35,7 @@
       "Bash(wc *)",
       "Bash(date *)",
       "Bash(pwd)",
+      "Bash(echo *)",
       "mcp__codegraph__*"
     ],
     "deny": [

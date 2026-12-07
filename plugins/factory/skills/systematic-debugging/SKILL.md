@@ -43,7 +43,7 @@ Do not skip it when the problem looks simple. Simple bugs have root causes too. 
 
 - The failing output: the test command output, the commit guard message or the gate finding.
 - The ticket at `$FACTORY_HOME/factory/tickets/<id>.md`: the Request on the bug line, the Acceptance criteria, Knowledge used. Knowledge used may name a known cause. Read memory only through that section.
-- The branch history: `git log` and `git diff <default_branch>...HEAD`. `default_branch` is in `$FACTORY_HOME/factory/config.json`.
+- The branch history: `git log` and `git diff <base ref>...HEAD`. The base ref is the value of `FACTORY_BASE_REF` (`printenv FACTORY_BASE_REF`).
 - The test command in `config.json` under `commands.test`, and the form that runs one test in `repo-conventions`.
 
 ## The four phases
@@ -65,7 +65,7 @@ Before any fix:
    - Check that it happens every time. When it does not, gather more data. Do not guess.
 
 3. **Check recent changes.**
-   - Read `git diff <default_branch>...HEAD` and `git log` on the ticket branch.
+   - Read `git diff <base ref>...HEAD` and `git log` on the ticket branch.
    - Look for new dependencies and configuration changes.
    - Look for environment differences. Each worktree has its own port and database from its slot.
 

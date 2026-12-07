@@ -21,7 +21,7 @@ Stop and report to the caller when any check fails.
 1. The latest round in "Gate results" shows `reviewer: PASS`, `security: PASS`, `qa: PASS` and `po: ACCEPT`.
 2. `git rev-parse --abbrev-ref HEAD` prints `factory/<id>`.
 3. `git status --porcelain` prints nothing. Uncommitted changes never enter a PR unseen. Report the listed files.
-4. `git log --oneline <base>..HEAD` lists at least one commit. `<base>` is `origin/<default-branch>`, or `<default-branch>` when the repository has no remote. Keep this commit list for Step 3.
+4. `git log --oneline <base>..HEAD` lists at least one commit. `<base>` is the value of `FACTORY_BASE_REF` (`printenv FACTORY_BASE_REF`), the ref the ticket branch started from. Keep this commit list for Step 3.
 
 ## Step 2: Verify the tests
 

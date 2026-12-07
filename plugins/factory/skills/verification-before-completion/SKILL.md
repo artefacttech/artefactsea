@@ -21,7 +21,7 @@ A command you did not run in this step proves nothing about this step.
 ## The commands
 
 - Test, lint and build: `commands.test`, `commands.lint` and `commands.build` in `$FACTORY_HOME/factory/config.json`. The `repo-conventions` skill lists the same commands. Skip a command only when `config.json` leaves it empty, and write `not configured` for it.
-- Changed files: `git diff --name-only <default_branch>...HEAD`, with `default_branch` from `config.json`.
+- Changed files: `git diff --name-only <base ref>...HEAD`. The base ref is the value of `FACTORY_BASE_REF` (`printenv FACTORY_BASE_REF`).
 - Uncommitted work: `git status --short`.
 - The last commit: `git log -1 --oneline`.
 
@@ -129,7 +129,7 @@ Bad:  copy the earlier claim.
 2. Map each acceptance criterion to the test that proves it. A criterion without a test is a gap. Write its test first, with `test-first-coding`.
 3. On the feature line, check each Plan step: done, and its test passes.
 4. Run `git status --short`. Commit or remove leftover changes. Remove diagnostic logging.
-5. Update `files_changed` from `git diff --name-only <default_branch>...HEAD`, in flow style.
+5. Update `files_changed` from `git diff --name-only <base ref>...HEAD`, in flow style.
 6. Append a verification block to the Work log. Take the time from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 
    ```markdown

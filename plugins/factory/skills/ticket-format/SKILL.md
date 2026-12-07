@@ -14,6 +14,7 @@ A ticket is one markdown file with YAML frontmatter. The empty template is `fact
 - A session in a worktree reaches its ticket through the absolute path in `FACTORY_HOME`.
 - Ids are `T-` plus three digits: `T-001`, `T-002`. The next id is one above the highest id in `factory/tickets/` and `factory/archive/`.
 - `/factory:retro` moves a finished ticket to `factory/archive/<id>.md`.
+- In Bash commands, write literal paths and values. Permission rules match the literal command text, so a command that contains `$FACTORY_HOME` or any other variable is denied. Run `printenv | grep ^FACTORY_` to read the values.
 
 ## Writers
 

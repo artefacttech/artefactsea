@@ -1,7 +1,8 @@
 // Factory usage tracking, FACTORY_BUILD.md B4. Runs on SubagentStop ("subagent") and on Stop and SessionEnd ("main").
 // Reads only the usage numbers from the finished agent's transcript. Stores counts, never prompt or code content.
 // Never blocks the session on its own errors. On budget overrun it sets needs-human and asks Claude Code to stop.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 
 const FACTORY_AGENTS = new Set(['architect', 'planner', 'coder', 'reviewer', 'security', 'qa', 'po']);
 const HEADER = ['ticket_id', 'session_id', 'agent', 'model', 'input', 'output', 'cache_read', 'cache_create', 'started', 'finished', 'agent_id', 'cache_create_1h', 'cost_usd'];
@@ -182,32 +183,60 @@ function updateTicket(rows) {
   return overBudget;
 }
 
-const { perModel, started, finished } = sumTranscript(transcript, mode === 'main');
 const prices = loadPrices();
-const newRows = [...perModel].map(([model, c]) => {
-  const usd = cost(prices, model, c);
-  if (usd === null) process.stderr.write(`factory usage (${ticket}): no price for ${model} in factory/prices.json.\n`);
-  return {
-    ticket_id: ticket,
-    session_id: sessionId,
-    agent,
-    model,
-    input: c.input,
-    output: c.output,
-    cache_read: c.cache_read,
-    cache_create: c.cache_5m + c.cache_1h,
-    started: started ?? '',
-    finished: finished ?? '',
-    agent_id: agentId,
-    cache_create_1h: c.cache_1h,
-    cost_usd: usd === null ? '' : usd.toFixed(6),
-  };
-});
+
+function rowsFor(file, rowAgent, rowAgentId, mainOnly) {
+  const { perModel, started, finished } = sumTranscript(file, mainOnly);
+  return [...perModel].map(([model, c]) => {
+    const usd = cost(prices, model, c);
+    if (usd === null) process.stderr.write(`factory usage (${ticket}): no price for ${model} in factory/prices.json.\n`);
+    return {
+      ticket_id: ticket,
+      session_id: sessionId,
+      agent: rowAgent,
+      model,
+      input: c.input,
+      output: c.output,
+      cache_read: c.cache_read,
+      cache_create: c.cache_5m + c.cache_1h,
+      started: started ?? '',
+      finished: finished ?? '',
+      agent_id: rowAgentId,
+      cache_create_1h: c.cache_1h,
+      cost_usd: usd === null ? '' : usd.toFixed(6),
+    };
+  });
+}
+
+// A subagent killed by a budget stop or an interrupt never fires SubagentStop. When the main session ends,
+// count every factory subagent transcript of this session that has no row yet.
+function missedSubagents(recorded) {
+  const dir = join(dirname(transcript), basename(transcript, '.jsonl'), 'subagents');
+  if (!existsSync(dir)) return [];
+  const rows = [];
+  for (const name of readdirSync(dir)) {
+    const match = /^agent-(.+)\.jsonl$/.exec(name);
+    if (!match || recorded.has(match[1])) continue;
+    let type = '';
+    try {
+      type = String(JSON.parse(readFileSync(join(dir, `agent-${match[1]}.meta.json`), 'utf8')).agentType ?? '').split(':').pop();
+    } catch {}
+    if (FACTORY_AGENTS.has(type)) rows.push(...rowsFor(join(dir, name), type, match[1], false));
+  }
+  return rows;
+}
+
+const newRows = rowsFor(transcript, agent, agentId, mode === 'main');
 
 const stop = withLock(() => {
   const csv = `${home}/factory/usage.csv`;
   const sameRun = (r) => r.ticket_id === ticket && r.session_id === sessionId && r.agent_id === agentId;
-  const rows = [...readRows(csv).filter((r) => !sameRun(r)), ...newRows];
+  const kept = readRows(csv).filter((r) => !sameRun(r));
+  if (mode === 'main') {
+    const recorded = new Set(kept.filter((r) => r.session_id === sessionId).map((r) => r.agent_id));
+    newRows.push(...missedSubagents(recorded));
+  }
+  const rows = [...kept, ...newRows];
   writeAtomic(csv, [HEADER.join(','), ...rows.map((r) => HEADER.map((k) => r[k] ?? '').join(','))].join('\n') + '\n');
   return updateTicket(rows);
 });

@@ -13,9 +13,7 @@
       "Read(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
       "Edit(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
       "Bash({{FACTORY_HOME}}/factory/run.sh board)",
-      "Bash(\"$FACTORY_HOME/factory/run.sh\" board)",
-      "Bash({{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}})",
-      "Bash(\"$FACTORY_HOME/factory/integrations/board_sync.sh\" {{TICKET}})"
+      "Bash({{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}})"
     ],
     "deny": [
       "Edit(/{{ROOT}}/.claude/**)",
