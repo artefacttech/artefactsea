@@ -1,0 +1,14 @@
+{
+  "name": "artefactsea",
+  "owner": {
+    "name": "andri"
+  },
+  "description": "Private Claude Code plugins of artefacttech.",
+  "plugins": [
+    {
+      "name": "factory",
+      "source": "./plugins/factory",
+      "description": "Agentic Software Factory: splits requests into tickets, runs each ticket through a production line and a QC gate, and opens a PR for a human to merge."
+    }
+  ]
+}
