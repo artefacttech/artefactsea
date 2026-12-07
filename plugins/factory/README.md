@@ -83,3 +83,28 @@ FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequentia
 - Force pushes are allowed only as `git push --force-with-lease origin factory/*`, so a stale ticket can update its PR after a rebase. Pushes to the default branch and `+refspec` pushes are denied.
 - Plugin agents preload skills by their `factory:` names. A probe on Claude Code 2.1.339 showed that plain names load as well.
 - The usage hook reads the token counts in transcript files, which the Claude Code docs call internal. `factory/run.sh report` compares its totals with the `total_cost_usd` each session reports, so a format change shows up as a difference.
+
+## Differences from FACTORY_BUILD.md
+
+Each one follows the current Claude Code documentation or a fault the proof runs found.
+
+| Area | Guide | This plugin | Why |
+|---|---|---|---|
+| Manifest | `owner` in plugin.json | `author`; `owner` only in marketplace.json | The manifest has no `owner` field |
+| Permissions | One list in `templates/settings.json` | Project rules in `templates/settings.json`, ticket-run rules in `templates/session-settings.json` | "During ticket runs" rules would block `/factory:init --upgrade` and `/factory:retro` |
+| Trust | Not covered | `run.sh` copies the project's rules into each session's `--settings` | Headless sessions in an untrusted folder ignore project allow rules |
+| Force push | All force pushes denied | `git push --force-with-lease origin factory/*` allowed | A stale ticket must update its PR after a rebase |
+| Gate agents | Review the diff | Read `factory/logs/<id>-round<N>.diff` | They have no Bash, so they cannot run `git diff` |
+| qa | "Run the test command" | Bash, limited by `guard.sh` to the test command and read-only commands | Agent tool lists cannot narrow Bash |
+| Project files | B2.2 | Adds `factory/config.json`, `factory/session-settings.json`, `factory/audits/` | Scripts need the commands; B7.6 writes audits |
+| Hooks | `guard.sh`, `usage.sh` | Same entry points, logic in `guard.mjs` and `usage.mjs` | Hook input is JSON; Node is already required |
+| usage.csv | 10 columns | Adds `agent_id`, `cache_create_1h`, `cost_usd` | Reruns replace their row; 1-hour cache writes cost more |
+| Usage source | Transcripts | Transcripts, plus a sweep of killed subagents and a cross-check with `total_cost_usd` | The transcript format is undocumented; a budget stop kills subagents before they report |
+| Worktrees | `../factory-worktrees/<id>` | `../factory-worktrees/<repository>/<id>` | Projects in the same parent folder collided on T-001 |
+| Sequential runs | Main checkout | A worktree, one ticket at a time | `git add -A` would commit factory state into the ticket |
+| Retro | Main checkout | Its own worktree | The main checkout keeps its runtime files |
+| Commands in skills | Variables | Literal values | Permission rules match the literal text; `$VAR` commands are denied |
+| Main session model | Not set | `claude-sonnet-5-5` | It coordinates; the agents do the work |
+| /factory:init | Runs anywhere | Interactive session only | Headless sessions cannot approve writes under `.claude/` |
+| Vendor mode | Relative marketplace path | Relative path written by hand | `claude plugin marketplace add` stores an absolute path |
+| ticket-splitting source | `to-issues` | `to-tickets` | Upstream merged `to-issues` into `to-tickets` |
