@@ -1,0 +1,218 @@
+// Factory usage tracking, FACTORY_BUILD.md B4. Runs on SubagentStop ("subagent") and on Stop and SessionEnd ("main").
+// Reads only the usage numbers from the finished agent's transcript. Stores counts, never prompt or code content.
+// Never blocks the session on its own errors. On budget overrun it sets needs-human and asks Claude Code to stop.
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+
+const FACTORY_AGENTS = new Set(['architect', 'planner', 'coder', 'reviewer', 'security', 'qa', 'po']);
+const HEADER = ['ticket_id', 'session_id', 'agent', 'model', 'input', 'output', 'cache_read', 'cache_create', 'started', 'finished', 'agent_id', 'cache_create_1h', 'cost_usd'];
+const OPEN_STATUSES = new Set(['ready', 'running', 'qc-gate', 'stale']);
+
+const mode = process.argv[2];
+const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
+const ticket = process.env.FACTORY_TICKET;
+const home = process.env.FACTORY_HOME;
+
+function quit(message) {
+  if (message) process.stderr.write(`factory usage (${ticket}): ${message}\n`);
+  process.exit(0);
+}
+
+if (!home) quit('FACTORY_HOME is not set, so usage was not saved.');
+
+const agentType = String(input.agent_type ?? '').split(':').pop();
+if (mode === 'subagent' && !FACTORY_AGENTS.has(agentType)) quit();
+const agent = mode === 'subagent' ? agentType : 'main';
+const agentId = mode === 'subagent' ? String(input.agent_id ?? 'unknown') : 'main';
+const sessionId = String(input.session_id ?? process.env.FACTORY_SESSION_ID ?? 'unknown');
+const transcript = mode === 'subagent' ? input.agent_transcript_path : input.transcript_path;
+if (!transcript || !existsSync(transcript)) quit(`transcript not found: ${transcript}`);
+
+// One API response is written as several transcript lines that repeat the same message id and usage.
+function sumTranscript(file, mainOnly) {
+  const perModel = new Map();
+  const seen = new Set();
+  let started = null;
+  let finished = null;
+  for (const raw of readFileSync(file, 'utf8').split('\n')) {
+    if (!raw.trim()) continue;
+    let line;
+    try {
+      line = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (mainOnly && line.isSidechain) continue;
+    if (line.timestamp) {
+      if (!started || line.timestamp < started) started = line.timestamp;
+      if (!finished || line.timestamp > finished) finished = line.timestamp;
+    }
+    const message = line.type === 'assistant' ? line.message : null;
+    const usage = message?.usage;
+    if (!usage || !message.id || seen.has(message.id) || message.model === '<synthetic>') continue;
+    seen.add(message.id);
+    const counts = perModel.get(message.model) ?? { input: 0, output: 0, cache_read: 0, cache_5m: 0, cache_1h: 0 };
+    counts.input += usage.input_tokens ?? 0;
+    counts.output += usage.output_tokens ?? 0;
+    counts.cache_read += usage.cache_read_input_tokens ?? 0;
+    if (usage.cache_creation) {
+      counts.cache_5m += usage.cache_creation.ephemeral_5m_input_tokens ?? 0;
+      counts.cache_1h += usage.cache_creation.ephemeral_1h_input_tokens ?? 0;
+    } else {
+      counts.cache_5m += usage.cache_creation_input_tokens ?? 0;
+    }
+    perModel.set(message.model, counts);
+  }
+  return { perModel, started, finished };
+}
+
+function loadPrices() {
+  const file = `${home}/factory/prices.json`;
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).models ?? {} : {};
+}
+
+function cost(prices, model, c) {
+  const p = prices[model] ?? prices[model.replace(/-\d{8}$/, '')];
+  if (!p) return null;
+  const micro = c.input * p.input + c.output * p.output + c.cache_read * p.cache_read + c.cache_5m * p.cache_create_5m + c.cache_1h * p.cache_create_1h;
+  return micro / 1e6;
+}
+
+function withLock(work) {
+  const lock = `${home}/factory/.usage.lock`;
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60000) rmSync(lock, { recursive: true, force: true });
+      } catch {}
+      if (Date.now() > deadline) quit('usage.csv stayed locked for 15 seconds, so usage was not saved.');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+function writeAtomic(file, text) {
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, text);
+  renameSync(temp, file);
+}
+
+function readRows(file) {
+  if (!existsSync(file)) return [];
+  const [header, ...lines] = readFileSync(file, 'utf8').trim().split('\n');
+  const keys = header.split(',');
+  return lines.filter(Boolean).map((line) => Object.fromEntries(line.split(',').map((v, i) => [keys[i], v])));
+}
+
+function frontmatter(text) {
+  const end = text.indexOf('\n---', 4);
+  return text.startsWith('---\n') && end > 0 ? [text.slice(0, end), text.slice(end)] : [null, text];
+}
+
+function getField(text, key) {
+  const [head] = frontmatter(text);
+  return head?.match(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm'))?.[1].trim() ?? '';
+}
+
+function setField(text, key, value) {
+  const [head, body] = frontmatter(text);
+  if (head === null) return text;
+  const pattern = new RegExp(`^${key}:.*$`, 'm');
+  const next = pattern.test(head) ? head.replace(pattern, `${key}: ${value}`) : `${head}\n${key}: ${value}`;
+  return next + body;
+}
+
+function setSection(text, name, body) {
+  const heading = `\n## ${name}\n`;
+  const start = text.indexOf(heading);
+  if (start < 0) return `${text.trimEnd()}\n${heading}${body}\n`;
+  const after = start + heading.length;
+  const next = text.indexOf('\n## ', after);
+  return text.slice(0, after) + body + '\n' + (next < 0 ? '' : text.slice(next));
+}
+
+function updateTicket(rows) {
+  const file = `${home}/factory/tickets/${ticket}.md`;
+  if (!existsSync(file)) return false;
+  const mine = rows.filter((r) => r.ticket_id === ticket);
+  const byAgent = new Map();
+  let tokens = 0;
+  let total = 0;
+  for (const r of mine) {
+    const key = `${r.agent}\t${r.model}`;
+    const sum = byAgent.get(key) ?? { agent: r.agent, model: r.model, input: 0, output: 0, cache_read: 0, cache_create: 0, cost: 0 };
+    for (const k of ['input', 'output', 'cache_read', 'cache_create']) sum[k] += Number(r[k]) || 0;
+    sum.cost += Number(r.cost_usd) || 0;
+    byAgent.set(key, sum);
+    tokens += (Number(r.input) || 0) + (Number(r.output) || 0) + (Number(r.cache_read) || 0) + (Number(r.cache_create) || 0);
+    total += Number(r.cost_usd) || 0;
+  }
+  const table = [
+    '| agent | model | input | output | cache read | cache create | cost USD |',
+    '|---|---|---|---|---|---|---|',
+    ...[...byAgent.values()].map((s) => `| ${s.agent} | ${s.model} | ${s.input} | ${s.output} | ${s.cache_read} | ${s.cache_create} | ${s.cost.toFixed(4)} |`),
+  ].join('\n');
+
+  let text = readFileSync(file, 'utf8');
+  text = setField(text, 'tokens_total', tokens);
+  text = setField(text, 'cost_usd', total.toFixed(4));
+  text = setSection(text, 'Usage', table);
+
+  const budget = Number(getField(text, 'budget_usd'));
+  const overBudget = budget > 0 && total > budget && OPEN_STATUSES.has(getField(text, 'status'));
+  if (overBudget) {
+    text = setField(text, 'status', 'needs-human');
+    text = setSection(
+      text,
+      'Needs human',
+      `budget reached: cost_usd ${total.toFixed(4)} passed budget_usd ${budget} at ${new Date().toISOString()}. ` +
+        'Raise budget_usd and set status to ready to continue.',
+    );
+  }
+  writeAtomic(file, text);
+  return overBudget;
+}
+
+const { perModel, started, finished } = sumTranscript(transcript, mode === 'main');
+const prices = loadPrices();
+const newRows = [...perModel].map(([model, c]) => {
+  const usd = cost(prices, model, c);
+  if (usd === null) process.stderr.write(`factory usage (${ticket}): no price for ${model} in factory/prices.json.\n`);
+  return {
+    ticket_id: ticket,
+    session_id: sessionId,
+    agent,
+    model,
+    input: c.input,
+    output: c.output,
+    cache_read: c.cache_read,
+    cache_create: c.cache_5m + c.cache_1h,
+    started: started ?? '',
+    finished: finished ?? '',
+    agent_id: agentId,
+    cache_create_1h: c.cache_1h,
+    cost_usd: usd === null ? '' : usd.toFixed(6),
+  };
+});
+
+const stop = withLock(() => {
+  const csv = `${home}/factory/usage.csv`;
+  const sameRun = (r) => r.ticket_id === ticket && r.session_id === sessionId && r.agent_id === agentId;
+  const rows = [...readRows(csv).filter((r) => !sameRun(r)), ...newRows];
+  writeAtomic(csv, [HEADER.join(','), ...rows.map((r) => HEADER.map((k) => r[k] ?? '').join(','))].join('\n') + '\n');
+  return updateTicket(rows);
+});
+
+if (stop) {
+  process.stdout.write(JSON.stringify({ continue: false, stopReason: `factory ticket ${ticket} reached its budget` }));
+}
+process.exit(0);

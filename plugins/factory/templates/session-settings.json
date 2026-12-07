@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(/{{WORKTREE}}/**)",
+      "Edit(/{{WORKTREE}}/**)",
+      "Read(/{{FACTORY_HOME}}/factory/tickets/{{TICKET}}.md)",
+      "Edit(/{{FACTORY_HOME}}/factory/tickets/{{TICKET}}.md)",
+      "Read(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
+      "Edit(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
+      "Bash({{FACTORY_HOME}}/factory/run.sh board)",
+      "Bash(\"$FACTORY_HOME/factory/run.sh\" board)",
+      "Bash({{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}})",
+      "Bash(\"$FACTORY_HOME/factory/integrations/board_sync.sh\" {{TICKET}})"
+    ],
+    "deny": [
+      "Edit(/{{ROOT}}/.claude/**)",
+      "Edit(/{{ROOT}}/vendor/**)",
+      "Edit(/{{ROOT}}/factory/run.sh)",
+      "Edit(/{{ROOT}}/factory/config.json)",
+      "Edit(/{{ROOT}}/factory/prices.json)",
+      "Edit(/{{ROOT}}/factory/usage.csv)",
+      "Edit(/{{ROOT}}/factory/VERSION)",
+      "Edit(/{{ROOT}}/factory/README.md)",
+      "Edit(/{{ROOT}}/factory/BOARD.md)",
+      "Edit(/{{ROOT}}/factory/memory/**)",
+      "Edit(/{{ROOT}}/factory/archive/**)",
+      "Edit(/{{ROOT}}/factory/integrations/**)",
+      "Edit(/{{ROOT}}/factory/seeds/**)"
+    ]
+  },
+  "local_mode": {
+    "deny": [
+      "Bash(git push)",
+      "Bash(git push *)",
+      "Bash(gh pr create *)",
+      "Bash(glab mr create *)"
+    ]
+  }
+}
