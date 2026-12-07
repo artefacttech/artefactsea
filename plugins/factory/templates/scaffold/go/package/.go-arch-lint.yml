@@ -1,0 +1,56 @@
+# The boundary rules of the four rings for go-arch-lint (draft profile).
+# go-arch-lint check runs them in make lint.
+version: 3
+workdir: src
+
+allow:
+  depOnAnyVendor: false
+
+components:
+  domain:
+    in: modules/*/domain/**
+  application:
+    in: modules/*/application/**
+  adapters:
+    in:
+      - modules/*/infrastructure/**
+      - modules/*/interface/**
+  shared:
+    in:
+      - shared/config/**
+      - shared/logging/**
+  sharedAdapters:
+    in: shared/adapters/**
+  entrypoints:
+    in: entrypoints/**
+  generated:
+    in: generated/**
+
+deps:
+  domain:
+    mayDependOn:
+      - domain
+  application:
+    mayDependOn:
+      - domain
+      - application
+  adapters:
+    mayDependOn:
+      - domain
+      - application
+      - shared
+      - generated
+  shared:
+    mayDependOn:
+      - shared
+  sharedAdapters:
+    mayDependOn:
+      - shared
+  entrypoints:
+    mayDependOn:
+      - domain
+      - application
+      - adapters
+      - shared
+      - sharedAdapters
+      - generated

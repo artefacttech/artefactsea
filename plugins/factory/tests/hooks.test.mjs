@@ -131,6 +131,42 @@ test('commit guard lets a test(red) commit through while tests fail', () => {
   assert.equal(bash(f, 'git commit -am "fix: round half up"').status, 2);
 });
 
+function setStandardMode(f, mode) {
+  const file = join(f.home, 'factory/config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  config.standard = { ...(config.standard ?? {}), mode };
+  writeFileSync(file, JSON.stringify(config));
+}
+
+test('in gate mode the commit guard enforces the code standard commit title', () => {
+  const f = factory({ testCommand: 'true' });
+  setStandardMode(f, 'gate');
+  for (const ok of ['git commit -m "feat(api): add pagination"', `git commit -m 'fix: round half up\n\nBody.'`, 'git add -A && git commit -m "chore: bump eslint to 10"']) {
+    assert.equal(bash(f, ok).status, 0, ok);
+  }
+  const blocked = {
+    'git commit -m "feat: GET /reports route"': /upper-case letter/,
+    'git commit -m "fix: done."': /full stop/,
+    'git commit -m "style: format files"': /type\(scope\): subject/,
+    'git commit -m "Add a feature"': /type\(scope\): subject/,
+    [`git commit -m "feat: ${'x'.repeat(70)}"`]: /limit is 72/,
+  };
+  for (const [command, reason] of Object.entries(blocked)) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, reason);
+  }
+});
+
+test('in gate mode a test(red) commit still passes with failing tests, and report mode checks no title', () => {
+  const f = factory({ testCommand: 'exit 1' });
+  setStandardMode(f, 'gate');
+  assert.equal(bash(f, 'git commit -m "test(red): reproduce the rounding bug"').status, 0);
+  const g = factory({ testCommand: 'true' });
+  setStandardMode(g, 'report');
+  assert.equal(bash(g, 'git commit -m "Add a feature."').status, 0);
+});
+
 function transcript(f, name, lines) {
   const file = join(f.base, name);
   writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');

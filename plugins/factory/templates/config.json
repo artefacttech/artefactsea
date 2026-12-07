@@ -22,6 +22,12 @@
   "slot_setup_command": "",
   "slot_teardown_command": "",
   "main_model": "claude-sonnet-5-5",
+  "standard": {
+    "mode": "report",
+    "branch_exempt": ["factory/*", "promote/*", "dependabot/*", "renovate/*"],
+    "commands": { "boundaries": "", "gen": "", "secrets": "", "deps": "" },
+    "baseline": "factory/standard-baseline.json"
+  },
   "codegraph": false,
   "codegraph_index_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 init --yes",
   "codegraph_update_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 sync --quiet"

@@ -58,10 +58,11 @@ When the coder reports blocked, set `needs-human` with its report as the reason,
 1. Set `qc-gate`. Refresh the board.
 2. N is the number of `### Round` blocks under "Gate results", plus 1.
 3. Write the diff: `git diff "$FACTORY_BASE_REF"...HEAD > "$FACTORY_HOME/factory/logs/<id>-round<N>.diff"`.
-4. Launch reviewer, security and qa in one message with three Agent calls, so they run in parallel. Wait for all three.
-5. Add `### Round N` under "Gate results". Copy each reply unchanged, in the order reviewer, security, qa. Keep qa's Criteria lines.
-6. When reviewer, security and qa all say PASS, launch po. Copy its reply below the others.
-7. The round passes when reviewer, security and qa say PASS and po says ACCEPT.
+4. When `standard.mode` in `factory/config.json` is `report` or `gate` and `factory/standard-check.mjs` exists, run `node factory/standard-check.mjs --base <FACTORY_BASE_REF value> --out <FACTORY_HOME value>/factory/logs/<id>-round<N>-standard.md` in `W`. Its exit code does not stop the gate. The reviewer turns its failures into findings.
+5. Launch reviewer, security and qa in one message with three Agent calls, so they run in parallel. Give the reviewer the path of the standard report too, when step 4 wrote one. Wait for all three.
+6. Add `### Round N` under "Gate results". Copy each reply unchanged, in the order reviewer, security, qa. Keep qa's Criteria lines.
+7. When reviewer, security and qa all say PASS, launch po. Copy its reply below the others.
+8. The round passes when reviewer, security and qa say PASS and po says ACCEPT.
 
 ## 6. Gate loop
 

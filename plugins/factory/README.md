@@ -63,6 +63,29 @@ FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequentia
 
 `run.sh` passes `--plugin-dir` to each ticket session and allows reads in that folder.
 
+## Code standard (1.1.0)
+
+The plugin enforces a code standard: monorepo by default, a single-service variant, language profiles, and pass/fail checks.
+
+| Part | Where |
+|---|---|
+| The factory edition of the standard, with its changes from the source and their reasons (section 12) | `standards/code-standard.md` |
+| Short index the architect, planner, coder and reviewer preload | `skills/code-standard/` |
+| Judgement checks for the reviewer | `skills/standard-review/` |
+| Mechanical checks, one pass or fail per check | `templates/standard-check.mjs`, copied to `factory/standard-check.mjs` |
+| New repository or missing layout pieces | `/factory:scaffold <typescript|python|java|go> [--single-service]` |
+| Rules file for people's own sessions | `templates/rules/code-standard.md`, copied to `.claude/rules/` |
+
+Modes, set per project in `factory/config.json`:
+
+- `report` is the default for an existing repository. Failures are listed and never block.
+- `gate` is the default for a repository made by `/factory:scaffold`. A new failure fails the QC gate, and the commit guard checks commit titles.
+- `off` runs nothing.
+
+TypeScript and Python are full profiles. Java and Go are drafts: they get rules and a scaffold, but their failures never block a gate.
+
+Agents get the standard through skills, because skills load in every session. `.claude/rules/` loads in a headless session only after someone accepts the folder's trust prompt.
+
 ## Models
 
 | Tier | Model | Agents |

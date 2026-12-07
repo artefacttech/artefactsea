@@ -75,7 +75,12 @@ Run `git switch -c factory/init`.
    - `docs/adr/README.md`: `# Architecture decisions` and the line "One file per decision: NNNN-title.md."
    - `CONTEXT.md`: `# Context` and the line "The domain language of this product. One term per line: the term and its meaning."
 9. **`.gitignore`.** Add each missing line: `factory/tickets/T-*.md`, `factory/logs/`, `factory/.obsidian/`, `factory/.usage.lock/`, `factory/.retro.lock`, the `env_file` from `factory/config.json`, and `.codegraph/` when CodeGraph is installed.
-10. Run `factory/run.sh board`.
+10. **Code standard.**
+   - Copy `${CLAUDE_PLUGIN_ROOT}/standards/code-standard.md` to `docs/conventions/code-standard.md`, `${CLAUDE_PLUGIN_ROOT}/templates/rules/code-standard.md` to `.claude/rules/code-standard.md`, and `${CLAUDE_PLUGIN_ROOT}/templates/standard-check.mjs` to `factory/standard-check.mjs`.
+   - When the repository has `.factory-standard.json` (written by `/factory:scaffold`), copy its block into `standard` in `factory/config.json` and delete the file. The mode is then `gate`.
+   - Otherwise keep `mode: report`. Fill a command in `standard.commands` only when the repository has a matching task, for example `make lint` when the Makefile has a `lint` target. Leave the others empty: an empty command is reported as "not configured".
+   - Run `node factory/standard-check.mjs` once and copy its summary into the "Code standard" section of `factory/README.md`.
+11. Run `factory/run.sh board`.
 
 ### 5. CodeGraph
 
@@ -103,7 +108,7 @@ Run `git add -A`, then `git commit -m "chore(factory): install the factory plugi
 
 ### 8. Trust
 
-Tell the user to open `claude` once in the project root and accept the trust prompt, unless they have already. Headless sessions in an untrusted folder ignore the project's allow rules.
+Ask the user to open `claude` once in the project root and accept the trust prompt before the first ticket run. This step is required. In an untrusted folder, headless sessions ignore the project's allow rules and load neither `CLAUDE.md` nor `.claude/rules/`, so the rules copy of the code standard never reaches them. (Measured on Claude Code 2.1.339.)
 
 ### 9. Smoke test
 
@@ -127,9 +132,9 @@ Tell the user to merge `factory/init` first, then the smoke test PRs. GitHub mov
 2. Show the entries of `${CLAUDE_PLUGIN_ROOT}/CHANGELOG.md` between the two versions.
 3. Run `git fetch origin` and `git switch -c factory/upgrade-<version> origin/<default branch>`.
 4. In a vendored project, replace `vendor/claude-plugins/` with the new version first (section D step 1).
-5. Refresh from the templates: `factory/run.sh` (with the version), `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`. Refresh `factory/integrations/board_sync.sh` only while it is still the placeholder.
+5. Refresh from the templates: `factory/run.sh` (with the version), `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`, `factory/standard-check.mjs`, `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. Refresh `factory/integrations/board_sync.sh` only while it is still the placeholder.
 6. Merge new permission rules into `.claude/settings.json` as in A4.1. Add rules. Never remove a rule the team added.
-7. Add to `factory/config.json` every key the template has and the file lacks. Change no existing value.
+7. Add to `factory/config.json` every key the template has and the file lacks. Change no existing value. A project upgraded from 1.0.0 gets the `standard` block in `report` mode.
 8. Leave `factory/memory/`, tickets, `factory/archive/`, `factory/usage.csv`, `factory/BOARD.md` and the `repo-conventions` skill untouched.
 9. When `factory/memory.md` exists, split it into topic notes as FACTORY_BUILD.md B6.6 describes, write `factory/memory/INDEX.md`, run `factory/run.sh memcheck`, and delete `factory/memory.md`.
 10. Write the new version to `factory/VERSION`. Commit, push, and open a PR. Never merge.

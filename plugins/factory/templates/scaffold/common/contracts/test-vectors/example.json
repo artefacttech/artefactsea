@@ -1,0 +1,20 @@
+{
+  "description": "The name rule of an item. Every implementation runs these cases.",
+  "cases": [
+    {
+      "name": "keeps a plain name",
+      "input": { "name": "Blue chair" },
+      "expected": { "name": "Blue chair" }
+    },
+    {
+      "name": "trims spaces around the name",
+      "input": { "name": "  Blue chair  " },
+      "expected": { "name": "Blue chair" }
+    },
+    {
+      "name": "rejects a name of spaces only",
+      "input": { "name": "   " },
+      "expected": { "error": "validation" }
+    }
+  ]
+}
