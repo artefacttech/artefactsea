@@ -29,7 +29,8 @@ const F = join(HOME, 'factory');
 const TICKETS = join(F, 'tickets');
 const ARCHIVE = join(F, 'archive');
 const LOGS = join(F, 'logs');
-const WORKTREES = resolve(HOME, '..', 'factory-worktrees');
+// One folder per project: projects that share a parent folder would otherwise collide on ticket ids.
+const WORKTREES = resolve(HOME, '..', 'factory-worktrees', basename(HOME));
 const CLAUDE = process.env.FACTORY_CLAUDE || 'claude';
 const WATCH_MS = Number(process.env.FACTORY_WATCH_SECONDS || 120) * 1000;
 const DONE = new Set(['merged', 'done']);
@@ -314,7 +315,7 @@ function launch(ticket, dir, local) {
   const fd = openSync(logFile, 'a');
   const child = spawn(CLAUDE, args, { cwd: dir, env, stdio: ['ignore', fd, fd] });
   closeSync(fd);
-  const run = { child, sessionId, logFile, offset, started: Date.now(), paused: false };
+  const run = { child, sessionId, logFile, offset, started: Date.now(), paused: false, budget: budget > 0 ? remaining : 0 };
   run.done = new Promise((done) => child.on('exit', (code) => done(code ?? 1)));
   return run;
 }
@@ -350,6 +351,11 @@ function saveResult(ticket, run) {
 
 async function runTicket(ticket, slot, local) {
   const before = ticket.status;
+  const budget = Number(ticket.budget_usd) || 0;
+  if (budget > 0 && (Number(ticket.cost_usd) || 0) >= budget) {
+    needsHuman(ticket, `budget reached: cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}. Raise budget_usd and set status to ready to continue.`);
+    return board();
+  }
   const dir = prepare(ticket, slot, local);
   if (!dir) return board();
   say(`${ticket.id} (${ticket.line}) starts in slot ${slot}: ${dir}`);
@@ -362,8 +368,13 @@ async function runTicket(ticket, slot, local) {
   const after = parseTicket(ticket.file);
   say(`${ticket.id} session ended: exit ${code}, status ${after.status}, cost ${result?.total_cost_usd ?? '?'} USD`);
   if (!run.paused && (LIVE.has(after.status) || (after.status === before && ['ready', 'stale'].includes(after.status)))) {
-    const why = result?.subtype && result.subtype !== 'success' ? ` (${result.subtype})` : '';
-    needsHuman(after, `the session ended with status ${after.status} and exit code ${code}${why}. Read factory/logs/${ticket.id}.log.`);
+    const spent = Number(result?.total_cost_usd) || 0;
+    if (result?.subtype === 'error_max_budget_usd' || (run.budget && spent >= 0.9 * run.budget)) {
+      needsHuman(after, `budget reached: the session spent ${spent.toFixed(4)} USD of the ${run.budget.toFixed(2)} USD left. Raise budget_usd and set status to ready to continue.`);
+    } else {
+      const why = result?.subtype && result.subtype !== 'success' ? ` (${result.subtype})` : '';
+      needsHuman(after, `the session ended with status ${after.status} and exit code ${code}${why}. Read factory/logs/${ticket.id}.log.`);
+    }
   }
   board();
 }

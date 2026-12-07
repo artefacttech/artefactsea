@@ -24,7 +24,7 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 ## Ticket lifecycle
 
 1. `/factory:new` writes tickets with status `ready`.
-2. `run.sh` creates a worktree in `../factory-worktrees/<id>` on branch `factory/<id>`, installs dependencies, writes the slot env file and runs the tests once.
+2. `run.sh` creates a worktree in `../factory-worktrees/<repository folder name>/<id>` on branch `factory/<id>`, installs dependencies, writes the slot env file and runs the tests once.
 3. A headless session runs `/factory:ticket <id>`:
    - feature: architect when the design changes, then planner, then coder;
    - small: coder;

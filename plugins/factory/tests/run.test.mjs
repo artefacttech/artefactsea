@@ -93,7 +93,7 @@ test('sequential runs a ready ticket in its own worktree with the factory flags,
   assert.equal(field(p, 'T-001', 'status'), 'pr-open');
   assert.equal(field(p, 'T-002', 'status'), 'ready', 'the dependent waits for the merge of T-001');
   const [first] = calls(p).filter((c) => c.start);
-  assert.equal(first.cwd, join(p.base, 'factory-worktrees', 'T-001'));
+  assert.equal(first.cwd, join(p.base, 'factory-worktrees', 'pilot', 'T-001'), 'worktrees are grouped per project');
   assert.equal(first.base, 'origin/main');
   for (const flag of ['--setting-sources', 'project,local', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--max-budget-usd', '1.00']) assert.ok(first.args.includes(flag), flag);
   assert.equal(first.args[first.args.indexOf('-p') + 1], '/factory:ticket T-001');
@@ -177,6 +177,14 @@ test('a session that ends mid-line leaves the ticket with needs-human', () => {
   assert.equal(factory(p, ['sequential'], { FAKE_OUTCOME_T_001: 'qc-gate' }).status, 0);
   assert.equal(field(p, 'T-001', 'status'), 'needs-human');
   assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /the session ended with status qc-gate/);
+});
+
+test('a session stopped by its budget leaves the reason "budget reached"', () => {
+  const p = project();
+  ticket(p, 'T-001', { budget_usd: '0.26' });
+  assert.equal(factory(p, ['sequential'], { FAKE_OUTCOME_T_001: 'running' }).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /## Needs human\nbudget reached: the session spent 0\.2500 USD of the 0\.26 USD left/);
 });
 
 test('memcheck passes on linked notes and fails on a broken link or a missing index line', () => {

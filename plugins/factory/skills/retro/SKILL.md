@@ -17,7 +17,7 @@ The retro works in its own worktree, so the main checkout and its runtime files 
 2. **Check the merge.** Read `factory/tickets/<id>.md`.
    - With a PR URL in `pr`, run `gh pr view <url> --json state` (`glab mr view <url> --output json` on GitLab). Stop when the state is not merged.
    - With `pr: local: ...`, run `git fetch origin` and `git merge-base --is-ancestor factory/<id> origin/<default_branch>`. Stop when it fails.
-3. **Open the retro worktree.** Run `git fetch origin`, then `git worktree add ../factory-worktrees/retro-<id> -b factory/retro-<id> origin/<default_branch>`. Run the install command there. Call this folder R.
+3. **Open the retro worktree.** Run `git fetch origin`, then `git worktree add ../factory-worktrees/<repository folder name>/retro-<id> -b factory/retro-<id> origin/<default_branch>`. Run the install command there. Call this folder R.
 4. **Read the ticket.** Read its Gate results, `loop_count`, Work log and Usage table.
 5. **Learn.** Follow the `retro-notes` skill. Write regression tests in R and run the test command in R. Write memory changes in `R/factory/memory/`.
 6. **Promote.** Run the `lesson-promotion` skill on every lesson tagged `general`. Its drafts go to the main checkout's `factory/logs/`.
@@ -31,7 +31,7 @@ The retro works in its own worktree, so the main checkout and its runtime files 
    - In R, commit the tests, `factory/memory/`, `factory/archive/<id>.md`, `factory/usage.csv` and `factory/BOARD.md`. Use the message `retro(<id>): regression tests and lessons`.
    - Push with `git push -u origin factory/retro-<id>`.
    - Open the PR with `gh pr create --base <default_branch>` (`glab mr create` on GitLab). The body lists the tests, the new rule lines and the promotion drafts.
-   - Remove the retro worktree with `git worktree remove ../factory-worktrees/retro-<id>`. The branch stays for the PR.
+   - Remove the retro worktree with `git worktree remove ../factory-worktrees/<repository folder name>/retro-<id>`. The branch stays for the PR.
 10. **Report.** Print the PR link, the rule lines added, and every promotion draft with the commands `lesson-promotion` printed. Tell the user to merge the retro PR, pull the default branch, then run `factory/run.sh cleanup`.
 
 ## Never
