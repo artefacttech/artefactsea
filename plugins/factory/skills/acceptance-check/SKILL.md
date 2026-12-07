@@ -64,7 +64,7 @@ Criteria:
 ```
 
 - The first two parts follow the verdict format of the `ticket-format` skill exactly.
-- When there are no findings, write `- none` under "Findings:".
+- When there are no findings, write the line `Findings: none`.
 - The criteria list has one line per criterion: id, `met` or `unmet`, and the evidence.
 - The main session adds the po line to the round block, appends the findings, and writes the criteria list below them.
 

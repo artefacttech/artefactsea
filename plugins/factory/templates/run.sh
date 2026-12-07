@@ -12,14 +12,15 @@ common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-
   exit 1
 }
 FACTORY_HOME=$(cd "$(dirname "$common")" && pwd -P)
-export FACTORY_HOME
+FACTORY_CHECKOUT=$(cd "$(dirname "$0")/.." && pwd -P)
+export FACTORY_HOME FACTORY_CHECKOUT
 command -v node >/dev/null 2>&1 || {
   echo "factory/run.sh needs Node.js 18 or later." >&2
   exit 1
 }
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -81,15 +82,19 @@ function parseTicket(file) {
   return { ...fields, id: fields.id || basename(file, '.md'), file, text };
 }
 
+// An archived ticket wins over a leftover runtime copy with the same id. /factory:retro archives on its own branch.
 function tickets() {
-  const list = [];
+  const byId = new Map();
   for (const dir of [TICKETS, ARCHIVE]) {
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir)) {
-      if (/^T-\d+\.md$/.test(name)) list.push({ ...parseTicket(join(dir, name)), archived: dir === ARCHIVE });
+      if (/^T-\d+\.md$/.test(name)) {
+        const t = { ...parseTicket(join(dir, name)), archived: dir === ARCHIVE };
+        byId.set(t.id, t);
+      }
     }
   }
-  return list.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
 }
 
 function setField(text, key, value) {
@@ -250,6 +255,7 @@ function sessionSettings(ticket, dir, local) {
   const template = JSON.parse(readFileSync(join(F, 'session-settings.json'), 'utf8'));
   const fill = (rule) => rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id);
   const allow = template.permissions.allow.map(fill);
+  if (process.env.FACTORY_PLUGIN_DIR) allow.push(`Read(/${resolve(process.env.FACTORY_PLUGIN_DIR)}/**)`);
   const deny = [];
   for (const rule of template.permissions.deny) {
     for (const root of new Set([dir, HOME])) deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
@@ -526,6 +532,11 @@ function report() {
 function cleanup() {
   for (const t of tickets()) {
     if (!DONE.has(t.status)) continue;
+    const runtimeCopy = join(TICKETS, `${t.id}.md`);
+    if (t.archived && existsSync(runtimeCopy)) {
+      rmSync(runtimeCopy);
+      say(`${t.id}: removed the runtime copy, the archive holds the ticket`);
+    }
     const dir = join(WORKTREES, t.id);
     if (existsSync(dir)) {
       const r = git(['worktree', 'remove', '--force', dir]);
@@ -550,17 +561,20 @@ function walk(dir) {
   return out;
 }
 
-// B6.6 link check.
+// B6.6 link check. It checks the checkout this copy of run.sh lives in, so a retro worktree can check its own branch.
 function memcheck() {
+  const root = process.env.FACTORY_CHECKOUT || HOME;
+  const factoryDir = join(root, 'factory');
   const errors = [];
-  const files = walk(F).filter((p) => p.endsWith('.md'));
+  const files = walk(factoryDir).filter((p) => p.endsWith('.md'));
   const byName = new Map();
   for (const path of files) {
     const name = basename(path, '.md');
     byName.set(name, [...(byName.get(name) ?? []), path]);
   }
+  const leftover = (paths) => paths.length === 2 && paths.some((p) => p.startsWith(join(factoryDir, 'tickets') + '/')) && paths.some((p) => p.startsWith(join(factoryDir, 'archive') + '/'));
   for (const [name, paths] of byName) {
-    if (paths.length > 1) errors.push(`two files share the name ${name}.md: ${paths.map((p) => p.slice(HOME.length + 1)).join(', ')}`);
+    if (paths.length > 1 && !leftover(paths)) errors.push(`two files share the name ${name}.md: ${paths.map((p) => p.slice(root.length + 1)).join(', ')}`);
   }
   const linksIn = (path) => {
     const text = readFileSync(path, 'utf8')
@@ -570,12 +584,12 @@ function memcheck() {
     return [...text.matchAll(/\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]/g)].map((m) => m[1].trim());
   };
   for (const path of files) {
-    if (path === join(TICKETS, '_TEMPLATE.md')) continue;
+    if (path === join(factoryDir, 'tickets', '_TEMPLATE.md')) continue;
     for (const link of linksIn(path)) {
-      if (!byName.has(link)) errors.push(`${path.slice(HOME.length + 1)} links [[${link}]], which has no file under factory/`);
+      if (!byName.has(link)) errors.push(`${path.slice(root.length + 1)} links [[${link}]], which has no file under factory/`);
     }
   }
-  const memory = join(F, 'memory');
+  const memory = join(factoryDir, 'memory');
   const index = join(memory, 'INDEX.md');
   const notes = existsSync(memory) ? readdirSync(memory).filter((n) => n.endsWith('.md') && n !== 'INDEX.md').map((n) => basename(n, '.md')) : [];
   const listed = existsSync(index) ? linksIn(index) : [];

@@ -24,6 +24,45 @@ Run once per project, in the project root:
 
 Open `claude` once in the project root before the first factory run, and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's permission rules.
 
+## Normal mode and vendor mode
+
+- **Normal mode.** The project loads the plugin from the `artefactsea` marketplace. `/factory:init` adds `enabledPlugins` and `extraKnownMarketplaces` to the project's `.claude/settings.json`, so teammates are offered the plugin when they open the project.
+- **Vendor mode.** For a client repository that blocks outside tooling, run `/factory:init --vendor`. It copies the marketplace and the plugin into `vendor/claude-plugins/`, registers that folder as a project marketplace, and installs the plugin from it. `factory/VERSION` records the version and the source commit.
+
+## Release a version
+
+1. Merge the change on `main` of `artefacttech/artefactsea`.
+2. Run the tests: `node --test "plugins/factory/tests/*.test.mjs"`. Run them by path, because the copied Cloudflare skill has test files of its own.
+3. Run `claude plugin validate plugins/factory` and `claude plugin validate .`.
+4. Raise `version` in `plugins/factory/.claude-plugin/plugin.json`. Never set a version in `marketplace.json`.
+5. Add a `CHANGELOG.md` entry. For a promotion PR, write its PR number, for example `(#12)`, and never the project name.
+6. Tell the teams. Auto-update is off for private marketplaces, so each engineer runs `claude plugin update factory@artefactsea`, then `/factory:init --upgrade` in each project.
+
+When prices change, update `templates/prices.json` with its source URL and date, and release a version.
+
+## Review a promotion PR
+
+A project retro drafts a promotion PR on branch `promote/<project>-<id>`. Before you merge:
+
+- Check the diff for client names, product names, domain terms and project paths. Ask for a neutral rewrite when one appears.
+- Check that the rule is general: it must help any project, not one codebase.
+- Keep the change to the smallest rule line in the matching skill.
+- After the merge, add the CHANGELOG line with the PR number and release a version. The project's next retro marks the lesson "promoted in <version>".
+
+## How projects upgrade
+
+`/factory:init --upgrade` compares `factory/VERSION` with the installed plugin, shows the CHANGELOG entries in between, refreshes `factory/run.sh`, the ticket template, `prices.json` and `session-settings.json`, and adds new permission rules. It leaves memory, tickets, the archive, usage and `repo-conventions` untouched, and opens a PR.
+
+## Test a change before release
+
+Point a project at your working copy instead of the installed plugin:
+
+```
+FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequential
+```
+
+`run.sh` passes `--plugin-dir` to each ticket session and allows reads in that folder.
+
 ## Models
 
 | Tier | Model | Agents |
@@ -38,3 +77,9 @@ Open `claude` once in the project root before the first factory run, and accept 
 - The pilot project is `artefacttech/pilot-repo`, a receipts API built for this purpose.
 - Third-party skills come only from the source repositories in `SOURCES.md`, never from copies installed on a developer machine.
 - Factory headless sessions load project settings only (`--setting-sources project,local`). A developer's own plugins and hooks stay out of ticket runs.
+- Sequential runs also use a worktree, one ticket at a time. In the main checkout, a coder's `git add -A` would sweep `factory/usage.csv` and `factory/BOARD.md` into the ticket branch.
+- The ticket main session runs on `claude-sonnet-5-5` (`main_model` in `factory/config.json`). It coordinates and copies verdicts. The coding and judgment happen in the agents.
+- Permissions are split. `templates/settings.json` holds the project-wide rules from B4. `templates/session-settings.json` holds the rules that apply only during ticket runs, because they would otherwise block `/factory:init --upgrade` and `/factory:retro` in interactive sessions.
+- Force pushes are allowed only as `git push --force-with-lease origin factory/*`, so a stale ticket can update its PR after a rebase. Pushes to the default branch and `+refspec` pushes are denied.
+- Plugin agents preload skills by their `factory:` names. A probe on Claude Code 2.1.339 showed that plain names load as well.
+- The usage hook reads the token counts in transcript files, which the Claude Code docs call internal. `factory/run.sh report` compares its totals with the `total_cost_usd` each session reports, so a format change shows up as a difference.

@@ -1,7 +1,11 @@
 {
   "permissions": {
     "allow": [
+      "Agent",
+      "Bash(printenv)",
       "Bash(printenv *)",
+      "Bash(git merge-base *)",
+      "Read(~/.claude/plugins/**)",
       "Read(/{{WORKTREE}}/**)",
       "Edit(/{{WORKTREE}}/**)",
       "Read(/{{FACTORY_HOME}}/factory/tickets/{{TICKET}}.md)",

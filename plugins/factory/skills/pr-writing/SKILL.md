@@ -94,14 +94,14 @@ Read `local_mode` in the ticket frontmatter.
 
 1. Write the description to `$FACTORY_HOME/factory/logs/<id>-pr-body.md`.
 2. Check for an open PR: `gh pr view factory/<id> --json url`. When one exists, push in item 3, skip item 4, and return its URL. Never open a second PR for one branch.
-3. Push only the ticket branch: `git push -u origin factory/<id>`.
-4. Open the PR:
+3. Push only the ticket branch: `git push -u origin factory/<id>`. When the main session says it rebased the ticket after its PR opened (a stale ticket), push with `git push --force-with-lease origin factory/<id>` instead.
+4. Open the PR against the base branch that `factory/run.sh` set in `FACTORY_BASE_BRANCH`:
    ```bash
-   gh pr create --base <default-branch> --head factory/<id> --title "<title>" --body-file "$FACTORY_HOME/factory/logs/<id>-pr-body.md"
+   gh pr create --base "$FACTORY_BASE_BRANCH" --head factory/<id> --title "<title>" --body-file "$FACTORY_HOME/factory/logs/<id>-pr-body.md"
    ```
 5. `gh pr create` prints the PR URL. That URL is the PR link.
 
-A rejected push means the remote branch moved. Stop and report it. Never force-push.
+A rejected push means the remote branch moved. Stop and report it. Never use a plain `--force`.
 
 ### Local mode (`local_mode: true`)
 
@@ -125,7 +125,7 @@ Tests: <test command>, <N> passed, 0 failed
 
 - Never merge. No `gh pr merge`, no `git merge`.
 - Never push the default branch or any branch other than `factory/<id>`.
-- Never force-push.
+- Never force-push. The one exception is `git push --force-with-lease origin factory/<id>` after the main session rebased a stale ticket.
 - Never delete a branch. Never remove or prune the worktree. `factory/run.sh cleanup` owns cleanup after `/factory:retro`.
 - Never post comments or reviews on the PR.
 

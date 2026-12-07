@@ -79,6 +79,8 @@ Findings:
 - A verdict is FAIL when at least one of the agent's findings is `blocker` or `major`. Only `minor` findings give PASS.
 - po runs only after reviewer, security and qa pass. po gives ACCEPT only when every acceptance criterion is met.
 - A gate agent returns its verdict and findings in exactly this format. The main session copies them into the ticket unchanged.
+- With no findings, an agent writes the line `Findings: none`.
+- qa and po add a `Criteria:` list after their verdict line: one line per criterion with its test or its evidence. The main session copies it with the rest of the reply.
 
 ## Timestamps
 
