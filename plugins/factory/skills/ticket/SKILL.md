@@ -28,6 +28,7 @@ Run `printenv | grep ^FACTORY_`.
 3. Act on `status`:
    - `needs-human`, `merged`, `done` or `pr-open`: stop and reply with the status.
    - `stale`: go to section 8.
+   - `ready` with a URL in `pr`: a person sent the PR back with review comments. Go to section 9.
    - `ready` or `running`: set `running`, refresh the board with `<FACTORY_HOME value>/factory/run.sh board` (no quotes around the path: the sandbox lets this exact command run outside it), and continue.
 4. Resume work instead of repeating it. When the Timestamps table or the Work log shows finished steps, or `git log --oneline "$FACTORY_BASE_REF"..HEAD` shows commits, continue from the first step that has no end time.
 
@@ -92,9 +93,20 @@ The base branch moved: another PR merged after this ticket's PR opened, or the b
 4. On a pass, launch the coder: "Push the rebased branch of T with pr-writing. The ticket was rebased." pr-writing pushes with `--force-with-lease` when a PR exists and opens one when none does. Write the URL it returns into `pr`.
 5. Set `pr-open`. Refresh the board. Run `board_sync.sh` as in section 7.
 
+## 9. Review comments
+
+A person reviewed the open PR, left comments on it, and set the ticket back to `ready`.
+
+1. Set `running`. Refresh the board.
+2. Run `<FACTORY_HOME value>/factory/run.sh pr comments <pr value>` on its own, without quotes around the path. It prints one block per comment: `[author] file:line` or `[author]`, then the text. Copy the output under a new `### Review comments <date -u +%Y-%m-%d>` block at the end of the Work log. When it prints nothing, set `needs-human` with the reason "the PR came back without review comments" and stop.
+3. Launch the coder: "Answer the review comments in the last `### Review comments` block of the Work log in T with receiving-code-review."
+4. Run the full gate (section 5). On a fail, follow section 6.
+5. On a pass, follow section 7. pr-writing finds the open PR, pushes the branch and returns the same URL.
+
 ## Never
 
 - Never merge a PR or a branch.
+- Never call the git host with `gh`, `glab`, `az`, `tea` or `curl`. `<FACTORY_HOME value>/factory/run.sh pr` is the only way: `create`, `view` and `comments`.
 - Never push the default branch.
 - Never change code yourself. Send the coder.
 - Never edit the Usage table, `tokens_total` or `cost_usd`.
