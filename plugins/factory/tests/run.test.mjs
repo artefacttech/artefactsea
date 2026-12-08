@@ -109,6 +109,7 @@ test('sequential runs a ready ticket in its own worktree with the factory flags,
   assert.ok(settings.permissions.deny.includes(`Edit(/${first.cwd}/.claude/**)`));
   assert.ok(settings.permissions.deny.includes(`Edit(/${p.home}/factory/memory/**)`));
   assert.ok(!settings.permissions.deny.includes('Bash(git push *)'), 'push is allowed outside local mode');
+  assert.deepEqual(settings.attribution, { commit: '', pr: '' }, 'sessions add no Co-Authored-By trailer and no PR attribution line');
   const result = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.results.jsonl'), 'utf8'));
   assert.equal(result.session_id, first.session);
   const board = readFileSync(join(p.home, 'factory/BOARD.md'), 'utf8');

@@ -277,7 +277,9 @@ function sessionSettings(ticket, dir, local) {
     deny.push(...(project.deny ?? []));
   }
   const file = join(LOGS, `${ticket.id}.settings.json`);
-  writeFileSync(file, JSON.stringify({ permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } }, null, 2) + '\n');
+  const session = { permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } };
+  if (template.attribution) session.attribution = template.attribution;
+  writeFileSync(file, JSON.stringify(session, null, 2) + '\n');
   return file;
 }
 

@@ -93,6 +93,10 @@
       "Bash(find * -ok*)"
     ]
   },
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
   "enabledPlugins": {
     "factory@artefactsea": true
   },
