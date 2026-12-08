@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 (2026-12-09)
 
 A person answers the factory with commands. Before, continuing a needs-human ticket meant hand-editing its YAML, a local merge was never seen, and a session could read other projects on the machine.
 

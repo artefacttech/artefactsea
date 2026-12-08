@@ -1,7 +1,7 @@
 {
   "name": "factory",
-  "version": "1.3.0",
-  "description": "Agentic Software Factory: splits requests into tickets, runs each ticket through a production line and a QC gate, and opens a PR for a human to merge.",
+  "version": "1.4.0",
+  "description": "Agentic Software Factory: splits requests into tickets, runs each ticket through a production line and a QC gate, opens a PR, and merges it when a person approves or the merge policy allows.",
   "author": {
     "name": "andri",
     "url": "https://github.com/andrimuhayat"
