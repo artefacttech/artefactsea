@@ -11,8 +11,9 @@
 //   .factory-standard.json becomes the `standard` block of factory/config.json (mode gate) and is deleted.
 //   It then runs factory/standard-check.mjs once for factory/README.md, and factory/run.sh board.
 // upgrade (section C steps 5 to 8) refreshes the plugin-owned files, merges new permission rules into
-//   .claude/settings.json and adds missing keys to factory/config.json. It reads the commands and the
-//   default branch from factory/config.json and takes no facts. It touches nothing else.
+//   .claude/settings.json, adds missing keys to factory/config.json and appends the runtime lines .gitignore
+//   lacks. It reads the commands and the default branch from factory/config.json and takes no facts.
+//   It touches nothing else.
 //
 // It never branches, commits, pushes, runs the test command, runs the CodeGraph indexer or opens a PR.
 // It never overwrites a file the project has: it merges JSON, appends missing lines, or keeps the file.
@@ -89,7 +90,9 @@ const GIT_HOSTS = {
   gitea: 'Gitea or Forgejo, through its REST API',
 };
 const SCAFFOLD_STANDARD = '.factory-standard.json';
-const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock'];
+const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/'];
+// Runtime files that later versions added. Upgrade appends the lines an older project's .gitignore lacks.
+const UPGRADE_IGNORE_LINES = ['factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/'];
 const USAGE_HEADER =
   'ticket_id,session_id,agent,model,input,output,cache_read,cache_create,started,finished,agent_id,cache_create_1h,cost_usd\n';
 const POINTER = ['## Factory', 'This project uses the factory plugin. Read factory/README.md before any factory work.'];
@@ -104,6 +107,8 @@ const COPIES = [
   ['templates/prices.json', 'factory/prices.json'],
   ['templates/session-settings.json', 'factory/session-settings.json'],
   ['templates/standard-check.mjs', 'factory/standard-check.mjs'],
+  ['templates/monitor.mjs', 'factory/monitor.mjs'],
+  ['templates/launchd/factory-watch.plist', 'factory/launchd/factory-watch.plist'],
   ['standards/code-standard.md', 'docs/conventions/code-standard.md'],
   ['templates/rules/code-standard.md', '.claude/rules/code-standard.md'],
 ];
@@ -660,6 +665,16 @@ function planUpgrade(p, version) {
     'templates/config.json',
   );
   ops.push(mergeJson(p, 'factory/config.json', (existing) => addMissing(existing, template)));
+
+  // C7 .gitignore lines for the runtime files of newer versions. The event log sits in factory/logs/, so it needs its
+  // own line only where factory/logs/ is not ignored.
+  ops.push(
+    append(p, '.gitignore', (text) => {
+      const have = new Set(text.split(/\r?\n/).map((line) => line.trim()));
+      const logsIgnored = ['factory/logs/', 'factory/logs', '/factory/logs/', '/factory/logs'].some((line) => have.has(line));
+      return gitignoreBlock([...UPGRADE_IGNORE_LINES, ...(logsIgnored ? [] : ['factory/logs/events.jsonl'])])(text);
+    }),
+  );
 
   // C9 needs judgement, so the skill does it.
   const notes = p.exists('factory/memory.md') ? ['factory/memory.md exists: split it into topic notes (section C step 9).'] : [];

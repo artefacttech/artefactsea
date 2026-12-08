@@ -76,6 +76,64 @@ test('scope guard blocks other places, other tickets and factory state', () => {
   }
 });
 
+test('a retro session writes its worktree, memory and the archive copy there, and its own logs, and nothing more', () => {
+  const f = factory();
+  const retro = { FACTORY_TICKET: 'retro-T-001', FACTORY_RETRO: '1' };
+  const allowed = [
+    join(f.worktree, 'src/regression.test.js'),
+    join(f.worktree, 'factory/memory/currency.md'),
+    join(f.worktree, 'factory/memory/INDEX.md'),
+    join(f.worktree, 'factory/archive/T-001.md'),
+    join(f.home, 'factory/logs/retro-T-001-pr-body.md'),
+    join(f.home, 'factory/logs/promotion-T-001.md'),
+    join(f.home, 'factory/logs/promotion-T-001.terms'),
+  ];
+  for (const path of allowed) assert.equal(edit(f, path, retro).status, 0, path);
+  const blocked = [
+    join(f.worktree, 'factory/archive/T-002.md'),
+    join(f.worktree, 'factory/run.sh'),
+    join(f.worktree, 'factory/config.json'),
+    join(f.worktree, 'factory/usage.csv'),
+    join(f.home, 'factory/memory/currency.md'),
+    join(f.home, 'factory/tickets/T-001.md'),
+    join(f.home, 'factory/tickets/retro-T-001.md'),
+    join(f.home, 'factory/logs/T-001.log'),
+    join(f.home, 'factory/logs/promotion-T-002.md'),
+    join(f.home, 'factory/usage.csv'),
+    join(f.base, 'elsewhere.txt'),
+  ];
+  for (const path of blocked) {
+    const result = edit(f, path, retro);
+    assert.equal(result.status, 2, path);
+    assert.match(result.stderr, /factory guard \(retro-T-001\)/);
+  }
+  assert.equal(edit(f, join(f.worktree, 'factory/memory/currency.md'), { FACTORY_TICKET: 'retro-T-001' }).status, 2, 'without FACTORY_RETRO=1 the name alone gives no retro rights');
+  assert.equal(edit(f, join(f.worktree, 'factory/memory/currency.md'), { FACTORY_TICKET: 'T-001', FACTORY_RETRO: '1' }).status, 2, 'a ticket session gets no retro rights');
+  const shell = (command) => hook(guard, 'bash', { tool_name: 'Bash', tool_input: { command } }, f, retro);
+  assert.equal(shell('cp src/a.js factory/memory/notes.md').status, 0);
+  assert.equal(shell(`echo x > ${f.home}/factory/memory/notes.md`).status, 2);
+  assert.equal(shell('echo x > factory/config.json').status, 2);
+});
+
+test('a session never starts run.sh watch or run.sh retro', () => {
+  const f = factory();
+  const blocked = [
+    `${f.home}/factory/run.sh watch`,
+    'factory/run.sh watch --once',
+    './factory/run.sh retro T-001',
+    `sh ${f.home}/factory/run.sh retro T-001`,
+    'true && factory/run.sh watch --interval 60',
+    'echo "$(factory/run.sh watch --once)"',
+    'nohup "factory/run.sh" watch &',
+  ];
+  for (const command of blocked) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /a session never starts/);
+  }
+  for (const command of [`${f.home}/factory/run.sh board`, 'grep -n "run.sh watch" README.md']) assert.equal(bash(f, command).status, 0, command);
+});
+
 test('scope guard follows a symlink that points out of the worktree', () => {
   const f = factory();
   mkdirSync(join(f.base, 'outside'));
@@ -199,6 +257,7 @@ test('a fourth coder round is denied once the gate failed 3 rounds', () => {
   const denied = launch('factory:coder');
   assert.equal(denied.status, 2);
   assert.match(denied.stderr, /the QC gate failed 3 rounds/);
+  assert.match(denied.stderr, /"Question: the QC gate failed 3 rounds\. [^"]* Recommended: [^"]* Other options: [^"]*"/, 'the reason it asks for has the attention form');
   for (const type of ['factory:reviewer', 'factory:qa', 'general-purpose']) assert.equal(launch(type).status, 0, type);
 });
 
@@ -373,5 +432,5 @@ test('usage stops the ticket when its cost passes the budget', () => {
   const ticket = readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8');
   assert.match(ticket, /^status: needs-human$/m);
   assert.match(ticket, /^cost_usd: 0\.0204$/m, 'the sidechain line is not counted for the main session');
-  assert.match(ticket, /## Needs human\nbudget reached: cost_usd 0\.0204 passed budget_usd 0\.001/);
+  assert.match(ticket, /## Needs human\nQuestion: budget reached: cost_usd 0\.0204 passed budget_usd 0\.001 at \S+ Should the ticket get more budget\? Recommended: \S.* Other options: \S.*\n/);
 });

@@ -51,7 +51,7 @@ A project retro drafts a promotion PR on branch `promote/<project>-<id>`. Before
 
 ## How projects upgrade
 
-`/factory:init --upgrade` compares `factory/VERSION` with the installed plugin, shows the CHANGELOG entries in between, refreshes `factory/run.sh`, the ticket template, `prices.json` and `session-settings.json`, and adds new permission rules. It leaves memory, tickets, the archive, usage and `repo-conventions` untouched, and opens a PR.
+`/factory:init --upgrade` compares `factory/VERSION` with the installed plugin, shows the CHANGELOG entries in between, refreshes `factory/run.sh`, the ticket template, `prices.json`, `session-settings.json` and the launchd template, and adds new permission rules, config keys and `.gitignore` lines. It leaves memory, tickets, the archive, usage and `repo-conventions` untouched, and opens a PR.
 
 ## Test a change before release
 
@@ -103,11 +103,14 @@ Agents and skills never call `gh`, `glab`, `az` or a host API. They call the ada
 | Command | Output |
 |---|---|
 | `run.sh pr create --base B --head H --title T --body-file F` | The PR URL. An open PR for H answers with its URL instead of a second PR |
-| `run.sh pr view <branch or PR URL>` | `{"url","state","number"}`, state `OPEN`, `MERGED` or `CLOSED`. Exit 1 and no output when there is no PR |
+| `run.sh pr view <branch or PR URL>` | `{"url","state","number","mergeable"}`, state `OPEN`, `MERGED` or `CLOSED`, mergeable `true`, `false` (a conflict) or `null` (unknown, or not open). Exit 1 and no output when there is no PR |
+| `run.sh pr checks <branch or PR URL>` | `{"state","failed":[{"name","url"}]}` for the PR head: state `PENDING`, `SUCCESS`, `FAILURE` or `NONE` (no checks). Exit 1 when there is no PR |
 | `run.sh pr comments <branch or PR URL>` | One block per review comment: `[author] file:line` or `[author]`, then the text |
 | `run.sh pr repo` | What the adapter read from the config and the origin URL, for checks |
 
-Exit 2 means a usage, configuration or host error, with the reason on stderr. The merge check in `run.sh sequential`, `parallel` and `status` uses the same adapter.
+Exit 1 means no PR. Exit 2 means a usage, configuration or host error, network errors included, with the reason on stderr. The merge check in `run.sh sequential`, `parallel`, `status` and `watch` and the PR feedback check of `watch` use the same adapter.
+
+`pr checks` reads the checks of the PR head. One failed check gives `FAILURE`, otherwise one running check gives `PENDING`, otherwise any check gives `SUCCESS` (skipped ones included), and no check gives `NONE`. A cancelled or stopped check counts as failed: it never turns green on its own.
 
 Safety:
 
@@ -126,11 +129,24 @@ What each adapter calls, checked against the documentation on 2026-12-09:
 - **bitbucket, Cloud**: `https://api.bitbucket.org/2.0/repositories/{workspace}/{repo}/pullrequests` (create, list with a repeated `state`, get) and `.../pullrequests/{id}/comments`. `DECLINED` and `SUPERSEDED` map to `CLOSED`. Sources: https://dac-static.atlassian.com/cloud/bitbucket/swagger.v3.json (the developer.atlassian.com pages render only with JavaScript), https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/.
 - **bitbucket, Data Center**: `{base}/rest/api/1.0/projects/{key}/repos/{slug}/pull-requests` (create with `fromRef` and `toRef`, list with `at`, `direction=OUTGOING` and `state=ALL`, get) and `.../pull-requests/{id}/activities` for comments. The base is `git_host_url`, or the https remote before `/scm/`. Sources: https://docs.atlassian.com/bitbucket-server/rest/7.21.0/bitbucket-rest.html, https://dac-static.atlassian.com/server/bitbucket/9.6.swagger.v3.json, https://confluence.atlassian.com/bitbucketserver/http-access-tokens-939515499.html.
 - **gitea**: `{base}/api/v1/repos/{owner}/{repo}/pulls` (create, list with `state=all`, get), `.../pulls/{n}/reviews`, `.../reviews/{id}/comments` and `.../issues/{n}/comments`. `merged: true` means `MERGED`. Sources: https://gitea.com/swagger.v1.json, https://docs.gitea.com/development/api-usage.
-- **Credentials**: https://git-scm.com/docs/git-credential. The adapter sets `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS`, so a missing credential fails at once instead of waiting for input.
+- **Credentials**: https://git-scm.com/docs/git-credential.
+
+What `pr checks` and `mergeable` read on each host, checked against the documentation on 2026-12-09:
+
+- **github**: `gh pr checks <n> --json name,bucket,link`. `bucket` is `pass`, `fail`, `pending`, `skipping` or `cancel`; `cancel` counts as failed. `gh pr checks` exits 8 while checks are pending, and the adapter reads the JSON whatever the exit code; "no checks reported" means `NONE`. `mergeable` is the GraphQL `MergeableState` from `gh pr view --json mergeable`: `MERGEABLE` is true, `CONFLICTING` false, `UNKNOWN` null. Resolved review threads come from `gh api graphql`, `reviewThreads { isResolved comments { fullDatabaseId } }`, matched with the REST inline comment ids. Sources: https://cli.github.com/manual/gh_pr_checks, https://cli.github.com/manual/gh_pr_view, https://cli.github.com/manual/gh_pr_list, https://docs.github.com/en/graphql/reference/pulls (`MergeableState`, `PullRequestReviewThread.isResolved`, `PullRequestReviewComment.fullDatabaseId`).
+- **gitlab**: the `head_pipeline` of `GET projects/:id/merge_requests/:iid` through `glab api`. `success` passes, `failed`, `canceling` and `canceled` fail, `skipped` is skipped, every other status is pending, and no pipeline is `NONE`. A failed pipeline names its jobs from `GET projects/:id/pipelines/:id/jobs?scope[]=failed&scope[]=canceled`, without jobs that may fail (`allow_failure`). `mergeable` is false for `has_conflicts: true` or `detailed_merge_status: conflict`, null while `detailed_merge_status` is `unchecked`, `checking`, `preparing` or `approvals_syncing`, and true otherwise. Comments are resolved when a note is `resolvable` and `resolved`. Sources: https://docs.gitlab.com/api/merge_requests/, https://docs.gitlab.com/api/pipelines/, https://docs.gitlab.com/api/jobs/, https://docs.gitlab.com/api/discussions/.
+- **azure**: `az repos pr policy list --id <n>`, the policy evaluations of the PR, filtered to the Build policy (`0609b952-1397-4640-95ec-e00a01b2c241`) and the Status policy (`cbdc66da-9728-4af8-aada-9a5a32e4a226`, or display name `Status`). `approved` passes, `rejected` and `broken` fail, `queued` and `running` are pending, `notApplicable` is skipped. Reviewer, comment and work item policies are left out. A failed build links `<org>/<project>/_build/results?buildId=<id>` from the evaluation context. `mergeable` is the PR's `mergeStatus`: `succeeded` true, `conflicts` false, anything else null. A thread with status `fixed`, `wontFix`, `closed` or `byDesign` is resolved. Sources: https://learn.microsoft.com/en-us/cli/azure/repos/pr/policy, https://learn.microsoft.com/en-us/rest/api/azure/devops/policy/evaluations/list?view=azure-devops-rest-7.1, https://learn.microsoft.com/en-us/rest/api/azure/devops/policy/configurations/create?view=azure-devops-rest-7.1 (the Build policy id), https://learn.microsoft.com/en-us/rest/api/azure/devops/git/pull-requests/get-pull-request?view=azure-devops-rest-7.1 (`mergeStatus`), https://learn.microsoft.com/en-us/rest/api/azure/devops/git/pull-request-threads/list?view=azure-devops-rest-7.1 (`CommentThreadStatus`).
+- **bitbucket, Cloud**: the commit statuses of the PR head, `GET /repositories/{workspace}/{repo}/commit/{source.commit.hash}/statuses`. `SUCCESSFUL` passes, `FAILED` and `STOPPED` fail, `INPROGRESS` is pending. The pull request resource has no mergeability field, so `mergeable` comes from `GET .../pullrequests/{id}/mergeability/checks`: the check with `type: git_mergeability_check` gives `reason: clean` true and `reason: conflicts` false; no reason gives null. A comment with a `resolution` is resolved. Source: https://dac-static.atlassian.com/cloud/bitbucket/swagger.v3.json (`commitstatus`, `pullrequest_mergeability_checks`, `git_mergeability_check`, `pullrequest_comment.resolution`).
+- **bitbucket, Data Center**: the build statuses of `fromRef.latestCommit` from `GET {base}/rest/build-status/latest/commits/{commit}`, the endpoint that lists every status of a commit. `SUCCESSFUL` passes, `FAILED` and `CANCELLED` fail, `INPROGRESS` and `UNKNOWN` are pending. `mergeable` comes from `GET .../pull-requests/{id}/merge`: `conflicted: true` or `outcome: CONFLICTED` false, `outcome: CLEAN` true, `UNKNOWN` null. A comment with `state: RESOLVED` or `threadResolved: true` is resolved. Sources: https://dac-static.atlassian.com/server/bitbucket/9.6.swagger.v3.json (`RestPullRequestMergeability`, `RestBuildStatus`, `RestComment`), https://docs.atlassian.com/bitbucket-server/rest/7.21.0/bitbucket-build-rest.html.
+- **gitea**: the combined status of `head.sha`, `GET /repos/{owner}/{repo}/commits/{sha}/status`, read per entry of `statuses` by its `status` field. `success` and `warning` pass, `skipped` is skipped, `pending` is pending, `error` and `failure` fail. `mergeable` is the pull request's `mergeable` boolean. A review comment with a `resolver` is resolved. Source: https://gitea.com/swagger.v1.json (`PullRequest.mergeable`, `CombinedStatus`, `CommitStatus`, `PullReviewComment.resolver`). The adapter sets `GIT_TERMINAL_PROMPT=0` and an empty `GIT_ASKPASS`, so a missing credential fails at once instead of waiting for input.
 
 Known limits of the adapter:
 
 - No adapter ran against a real account. The tests use fake `gh`, `glab` and `az` programs and a local server that fakes the Bitbucket and Gitea APIs.
+- The Azure Status policy id is not in the Microsoft Learn pages. It comes from Microsoft's `terraform-provider-azuredevops` source, and the adapter matches the display name `Status` too.
+- Gitea's `mergeable` is a plain boolean: it reads `false` while the server still computes it. The watcher marks a conflict only when the ticket branch lacks commits of the base, so a wrong `false` does no harm there. `pr view` prints what the host says.
+- The Bitbucket Data Center build-status endpoint is marked deprecated since 7.14 and is still in 9.6. The newer `.../commits/{id}/builds` endpoint returns one status for a given key, so it cannot list a commit's checks.
+- The output of `gh pr checks` for a PR without checks is not documented. The adapter treats the message "no checks reported" as `NONE`.
 - The `az devops invoke` area `git` and resource `pullRequestThreads` are not in the documentation. `pr comments` on Azure stays unproven until it runs against a real organization.
 - `az repos pr create` takes the description one line per argument. The adapter escapes a line that starts with `-` and has no space, and shortens a description over 4000 characters. That limit comes from the Azure DevOps web form, not from the REST documentation.
 - Bitbucket Cloud API tokens: git takes the Bitbucket username with the token, and the REST API takes the Atlassian account email or a Bearer token. The adapter sends Basic auth first and retries with Bearer on HTTP 401. A credential with the user `x-token-auth` or `x-bitbucket-api-token-auth` goes as Bearer at once.
@@ -140,6 +156,363 @@ Known limits of the adapter:
 - `gh` and `glab` lists stop at 100 PRs per branch and 100 comments. The REST adapters read at most 50 pages.
 - An ssh remote on a self-hosted host needs `git_host_url`. The REST adapters need an HTTPS credential in git's helper even when git pushes over ssh. A helper that stores credentials per path (`credential.useHttpPath`) is asked without a path.
 - `tea` is archived, and its pull request aliases were not checked. The project rules deny every `tea pr`, `tea pull` and `tea pulls` command, and `gt pr merge` for its successor (https://about.gitea.com/products/tea/).
+
+## Unattended mode (1.3.0)
+
+`factory/run.sh watch` runs the factory on its own. It is a fixed loop in `run.sh`. No model decides what runs next, and no outside tool is needed. A person still merges every PR.
+
+### What a tick does
+
+A tick runs at start, then every `watch_interval_seconds` from `factory/config.json` (default 300) or `--interval <seconds>`.
+
+1. **Config.** It reads `factory/config.json` again, so a change takes effect on the next tick without a restart. A file that does not parse keeps the last good copy, and the log says why.
+2. **Reconcile.** It compares the tickets in `running` or `qc-gate` and the session records in `factory/.sessions/` with the processes that run. See "Crash recovery" below.
+3. **Host work**, skipped while the host backs off:
+   1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`.
+   2. **Checkout sync.** It fast-forwards the main checkout to `origin/<default branch>`. See below.
+   3. **PR feedback.** It reads the checks, the unresolved review comments and the mergeability of every `pr-open` ticket. See below.
+   4. **Retro.** It starts one retro for a merged ticket when `auto_retro` allows it. See below.
+4. **Free slots.** It starts every startable ticket that fits a free slot, with the rules of `parallel`: dependencies merged, no shared expected file, one `exclusive` ticket at a time, `slots.count`, the budgets, the 3-round limit and the daily cap. It never waits for a running session.
+5. **Board.** It rewrites `factory/BOARD.md` and records the tick time for `run.sh status`.
+6. **Sleep.** A session that ends wakes the loop early, so a free slot fills at once.
+
+Each event is one line on stdout and in `factory/logs/watch.log`, and one JSON object in `factory/logs/events.jsonl`. A repeated wait, such as a skipped sync, is logged once until its reason changes.
+
+Options:
+
+- `--once` runs one tick, then waits for the sessions it started or adopted. Use it from cron and in tests.
+- `--local` runs tickets in local mode and starts no retro.
+- `--print-launchd` prints the launchd agent. See below.
+
+### Crash recovery
+
+`run.sh` writes `factory/.sessions/<id>.json` when it starts a session, for tickets and retros, and removes it once it has handled the session's end. The record holds the session id, the log path and offset, the status the ticket had, the session's pid and process start time, and the pid and start time of the `run.sh` that follows it. Sessions cannot write that folder.
+
+On watcher start and every tick:
+
+- A record whose `run.sh` still runs is left to that `run.sh`, for example a `parallel` run or a person's `run.sh retro`.
+- A session whose `run.sh` stopped but whose process still runs is adopted. The watcher keeps its slot, waits for its process to end, and then handles its end as its own: notifications, the gate limit and a ticket left mid-line. So a watcher killed with SIGKILL, or stopped by launchd after `ExitTimeOut`, loses no session and starts no second one.
+- A session that ended while no `run.sh` watched gets the normal end-of-session handling when its log ends with the result line `claude -p` writes last.
+- A lost session, with no process and no result line, gets one automatic restart: status back to `ready` (or `stale` when it started stale), `lost_sessions: 1`, and the Work log line `session lost at <time>, restarted`. The second loss sets `needs-human` with the reason and a recommended action. Set `lost_sessions` to 0 to allow another restart.
+- A ticket in `running` or `qc-gate` without any record is judged by the end of `factory/logs/<id>.log` in the same way.
+- Retros: an adopted retro gets the retro lock. A retro whose session ended gets its PR check, then its worktree, slot and record are removed and the lock released. A lost retro is tried once more on a later tick (`retro_lost: 1`); the second loss notifies `retro-failed`. A retro lock whose owner no longer runs is released and its worktree removed.
+
+### Locks
+
+`factory/.watch.lock` and `factory/.retro.lock` hold JSON: `{"owner", "pid", "start"}`, where `start` is the process start time from `ps -o lstart=`. A lock counts as held only while a process with that pid and that start time runs. A pid that the system gave to another process therefore does not keep a dead lock alive, and the next watcher or retro takes it over with a `lock-takeover` event. A lock without a pid, such as the one an interactive `/factory:retro` writes, is never taken over.
+
+### Host outages
+
+The adapter tells a host failure from "no PR": `run.sh pr view` and `pr checks` exit 1 when there is no PR, and 2 on a usage, configuration or host error, network errors included. Inside the watcher, a host failure in the merge check, the PR feedback check or the retro check:
+
+- skips the rest of the host work for that tick;
+- backs off: the next host check waits the tick interval times 2 per failure in a row (2, 4, 8 times), at most 30 minutes;
+- leaves local work running: reconcile, free slots and the board go on every tick;
+- notifies `host-down` once, after 3 failures in a row, and `host-up` once, at the first success after that.
+
+`run.sh status` shows the failures in a row and the time of the next try.
+
+### PR feedback
+
+Each tick, the watcher reads every `pr-open` ticket's PR with `pr view`, `pr checks` and the review comments:
+
+- a failed check sends the check name and its log link;
+- a new unresolved review comment sends the author, the file and line, and the text. Resolved comments and empty reviews stay out;
+- `mergeable: false` sends a conflict and sets `stale`, so `run.sh` rebases the branch before the session. That works when the base moved outside the factory too. A branch that already contains the base is not marked: hosts report `false` for a while when they recompute mergeability.
+
+New items go into the ticket under "PR feedback" as `### Feedback round N, <time>`, and the ticket goes back to `ready` (or `stale`) for the ticket session. Section 9 of the `ticket` skill answers it: CI failures go to the coder with the check names and links, comments go through `receiving-code-review`, and the full gate runs again.
+
+- `feedback_fp` in the ticket holds a fingerprint per delivered item: a check by name and log link, a comment by id and text, a conflict by base commit. The same item is never sent twice. A rerun of a check has a new link, so a new failure counts.
+- Each round raises `loop_count`. A round that reaches 3 sets `needs-human` instead of starting a session, and the round stays in the ticket for the person.
+- The rounds run inside the ticket's budget, and a round does not start while the daily cap is reached.
+
+### Ready means green
+
+The ticket field `ci` holds the state of the PR's checks: `pending`, `green`, `red` or `none`. The board shows a `pr-open` ticket with pending checks in "Awaiting CI", and "Awaiting Merge" holds only the rest. `pr-ready` is notified once when the checks turn green, or when the PR has no checks on two ticks in a row, and only while the host reports no conflict. A host can take a moment to register the checks of a new push, so one tick without checks counts as pending.
+
+### Daily spending cap
+
+`daily_budget_usd` in `factory/config.json` (default 25; 0 turns it off) caps the spend per UTC day. Today's spend is the `cost_usd` sum of the rows in `factory/usage.csv` whose last activity is today.
+
+- Before it starts a ticket, a retro or a feedback round, `run.sh` sums today's spend. At or over the cap it starts nothing, logs it, and notifies `budget-cap` once per day.
+- A session gets `--max-budget-usd` = the smaller of what the ticket has left and what the day has left. A retro gets the smaller of `retro_budget_usd` and the day.
+- A session that stops at the day's limit is no budget problem of its ticket: the ticket goes back to `ready` (or `stale`) with a Work log line, and nothing else starts that day.
+
+### Attention items
+
+Every needs-human reason has one line: `Question: ... Recommended: ... Other options: ...`. `run.sh` writes its reasons in that form in code, the usage hook writes the budget reason that way, and the `ticket` skill tells the main session to. Command output, such as a failing test, follows the line in the ticket. `notify_command` gets the line in `FACTORY_REASON`.
+
+### Observability
+
+`factory/logs/events.jsonl` has one JSON object per event: `time`, `event`, `ticket`, `status`, `cost_usd` and `detail`. Events include `watch-start`, `watch-stop`, `session-start`, `session-end`, `session-adopted`, `session-lost`, `session-restarted`, `needs-human`, `pr-opened`, `pr-feedback`, `pr-ready`, `merged`, `stale`, `paused`, `retro-start`, `retro-end`, `retro-pr-opened`, `retro-lost`, `retro-failed`, `retro-lock-released`, `host-failure`, `host-down`, `host-up`, `budget-cap`, `lock-takeover`, `notify-failed` and `tick-failed`.
+
+```
+factory/run.sh events [--ticket <id>] [--since <ISO time>] [--json]
+```
+
+prints one line per event, or the JSON lines with `--json`. `factory/run.sh status` starts with a health block:
+
+```
+Health
+  watcher:        running, pid 4242
+  last tick:      2026-12-09T10:00:00Z (40 s ago)
+  host failures:  0 in a row
+  spend today:    3.20 of 25.00 USD (UTC 2026-12-09)
+  slots in use:   2 of 3
+  sessions:       2 tracked: T-004 pid 5101 running, retro-T-002 pid 5120 running
+```
+
+### Telemetry
+
+The `telemetry` block of `factory/config.json` is off by default:
+
+```json
+"telemetry": {
+  "enabled": false,
+  "otlp_endpoint": "http://localhost:4317",
+  "protocol": "grpc",
+  "metrics": true,
+  "logs": true,
+  "traces": false,
+  "metrics_temporality": "cumulative",
+  "headers_env": "",
+  "log_tool_details": false
+}
+```
+
+When `enabled` is `true`, `run.sh` sets these variables, all from the Claude Code monitoring documentation (https://code.claude.com/docs/en/monitoring-usage), for every ticket and retro session, and for no other process:
+
+| Variable | Value |
+|---|---|
+| `CLAUDE_CODE_ENABLE_TELEMETRY` | `1` |
+| `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp`, or `none` when `metrics` or `logs` is `false` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_ENDPOINT` | `protocol` and `otlp_endpoint` |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `metrics_temporality`. Prometheus needs `cumulative` |
+| `OTEL_RESOURCE_ATTRIBUTES` | `factory.project=<folder>,factory.ticket=<id>,factory.line=<line>,factory.kind=<ticket or retro>`, after any value the environment has. A retro carries the merged ticket's id |
+| `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER` | `1` and `otlp`, only when `traces` is `true` |
+| `OTEL_LOG_TOOL_DETAILS` | `1`, only when `log_tool_details` is `true`. It logs Bash commands and tool input, and it makes the factory agents' names appear in the cost metrics instead of `custom` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | The value of the environment variable that `headers_env` names, for example `FACTORY_OTEL_HEADERS` |
+
+Auth headers never live in `factory/config.json`, which is committed. A `headers` key there is ignored, and the log says so. Set the variable in the watcher's environment, for example in the `EnvironmentVariables` of the launchd plist. Claude Code does not pass `OTEL_*` variables to the commands it runs.
+
+When `enabled` is `false`, `run.sh` adds none of them. Variables already in the environment `run.sh` was started from pass through unchanged, and managed settings still apply.
+
+The plugin has a local stack in `templates/monitoring/`: an OpenTelemetry collector, Prometheus and Grafana, with the dashboard "Factory sessions" (sessions, commits, pull requests, tokens, cost per ticket, per agent and per day, and tool permission decisions). It runs once per machine:
+
+1. Copy the folder from a clone of `artefacttech/artefactsea`: `cp -R plugins/factory/templates/monitoring ~/factory-monitoring`.
+2. `cd ~/factory-monitoring && docker compose up -d`. The collector takes OTLP on `localhost:4317` (gRPC) and `localhost:4318` (HTTP). Prometheus listens on `localhost:9090`, Grafana on `localhost:3000` (first login `admin` / `admin`). Every port binds to `127.0.0.1` only.
+3. Set `"enabled": true` in the `telemetry` block of each project's `factory/config.json`. The next tick uses it.
+4. Open Grafana, folder Factory, dashboard "Factory sessions".
+
+The dashboard reads short-lived counters: each session is its own series, so it sums the largest value of each series in the range. `factory/run.sh report`, from `usage.csv`, stays the cost of record.
+
+### Checkout sync
+
+The sync replaces the manual pull after a merge. It runs only when the main checkout is on the default branch and `origin/<default branch>` is a fast-forward of it.
+
+1. It saves the rows of the local `factory/usage.csv`.
+2. It restores `factory/BOARD.md` and `factory/usage.csv` to HEAD.
+3. It fast-forwards.
+4. It adds back every saved row the new `usage.csv` lacks, under the same header, with no duplicates. A row's identity is ticket, session, agent id and model. The local copy of a row wins, because the usage hook rewrites a run's rows in place.
+5. It rebuilds the board.
+
+A change to any other tracked file skips the sync, and the log names the files. The sync never stashes, resets or forces. It holds the usage hook's lock while it replaces `usage.csv`. When the fast-forward fails, it writes the saved `usage.csv` back.
+
+### Automatic retro
+
+`auto_retro` in `factory/config.json` is `true` by default. A tick starts a retro for the first ticket with status `merged` and no archive copy, when both hold:
+
+- no retro runs, and `factory/.retro.lock` is free;
+- no `factory/retro-*` or `factory/seed-*` branch on the remote has an open PR. The tick lists the branches with `git ls-remote` and asks the adapter for each PR. An open retro or seed PR changes `factory/memory/`, so the next retro waits for its merge.
+
+The retro runs as `factory/run.sh retro <id>`. A person can run that command too. `run.sh` does the mechanical parts in code:
+
+- It takes `factory/.retro.lock`, with its pid and start time, so a dead owner's lock is taken over.
+- It creates `factory/retro-<id>` from `origin/<default branch>` in `../factory-worktrees/<repository>/retro-<id>`, writes the slot env file for slot `slots.count + 1`, and runs the install command.
+- It copies `factory/usage.csv` into the worktree, and writes a board there that shows the ticket done.
+- It starts `claude -p "/factory:retro <id>"` in the worktree. The settings come from `session-settings.json` like a ticket session's: the same sandbox, the retro worktree as the write area, and the `retro` block, which allows `factory/memory/` and `factory/archive/` in the worktree only. The session gets `FACTORY_TICKET=retro-<id>`, so `run.sh pr create` accepts only the head `factory/retro-<id>`, and `FACTORY_RETRO=1`. Its budget is `retro_budget_usd` (default 1.00 USD), capped by what the day has left.
+- After the session it sets the ticket `done` in the main checkout when the retro PR exists, removes the worktree and releases the lock. The branch stays for the PR.
+
+The session does the learning: the merge check, regression tests, memory lines, promotion drafts, the archive copy, `memcheck`, the commit, the push and `run.sh pr create`. The guard lets it write its worktree, `factory/memory/` and `factory/archive/<id>.md` there, and its own logs `retro-<id>*` and `promotion-<id>*`. Nothing else.
+
+A retro that ends without a PR leaves the ticket `merged`. The watcher does not repeat it. A closed retro PR also stops the next try. Both need a person.
+
+### Start it in a terminal
+
+```
+factory/run.sh watch
+```
+
+- One watcher runs per checkout. `factory/.watch.lock` holds its pid and start time. A second watcher exits with code 1. A lock whose process no longer runs is taken over.
+- `sequential` and `parallel` refuse to start next to a live watcher, because both would start the same ready ticket.
+- The first Ctrl-C or SIGTERM stops new work and waits for the running sessions. The sessions run in their own process group, so the Ctrl-C reaches only `run.sh`. A second signal ends the sessions, sets their tickets `needs-human`, releases the locks and exits.
+
+The project rules allow `Bash(factory/run.sh watch *)` for the person. Sessions never get it: `run.sh` drops that rule from the project rules it copies into a session, `session-settings.json` denies `run.sh watch` and `run.sh retro`, and the guard denies both. `run.sh watch` and `run.sh retro` also refuse to run when `FACTORY_TICKET` is set.
+
+### Start it with launchd (macOS)
+
+```
+factory/run.sh watch --print-launchd
+```
+
+It prints a filled copy of `templates/launchd/factory-watch.plist` on stdout and the `launchctl` commands on stderr. It writes nothing into `~/Library` and loads nothing.
+
+- `WorkingDirectory` is the main checkout. `ProgramArguments` is `<checkout>/factory/run.sh watch`, plus `--interval` and `--local` when you print with them.
+- `PATH` holds the folders of `claude`, `git`, `node` and the host CLI (`gh`, `glab` or `az`) found at print time, then the system folders. launchd does not read your shell profile.
+- `RunAtLoad` and `KeepAlive` are on, with a 60-second `ThrottleInterval`. Output goes to `factory/logs/watch.stdout.log` and `factory/logs/watch.stderr.log`.
+- `ExitTimeOut` is 900 seconds. On `launchctl bootout` or a stop, launchd sends SIGTERM: the watcher starts no new work and waits for its sessions. After 900 seconds launchd sends SIGKILL. Sessions run in their own process group, so they keep running, and the next watcher adopts them.
+
+Save it and load it yourself:
+
+```
+factory/run.sh watch --print-launchd > ~/Library/LaunchAgents/com.factory.watch.<folder>.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.factory.watch.<folder>.plist
+```
+
+Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print the plist again after you move the checkout or install a tool elsewhere.
+
+### Notifications
+
+`notify_command` in `factory/config.json` is `""` by default. When it is set, `run.sh` runs it through `/bin/sh` in the main checkout on these events:
+
+| `FACTORY_EVENT` | When |
+|---|---|
+| `needs-human` | A ticket enters `needs-human`, set by `run.sh`, the session or the usage hook |
+| `pr-opened` | A ticket session opened a new PR |
+| `pr-ready` | The PR's checks turned green, or it has none, and the host reports no conflict |
+| `retro-pr-opened` | A retro session opened its PR and the ticket is `done` |
+| `retro-failed` | A retro stopped without a PR, or was lost twice |
+| `host-down` | The git host failed 3 checks in a row |
+| `host-up` | The git host answers again after `host-down` |
+| `budget-cap` | Today's spend reached `daily_budget_usd`. Once per UTC day |
+
+The command gets `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. `FACTORY_REASON` holds the attention line for `needs-human`, `retro-failed`, `host-down` and `budget-cap`. `run.sh` never puts these values into the command text, so a reason cannot inject a command. Quote them in your command, as below. A failing or hanging command is logged and stopped after 30 seconds. It never stops the factory. The sequential and parallel runs notify too.
+
+A macOS notification. The values go to AppleScript as arguments, never as script text:
+
+```json
+"notify_command": "osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \"factory $FACTORY_EVENT $FACTORY_TICKET_ID\" \"$FACTORY_REASON $FACTORY_URL\""
+```
+
+A Slack message. `factory/config.json` is committed, so the webhook URL stays in your own script outside the repository:
+
+```json
+"notify_command": "$HOME/bin/factory-notify"
+```
+
+```sh
+#!/bin/sh
+# ~/bin/factory-notify. The webhook URL lives in a file only you can read.
+webhook=$(cat "$HOME/.config/factory/slack-webhook")
+node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `factory ${e.FACTORY_EVENT} ${e.FACTORY_TICKET_ID} ${e.FACTORY_STATUS}: ${e.FACTORY_REASON} ${e.FACTORY_URL}` }))' |
+  curl -sS --fail -X POST -H 'Content-Type: application/json' --data-binary @- "$webhook"
+```
+
+`node` builds the JSON, so a quote in a reason cannot break the message.
+
+### Upgrades
+
+`/factory:init --upgrade` adds the missing config keys (`daily_budget_usd` and the `telemetry` block, off) and appends the `.gitignore` lines an older project lacks: `factory/.retro.lock`, `factory/.watch.lock`, `factory/.sessions/`, and `factory/logs/events.jsonl` when `factory/logs/` is not ignored.
+
+### What still needs a person
+
+- Merging every PR: ticket PRs, retro PRs, seed PRs and promotion PRs. The watcher never merges.
+- Tickets in `needs-human`. Read the reason, act on it and set `status: ready`. The next tick picks the ticket up.
+- Seed approvals. `/factory:seed` runs in an interactive session, and its PR waits for a person. Retros wait while it is open.
+- A retro that ended without a PR, or whose PR was closed. Fix the cause and run `factory/run.sh retro <id>`, or set the ticket `done`.
+- Local changes to tracked files in the main checkout. They block the sync until you commit or discard them.
+- A merged change to `factory/run.sh`. The log asks for a restart of the watcher. `launchctl kickstart -k gui/$(id -u)/com.factory.watch.<folder>` restarts the agent. `factory/config.json` needs no restart: each tick reads it.
+- Local-mode tickets. Their PR body is a file, so no merge check sees them.
+- `factory/run.sh cleanup` after retro PRs merge. The watcher removes no ticket worktree.
+
+### Limits
+
+- Only `run.sh watch` reconciles. A `sequential` or `parallel` run that dies leaves its records for the next watcher.
+- A ticket in `running` with no record and a live session from a `run.sh` older than 1.3.0 counts as lost. Stop the old sessions before the upgrade.
+- The PR feedback check runs only in `run.sh watch`, once per tick, so feedback arrives up to one interval late.
+- The adapter reads at most 100 review threads of 100 comments each through `gh api graphql`, 100 failed jobs on GitLab, and the page limits of each REST host.
+- The coder cannot open CI log links from the sandbox. It reproduces a failure with the local test, lint and build commands, and records `unclear` when it cannot.
+- Today's spend counts what `usage.csv` holds. A session that runs while the day turns counts on the day of its last activity.
+- `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks and watcher state live in `factory/.sessions/` and the lock files, which sessions cannot write.
+- The loop ran only against the fake `claude`, the fake host CLIs and the fake REST servers of the tests. See the CHANGELOG for what a live run must still prove.
+
+## Watching the agents
+
+Three commands show a person that the agents work: `top`, `follow` and `monitor`. They live in `factory/monitor.mjs`, and `run.sh` hands them over. They read the ticket files, the ticket logs, `factory/usage.csv` and the lock files. They write nothing and start no session. They refuse to run inside a factory session.
+
+### top
+
+```
+factory/run.sh top
+```
+
+A full-screen dashboard. It redraws every 2 seconds and fits the terminal width. It restores the terminal when it exits, also on Ctrl-C.
+
+- The header shows the project, the time, whether the watcher in `factory/.watch.lock` runs, today's spend from `factory/usage.csv`, and the tickets per status.
+- One row per ticket that is not `done` or `merged`, running tickets first. A row shows the line, the status, the agent at work, its latest action in plain words, how long ago that was, the elapsed time, the gate round, the cost so far and the PR.
+- The agent at work is the newest agent the main session launched whose report has not arrived, else `main`. `qa +2` means two more agents work next to it, as in the gate.
+- The latest action reads like `Bash: npm test`, `Read src/routes.js` or `running tests: npm test`. The last one is a test command that has not returned yet.
+- `●` marks a ticket whose log changed in the last minute. `!` marks a `running` or `qc-gate` ticket whose log has been silent for over 10 minutes, or that has no log.
+- A `needs-human` row shows the first line of its reason. A `pr-open` row shows how its last session ended.
+- The last 8 lines of `factory/logs/watch.log` follow the table, when a watcher has run.
+- `q` quits. A number opens that ticket in `follow`. `q` there comes back to `top`.
+
+`factory/run.sh top --once` prints one frame and exits. So does `top` when its output goes to a pipe. `--width <columns>` sets the width of that frame. Narrow terminals drop the PR column first, then the line, the gate round, the elapsed time, the cost and the time since the action.
+
+### follow
+
+```
+factory/run.sh follow T-013
+factory/run.sh follow T-013 --from-start
+```
+
+A live stream of one ticket log, like `tail -f`. Each event is one line: the time, the agent in its own color, and what happened. The agent launches with its task, each tool call, the agent reports with their first line, the gate verdicts and the session result with its cost:
+
+```
+23:34:29  reviewer   launched: Review T-013 round 1
+23:34:31  security   launched: Security check T-013 round 1
+23:34:32  qa         launched: QA T-013 round 1
+23:34:35  qa         Bash: npm test
+23:34:36  security   finished: security: PASS
+23:34:43  qa         finished: qa: PASS
+23:34:45  reviewer   finished: reviewer: PASS
+23:34:53  po         launched: PO acceptance T-013
+23:35:01  po         finished: po: ACCEPT
+```
+
+- Without `--from-start` it prints the last 30 events, then follows.
+- It stops at the session's result line, so it also prints a finished log and exits. `--follow` keeps watching for the next session of the ticket, as after a rerun.
+- It also stops when the ticket no longer runs and its log has been quiet for a minute.
+- A failed tool call or a denied one prints its first line. Tool results never print.
+- `follow retro-T-012` follows a retro session.
+
+### monitor
+
+```
+factory/run.sh monitor
+```
+
+With tmux, `monitor` opens the tmux session `factory-<project folder>`, or attaches to it when it runs. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
+
+Without tmux, `monitor` prints one line with the install command and runs `top`. Install tmux:
+
+- macOS: `brew install tmux`
+- Debian and Ubuntu: `sudo apt install tmux`
+- Fedora: `sudo dnf install tmux`
+
+### How it reads the logs
+
+- A ticket log is the `stream-json` output of `claude -p`. Each run appends a session to it.
+- The main session launches agents with the Agent tool. A subagent's events carry `parent_tool_use_id`, the id of that Agent call. Its report is the tool result of the same call.
+- `top` keeps a file offset per log and reads only the new bytes, so a redraw stays cheap with many tickets.
+- A partial last line waits for its newline. A line that is no JSON, such as a warning on stderr, prints as `stderr`. Unknown event types print nothing. A line over 16 MiB is skipped.
+- Logs from older plugin versions work: the `Task` tool name, subagent events without a launch line, and several sessions in one log.
+
+### Limits
+
+- The cost column is `cost_usd` of the ticket. The usage hook updates it when an agent finishes, so the main session's share arrives at its end.
+- Today's spend counts the `usage.csv` rows that finished today, local time.
+- The tests ran `top`, `follow` and `monitor` against recorded logs and a fake `tmux`. See the CHANGELOG for what a live run must still prove.
 
 ## Models
 
@@ -195,6 +568,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Gate round limit | The main session sets `needs-human` when `loop_count` reaches 3 (B6) | Also enforced in code: the guard hook denies a fourth coder launch, and `run.sh` stops a session that ends at `loop_count` 3 and refuses to restart such a ticket | The model counted the rounds itself, and no proof run reached 3, because the coder stops early on a failure it cannot fix |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
+| Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that reconciles sessions after a crash, checks merges, pulls the main checkout, routes PR feedback back to the ticket, starts retros through `run.sh retro` and fills free slots, within a daily spending cap | `run.sh` stopped at "no startable ticket left", and every merge, CI failure and review comment needed a person to rerun it |
 
 ## Known limits
 

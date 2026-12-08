@@ -12,7 +12,12 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 | `factory/run.sh sequential` | Runs ready tickets one by one |
 | `factory/run.sh parallel` | Runs up to 3 ready tickets at once |
 | `factory/run.sh sequential --local` | Runs without push or PR |
+| `factory/run.sh watch` | Runs the factory unattended: merge check, pull, retro and free slots, every 5 minutes by default |
+| `factory/run.sh watch --print-launchd` | Prints a launchd agent that keeps the watcher running on macOS |
 | `factory/run.sh status` | Step, loop count, time, cost and PR per ticket |
+| `factory/run.sh top` | Live dashboard: the agent at work in each open ticket, its latest action, times and cost |
+| `factory/run.sh follow T-001` | Prints the events of T-001 as they happen, like `tail -f` |
+| `factory/run.sh monitor` | `top` and one `follow` pane per running ticket, in tmux |
 | `factory/run.sh board` | Regenerates `factory/BOARD.md` |
 | `factory/run.sh report` | Tokens and cost per ticket, agent and line |
 | `factory/run.sh memcheck` | Checks memory links and `factory/memory/INDEX.md` |
@@ -20,6 +25,7 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 | `factory/run.sh pr comments <branch or URL>` | Review comments of a PR |
 | `factory/run.sh pr repo` | What the factory read from `git_host`, `git_host_url` and the origin remote |
 | `/factory:retro T-001` | Learns from T-001 after you merge its PR |
+| `factory/run.sh retro T-001` | The same retro in a headless session, as the watcher runs it |
 | `/factory:audit` | Full security audit, for example before a release |
 | `factory/run.sh cleanup` | Removes worktrees and branches of merged tickets |
 | `/factory:init --upgrade` | Brings this project to a new plugin version |
@@ -36,11 +42,40 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 5. A failed gate sends the findings back to the coder. After 3 failed rounds the ticket stops with `needs-human`.
 6. On a pass the branch is rebased, pushed, and a PR opens.
 7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`.
-8. `/factory:retro <id>` adds tests and memory notes and archives the ticket.
+8. `/factory:retro <id>` adds tests and memory notes and archives the ticket. The watcher starts it on its own.
+
+## Unattended mode
+
+`factory/run.sh watch` runs the factory on its own. Each tick, every `watch_interval_seconds` in `factory/config.json` (default 300):
+
+1. It re-reads `factory/config.json` and checks its sessions. A session whose `run.sh` stopped is adopted while it runs. A session that stopped without a result restarts once; the second loss sets `needs-human`.
+2. It checks the open PRs. A merge sets the ticket `merged` and marks the other open PRs `stale`. A failed check, a new unresolved review comment or a conflict writes a "PR feedback" round into the ticket and sends it back to work. The board shows a PR in "Awaiting CI" until its checks are green.
+3. It pulls the default branch into this checkout, when that is a fast-forward and only `factory/BOARD.md` and `factory/usage.csv` changed here. It keeps the local usage rows. Any other local change to a tracked file skips the pull, and `factory/logs/watch.log` says why.
+4. It starts one retro for a merged ticket, when `auto_retro` is `true` and no retro or seed PR is open. The retro opens a PR. Its budget is `retro_budget_usd`.
+5. It starts every ready ticket that fits a free slot, with the same rules as `parallel`, until today's spend reaches `daily_budget_usd` (default 25 USD, UTC day).
+6. It rewrites `factory/BOARD.md`, then sleeps. When the git host fails, its PR checks back off up to 30 minutes, and local work goes on.
+
+`factory/run.sh status` starts with a health block: the watcher, its last tick, host failures, today's spend, slots and sessions. `factory/run.sh events [--ticket <id>] [--since <ISO time>]` reads `factory/logs/events.jsonl`.
+
+Start it in a terminal with `factory/run.sh watch`. The first Ctrl-C stops new work and waits for the running sessions. The second ends them. One watcher runs per checkout: `factory/.watch.lock` holds its pid. While it runs, `sequential` and `parallel` refuse to start.
+
+To keep it running on macOS, run `factory/run.sh watch --print-launchd`. It prints the agent and the two `launchctl` commands. It writes nothing itself.
+
+`notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `pr-ready`, `retro-pr-opened`, `retro-failed`, `host-down`, `host-up` and `budget-cap`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
+
+A person still merges every PR, handles `needs-human` tickets and approves seed PRs.
+
+## Watching the agents
+
+- `factory/run.sh top` redraws the open tickets every 2 seconds: the agent at work, its latest action, how long ago, the elapsed time, the gate round, the cost and the PR. `●` means the ticket's log changed in the last minute. `!` means a `running` or `qc-gate` ticket's log has been silent for over 10 minutes: follow it, or read its log. `q` quits. A number follows that ticket.
+- `factory/run.sh follow <id>` prints one line per event of `factory/logs/<id>.log`: agent launches, tool calls, agent reports, gate verdicts and the session result with its cost. It starts with the last 30 events. `--from-start` prints them all. It exits at the session's result line. `--follow` keeps watching.
+- `factory/run.sh monitor` opens the tmux session `factory-<project folder>` with `top` and one `follow` pane per running ticket. Panes open and close as tickets start and stop. Detach with Ctrl-b d. Without tmux it runs `top`. Install tmux with `brew install tmux` on macOS or `sudo apt install tmux` on Debian and Ubuntu.
+
+They only read files. They do not run inside a factory session.
 
 ## Git host
 
-`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view` and `pr comments`. None of them can merge, close, approve or delete. You merge every PR.
+`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge every PR.
 
 ## Status values
 
@@ -50,8 +85,8 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 | `running` | A production line step is working |
 | `qc-gate` | The QC gate is checking |
 | `pr-open` | The PR is open (or written to `factory/logs/<id>-pr.md` in local mode) |
-| `stale` | Another PR merged after this PR opened. `run.sh` rebases it and reruns the gate |
-| `needs-human` | The factory stopped. The ticket's "Needs human" section says why |
+| `stale` | Another PR merged after this PR opened, or the host reports a conflict. `run.sh` rebases it and reruns the gate |
+| `needs-human` | The factory stopped. The ticket's "Needs human" section says why, as one line: Question, Recommended, Other options |
 | `merged` | You merged the PR |
 | `done` | The retro finished |
 
@@ -119,7 +154,9 @@ Check the draft for client names and project details before you open that PR. Th
 - **Changes after review.** Leave comments on the PR, set `status: ready` in the ticket, and run `factory/run.sh sequential`. The coder answers the comments, the gate runs again, and the same PR updates.
 - **`factory/run.sh pr` exits 2.** It prints the cause: a missing CLI, a missing sign-in, or no git credential for the host. Fix it, then run `factory/run.sh pr view <default branch>` until it exits 0 or 1.
 - **A permission prompt or denial in a headless run.** Open `claude` once in the project root and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's allow rules.
-- **Pulling after a retro.** `factory/usage.csv` and `factory/BOARD.md` change during runs. Pull with `git pull --autostash`.
+- **Pulling after a retro.** A running watcher pulls on its own. Without one, `factory/usage.csv` and `factory/BOARD.md` change during runs: pull with `git pull --autostash`.
+- **The watcher does not pull.** `factory/logs/watch.log` names the reason: another branch, a local change to a tracked file, or a default branch that is not a fast-forward. Fix it, and the next tick pulls.
+- **A retro stopped without a PR.** Read `factory/logs/retro-<id>.log`, fix the cause, then run `factory/run.sh retro <id>`. The watcher tries each ticket once.
 
 ## Code standard
 

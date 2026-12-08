@@ -25,6 +25,8 @@
       "Bash(git push -u origin factory/*)",
       "Bash(git push --force-with-lease origin factory/*)",
       "Bash(factory/run.sh pr *)",
+      "Bash(factory/run.sh watch)",
+      "Bash(factory/run.sh watch *)",
       "Bash(ls)",
       "Bash(ls *)",
       "Bash(grep *)",

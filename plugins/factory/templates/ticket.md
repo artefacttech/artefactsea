@@ -14,10 +14,13 @@ database:
 local_mode: false
 session_id:
 loop_count: 0
+lost_sessions: 0
 budget_usd:
 tokens_total: 0
 cost_usd: 0
 pr:
+ci:
+feedback_fp: []
 created:
 ---
 
@@ -57,5 +60,8 @@ Findings:
 | step | start | end |
 |---|---|---|
 
+## PR feedback
+<run.sh: failed checks, unresolved review comments and conflicts from the open PR, one "### Feedback round N" block each time something new arrives>
+
 ## Needs human
-<reason, when status is needs-human>
+<when status is needs-human, one line: Question: ... Recommended: ... Other options: ...>

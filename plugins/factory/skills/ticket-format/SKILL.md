@@ -25,6 +25,7 @@ Each session writes only its own ticket file. Inside a ticket session, the main 
 | `id`, `title`, `line`, `depends_on`, `exclusive`, `files_expected`, `budget_usd`, `created` | `/factory:new` |
 | Request, Acceptance criteria, Knowledge used | `/factory:new` |
 | `branch`, `worktree`, `port`, `database`, `local_mode` | `factory/run.sh` |
+| `ci`, `feedback_fp`, `lost_sessions`, `retro_lost`, PR feedback | `factory/run.sh` only |
 | `session_id` | `/factory:ticket`, from `FACTORY_SESSION_ID` |
 | Architecture note | Main session, from the architect's reply |
 | Plan | Main session, from the planner's reply |
@@ -35,7 +36,12 @@ Each session writes only its own ticket file. Inside a ticket session, the main 
 | Needs human | Whoever sets status `needs-human` |
 | Usage table, `tokens_total`, `cost_usd` | `usage.sh` only |
 
-Never edit the Usage table, `tokens_total` or `cost_usd`. The `usage.sh` hook owns them.
+Never edit the Usage table, `tokens_total` or `cost_usd`. The `usage.sh` hook owns them. Never edit `ci`, `feedback_fp`, `lost_sessions`, `retro_lost` or the "PR feedback" section: `factory/run.sh` owns them.
+
+- `ci` is the state of the PR's checks: `pending`, `green`, `red` or `none` (the repository has no CI).
+- `feedback_fp` holds one fingerprint per PR feedback item `run.sh` delivered, so it never sends one twice.
+- `lost_sessions` counts sessions that stopped without a result. The first loss restarts the ticket once. The second needs a person.
+- "PR feedback" holds one `### Feedback round N` block per round of failed checks, unresolved review comments or conflicts.
 
 ## Frontmatter rules
 
@@ -52,14 +58,14 @@ Never edit the Usage table, `tokens_total` or `cost_usd`. The `usage.sh` hook ow
 | `running` | A production line step is working | `/factory:ticket` at start and when the coder resumes after a failed gate |
 | `qc-gate` | The QC gate is checking | `/factory:ticket` |
 | `pr-open` | The PR is open, or written to `factory/logs/<id>-pr.md` in local mode | `/factory:ticket`, and `factory/run.sh` after a stale ticket passes again |
-| `stale` | Another PR merged since this PR opened | `factory/run.sh` after each merge |
+| `stale` | Another PR merged since this PR opened, or the host reports a conflict | `factory/run.sh` after each merge and on a conflict |
 | `needs-human` | The factory stopped and needs a person | `/factory:ticket`, `usage.sh` on budget, `factory/run.sh` on a red baseline |
 | `merged` | The user merged the PR | `factory/run.sh` |
 | `done` | The retro finished and the ticket is archived | `/factory:retro` |
 
 Before every step, read `status`. Stop when it is `needs-human`.
 
-When you set `needs-human`, write the reason under "Needs human". Name the step, the last error and what a person must decide.
+When you set `needs-human`, write the reason under "Needs human" as one line: `Question: <what a person must decide, with the step and the last error>. Recommended: <the action you advise>. Other options: <the alternatives>.` `run.sh` and the usage hook write their reasons the same way.
 
 ## Gate verdicts
 
