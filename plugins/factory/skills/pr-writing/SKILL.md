@@ -94,7 +94,7 @@ Read `local_mode` in the ticket frontmatter.
 
 1. Write the description to `$FACTORY_HOME/factory/logs/<id>-pr-body.md`.
 2. Check for an open PR: `gh pr view factory/<id> --json url`. When one exists, push in item 3, skip item 4, and return its URL. Never open a second PR for one branch.
-3. Push only the ticket branch: `git push -u origin factory/<id>`. When the main session says it rebased the ticket after its PR opened (a stale ticket), push with `git push --force-with-lease origin factory/<id>` instead.
+3. Run each push and `gh` command on its own: no `;`, `&&`, `|` or `$(...)` around it. Only the bare command leaves the sandbox. Push only the ticket branch: `git push -u origin factory/<id>`. When the main session says it rebased the ticket after its PR opened (a stale ticket), push with `git push --force-with-lease origin factory/<id>` instead.
 4. Open the PR against the base branch that `factory/run.sh` set in `FACTORY_BASE_BRANCH`:
    ```bash
    gh pr create --base "$FACTORY_BASE_BRANCH" --head factory/<id> --title "<title>" --body-file "$FACTORY_HOME/factory/logs/<id>-pr-body.md"

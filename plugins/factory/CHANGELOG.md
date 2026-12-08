@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1 (2026-12-08)
+
+Fixes from the first post-merge proof run (dependency release, stale rebase, gate limit) in a throwaway repository.
+
+- The guard denies a `git push` or `gh` command that is joined to another command, prefixed with a variable or wrapped in `$(...)` while the sandbox is on. Only the bare command leaves the sandbox, so a compound one failed: a ticket could not open its PR and went to `needs-human` with a wrong diagnosis.
+- `run.sh` raises a stale ticket's `budget_usd` by `stale_rework_usd` (default 1.50 USD) when it marks the ticket stale. The measured rebase and gate rerun cost 1.09 USD, which a ticket near its budget could not pay.
+- qa may run the configured lint command, so it no longer reports "lint not checked" on every ticket.
+- The project rules allow `make check-standard`, the scaffold's target for the standard check.
+
 ## 1.1.0 (2026-12-08)
 
 - Code standard: the factory edition in `standards/code-standard.md`, a `code-standard` skill preloaded by the architect, planner, coder and reviewer, and a rules file `/factory:init` copies into `.claude/rules/`.
