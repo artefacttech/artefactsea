@@ -39,7 +39,11 @@
       "Bash(factory/run.sh watch)",
       "Bash(factory/run.sh watch *)",
       "Bash(factory/run.sh retro)",
-      "Bash(factory/run.sh retro *)"
+      "Bash(factory/run.sh retro *)",
+      "Bash({{ROOT}}/factory/run.sh resume *)",
+      "Bash({{ROOT}}/factory/run.sh split *)",
+      "Bash(factory/run.sh resume *)",
+      "Bash(factory/run.sh split *)"
     ]
   },
   "attribution": {

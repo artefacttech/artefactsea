@@ -8,13 +8,18 @@
 #        factory/run.sh events [--ticket <id>] [--since <ISO time>] [--json]
 #        factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file>
 #        factory/run.sh pr view <branch or PR URL> | pr checks <branch or PR URL> | pr comments <branch or PR URL> | pr repo
+#        factory/run.sh inbox [--json] | review <id>
+#        factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
+#        factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason <text>]
 #
 # The pr verbs are the only way agents and skills reach the git host. No verb merges, closes, approves or deletes.
 # Exit codes of the pr verbs: 0 done, 1 no pull request, 2 a usage, configuration or host error such as a network failure.
-# watch and retro are for a person. They refuse to run inside a factory session.
+# watch, retro, resume and split are for a person. They refuse to run inside a factory session.
+# resume, split and review exit 1 when the ticket's state refuses the request. All four exit 2 on a usage error.
 #
 # Environment for plugin owners and tests: FACTORY_CLAUDE (claude binary), FACTORY_PLUGIN_DIR (load the plugin
-# from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch),
+# from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch, or the local
+# factory/init branch while the default branch has no factory/run.sh),
 # FACTORY_WATCH_SECONDS (overlap and merge check interval, default 120), FACTORY_BITBUCKET_API (Bitbucket Cloud
 # API base, default https://api.bitbucket.org/2.0).
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
@@ -95,9 +100,11 @@ mkdirSync(LOGS, { recursive: true });
 const stamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 // watch sets this, so every event also lands in factory/logs/watch.log. One line per event.
 let eventLog = null;
+// inbox --json sets this: log lines go to stderr, so stdout holds only the JSON.
+let quiet = false;
 function say(message) {
   const line = `[factory ${stamp()}] ${String(message).replace(/\s*\n\s*/g, ' | ')}`;
-  console.log(line);
+  (quiet ? console.error : console.log)(line);
   if (eventLog) appendFileSync(eventLog, `${line}\n`);
 }
 // Logs a message under a key only when it differs from the last one, so a waiting watcher does not repeat itself each tick.
@@ -135,6 +142,9 @@ function writeAtomic(file, text) {
   renameSync(temp, file);
 }
 
+// A YAML scalar without its quotes. A session may write pr: "local: factory/logs/T-001-pr.md".
+const unquote = (value) => (/^"[^]*"$|^'[^]*'$/.test(value) && value.length > 1 ? value.slice(1, -1) : value);
+
 // Ticket files: YAML frontmatter with scalar values and flow lists, then markdown sections.
 function parseTicket(file) {
   const text = readFileSync(file, 'utf8');
@@ -144,8 +154,8 @@ function parseTicket(file) {
     for (const line of text.slice(4, end).split('\n')) {
       const match = /^([a-z_]+):[ \t]*(.*)$/.exec(line);
       if (!match) continue;
-      let value = match[2].trim();
-      if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1).split(',').map((s) => s.trim()).filter(Boolean);
+      let value = unquote(match[2].trim());
+      if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1).split(',').map((s) => unquote(s.trim())).filter(Boolean);
       fields[match[1]] = value;
     }
   }
@@ -272,14 +282,30 @@ const list = (value) => (Array.isArray(value) ? value : value ? [value] : []);
 const cell = (value) => String(value ?? '').replaceAll('|', '/');
 const prLink = (t) => (t.pr ? cell(t.pr) : '');
 
-function baseBranch() {
+// The branch the person merges into: FACTORY_BASE_BRANCH or default_branch. The checkout sync follows it.
+function defaultBranch() {
   return process.env.FACTORY_BASE_BRANCH || config.default_branch;
 }
 
-function baseRef() {
-  const branch = baseBranch();
-  return git(['rev-parse', '--verify', '--quiet', `origin/${branch}`]).ok ? `origin/${branch}` : branch;
+const refOf = (branch) => (git(['rev-parse', '--verify', '--quiet', `origin/${branch}`]).ok ? `origin/${branch}` : branch);
+const hasRunSh = (ref) => git(['cat-file', '-e', `${ref}:factory/run.sh`]).ok;
+// The branch /factory:init commits the factory files to. Tickets start from it until its PR is merged.
+const INIT_BRANCH = 'factory/init';
+
+// The branch tickets start from, and its ref. While the default branch has no factory/run.sh but the local
+// factory/init branch has it, the init is not merged yet: tickets start from factory/init, so their worktrees hold
+// the factory files. FACTORY_BASE_BRANCH turns the fallback off.
+function baseInfo() {
+  const branch = defaultBranch();
+  const ref = refOf(branch);
+  const plain = { branch, ref, fallback: false, configured: branch };
+  if (process.env.FACTORY_BASE_BRANCH || hasRunSh(ref) || !hasRunSh(`refs/heads/${INIT_BRANCH}`)) return plain;
+  note('base-fallback', `${ref} has no factory/run.sh yet: tickets start from the local branch ${INIT_BRANCH} until the init is merged`);
+  return { branch: INIT_BRANCH, ref: INIT_BRANCH, fallback: true, configured: branch };
 }
+
+const baseBranch = () => baseInfo().branch;
+const baseRef = () => baseInfo().ref;
 
 // B8 selection rules.
 function startable(ticket, all, runningIds) {
@@ -967,34 +993,55 @@ async function pr([verb, ...args]) {
   }
 }
 
+const isLocalPr = (value) => /^local:/.test(String(value ?? ''));
+const hasPr = (t) => isUrl(t.pr) || isLocalPr(t.pr);
+
+// A local-mode ticket is merged when a person merged its branch: factory/<id> is an ancestor of the base ref,
+// origin/<base> after a fetch, or the local base branch when there is no origin. Only git, no host.
+function localMerges(waiting) {
+  const merged = [];
+  if (!waiting.length) return merged;
+  const { branch, ref } = baseInfo();
+  if (ref.startsWith('origin/')) git(['fetch', 'origin', branch, '--quiet']);
+  for (const t of waiting) {
+    const head = `refs/heads/factory/${t.id}`;
+    if (!git(['rev-parse', '--verify', '--quiet', head]).ok || !git(['merge-base', '--is-ancestor', head, ref]).ok) continue;
+    update(t, { status: 'merged' });
+    merged.push(t.id);
+    event('merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: `factory/${t.id} is in ${ref}`, message: `${t.id} is merged: factory/${t.id} is in ${ref}` });
+  }
+  return merged;
+}
+
 // B8 step 5: detect merged PRs, then mark every other open PR stale. A host failure throws HostError after the
 // merges found so far have been recorded and their stale marks set: a failed lookup never counts as "not merged".
+// Local-mode tickets need no host: localMerges reads git.
 async function syncMerges() {
-  const merged = [];
-  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && isUrl(t.pr));
-  if (!waiting.length) return merged;
-  const repo = hostRepo();
-  const host = adapter(repo);
+  const open = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status));
+  const merged = localMerges(open.filter((t) => isLocalPr(t.pr)));
+  const waiting = open.filter((t) => isUrl(t.pr));
   let failure = null;
-  for (const t of waiting) {
-    let found;
+  if (waiting.length) {
     try {
-      found = await findPr(host, repo, t.pr);
+      const repo = hostRepo();
+      const host = adapter(repo);
+      for (const t of waiting) {
+        const found = await findPr(host, repo, t.pr);
+        if (found?.state === 'MERGED') {
+          update(t, { status: 'merged' });
+          merged.push(t.id);
+          event('merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: t.pr, message: `${t.id} is merged` });
+        }
+      }
     } catch (error) {
       if (!(error instanceof HostError)) throw error;
       failure = error;
-      break;
-    }
-    if (found?.state === 'MERGED') {
-      update(t, { status: 'merged' });
-      merged.push(t.id);
-      event('merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: t.pr, message: `${t.id} is merged` });
     }
   }
   if (merged.length) {
     git(['fetch', 'origin', '--quiet']);
     for (const t of tickets()) {
-      if (!t.archived && t.status === 'pr-open' && isUrl(t.pr)) {
+      if (!t.archived && t.status === 'pr-open' && hasPr(t)) {
         // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
         const extra = Number(config.stale_rework_usd ?? 1.5);
         const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
@@ -1099,8 +1146,8 @@ async function ticketFeedback(t, host, repo) {
   if (loops >= GATE_ROUNDS) {
     needsHuman(parseTicket(t.file), {
       question: `PR feedback round ${round} on ${t.pr} (${summary}) is failed round ${loops}, and the limit is ${GATE_ROUNDS}. Should the factory keep working on this PR?`,
-      recommended: `Read the round under "PR feedback", fix the cause or answer the reviewers on the PR yourself, then set loop_count to 0 and status to ready.`,
-      options: 'Close the PR and set the ticket done, or split the remaining work into a new ticket.',
+      recommended: `Read the round under "PR feedback", answer the reviewers on the PR or decide the change, then run \`factory/run.sh resume ${t.id} --reset-loops --note "<what the coder should change>"\`.`,
+      options: `Move the remaining criteria to a new ticket with \`factory/run.sh split ${t.id} --criteria <AC ids>\`, or close the PR.`,
     });
   }
 }
@@ -1120,7 +1167,9 @@ function prepare(ticket, slot, local) {
   const dir = join(WORKTREES, ticket.id);
   const branch = `factory/${ticket.id}`;
   const fresh = !existsSync(dir);
-  git(['fetch', 'origin', baseBranch(), '--quiet']);
+  // The default branch first: whether the init is merged decides the base.
+  git(['fetch', 'origin', defaultBranch(), '--quiet']);
+  const resume = `\`factory/run.sh resume ${ticket.id}\``;
   if (fresh) {
     mkdirSync(WORKTREES, { recursive: true });
     const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
@@ -1128,7 +1177,7 @@ function prepare(ticket, slot, local) {
     if (!r.ok) {
       needsHuman(ticket, {
         question: `git could not create the worktree ${dir} for ${branch}. What blocks it?`,
-        recommended: `Read the git error below, remove a leftover folder or branch lock, then set status to ready.`,
+        recommended: `Read the git error below, remove a leftover folder or branch lock, then run ${resume}.`,
         options: `Run factory/run.sh cleanup when an old ticket holds the folder, or delete the branch ${branch} when it should start fresh.`,
         details: tail(r, 5),
       });
@@ -1144,7 +1193,7 @@ function prepare(ticket, slot, local) {
     if (!r.ok) {
       needsHuman(ticket, {
         question: `The install command failed in the fresh worktree ${dir}. Is the dependency setup broken on the base branch or on this machine?`,
-        recommended: `Run \`${config.commands.install}\` in ${dir}, fix the cause, then set status to ready.`,
+        recommended: `Run \`${config.commands.install}\` in ${dir}, fix the cause, then run ${resume}.`,
         options: 'Fix commands.install in factory/config.json, or delete the worktree so the next start installs from scratch.',
         details: tail(r),
       });
@@ -1156,7 +1205,7 @@ function prepare(ticket, slot, local) {
     if (!r.ok) {
       needsHuman(ticket, {
         question: `slot_setup_command failed for slot ${slot}. Is the slot's database or service available?`,
-        recommended: 'Run the command by hand in the worktree, fix the cause, then set status to ready.',
+        recommended: `Run the command by hand in the worktree, fix the cause, then run ${resume}.`,
         options: 'Fix slot_setup_command in factory/config.json, or lower slots.count when this machine cannot host that many slots.',
         details: tail(r),
       });
@@ -1172,7 +1221,7 @@ function prepare(ticket, slot, local) {
     if (!r.ok) {
       needsHuman(ticket, {
         question: `red baseline: the test command fails on a fresh worktree of ${baseRef()}, before any ticket change. Who fixes the base branch?`,
-        recommended: `Fix the failing tests on ${baseBranch()}, delete the worktree ${dir}, then set status to ready.`,
+        recommended: `Fix the failing tests on ${baseBranch()}, delete the worktree ${dir}, then run ${resume}.`,
         options: 'Write a bug ticket for the failure and make this ticket depend on it, or fix commands.test in factory/config.json when the command itself is wrong.',
         details: tail(r),
       });
@@ -1201,8 +1250,8 @@ function rebaseStale(ticket, dir) {
   git(['rebase', '--abort'], dir);
   needsHuman(ticket, {
     question: `The rebase of the stale branch factory/${ticket.id} onto ${ref} failed without a conflict. What state is the worktree ${dir} in?`,
-    recommended: `Read the git error below, rebase the branch by hand in ${dir}, then set status to stale.`,
-    options: 'Close the PR and set status to ready to rebuild the ticket from the base, or set it done when the change is no longer needed.',
+    recommended: `Read the git error below, rebase the branch by hand in ${dir}, then run \`factory/run.sh resume ${ticket.id}\`.`,
+    options: 'Close the PR and delete the branch to rebuild the ticket from the base, or close the ticket when the change is no longer needed.',
     details: tail(r, 5),
   });
   return false;
@@ -1211,7 +1260,20 @@ function rebaseStale(ticket, dir) {
 const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 
 // Commands only a person runs. Project rules that allow them stay out of every session.
-const PERSON_ONLY = /run\.sh (watch|retro)\b/;
+const PERSON_ONLY = /run\.sh (watch|retro|resume|split)\b/;
+
+const commandList = (value) => (Array.isArray(value) ? value : [value]).map((v) => String(v ?? '').trim()).filter(Boolean);
+
+// The test and typecheck commands a session may run: commands.test (the gate), commands.test_fast (the coder and the
+// commit guard), commands.typecheck (a string or a list), each alone or with arguments, and commands.test_targeted:
+// permission patterns such as "npm run test:pure -w backend -- *" for one test file or one workspace.
+function testRules() {
+  const c = config.commands ?? {};
+  const rules = [];
+  for (const command of [...commandList(c.test), ...commandList(c.test_fast), ...commandList(c.typecheck)]) rules.push(`Bash(${command})`, `Bash(${command} *)`);
+  for (const pattern of commandList(c.test_targeted)) rules.push(/^Bash\([^]*\)$/.test(pattern) ? pattern : `Bash(${pattern})`);
+  return rules;
+}
 
 // Permission rules and the Bash sandbox that apply only to this session. B4 and plan item 1.
 // A retro session (retroOf set) gets the same rules plus the "retro" block: its worktree may hold memory and archive writes.
@@ -1227,7 +1289,7 @@ function sessionSettings(ticket, dir, local, retroOf = null) {
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, fillAll(v)]));
     return value;
   };
-  const allow = template.permissions.allow.map(fill);
+  const allow = [...template.permissions.allow.map(fill), ...testRules()];
   if (retroOf) allow.push(...(template.retro?.allow ?? []).map(fill));
   if (process.env.FACTORY_PLUGIN_DIR) allow.push(`Read(/${resolve(process.env.FACTORY_PLUGIN_DIR)}/**)`);
   const deny = [];
@@ -1549,26 +1611,31 @@ function saveResult(record) {
   return summary;
 }
 
-const budgetReason = (detail) => ({
+// The default budget of a production line, from budgets_usd in config.json.
+const lineBudget = (line) => Number(config.budgets_usd?.[line] ?? { feature: 5, small: 2, bug: 2.5 }[line] ?? 2);
+// The budget_usd a person would give a ticket that ran out: what it has, plus the default of its line, rounded up.
+const suggestedBudget = (t) => Math.ceil(Math.max(Number(t.cost_usd) || 0, Number(t.budget_usd) || 0) + lineBudget(t.line));
+
+const budgetReason = (t, detail) => ({
   question: `budget reached: ${detail}. Should the ticket get more budget?`,
-  recommended: 'Raise budget_usd in the ticket, then set status to ready. The next session resumes from the first unfinished step.',
-  options: 'Split the remaining work into a new ticket, or close the PR and set the ticket done.',
+  recommended: `Raise the budget: \`factory/run.sh resume ${t.id} --budget ${suggestedBudget(t)}\`. The next session resumes from the first unfinished step.`,
+  options: `Move the remaining criteria to a new ticket with \`factory/run.sh split ${t.id} --criteria <AC ids>\`, or close the PR.`,
 });
 
-const gateReason = (t, restart = false) => ({
+const gateReason = (t) => ({
   question: `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${t.loop_count}). Can the coder fix the open findings at all?`,
-  recommended: `Read the last round under "Gate results" and "PR feedback", fix the cause or narrow the acceptance criteria, then set loop_count to 0 and status to ready${restart ? ' to try again' : ''}.`,
-  options: 'Split the ticket into smaller ones, or close it.',
+  recommended: `Read the last round under "Gate results" and "PR feedback", then run \`factory/run.sh resume ${t.id} --reset-loops --note "<what the coder should change>"\`.`,
+  options: `Narrow the ticket: move criteria to a new ticket with \`factory/run.sh split ${t.id} --criteria <AC ids>\`, or close it.`,
 });
 
 async function runTicket(ticket, slot, local) {
   const budget = Number(ticket.budget_usd) || 0;
   if (budget > 0 && (Number(ticket.cost_usd) || 0) >= budget) {
-    needsHuman(ticket, budgetReason(`cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}`));
+    needsHuman(ticket, budgetReason(ticket, `cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}`));
     return board();
   }
   if ((Number(ticket.loop_count) || 0) >= GATE_ROUNDS) {
-    needsHuman(ticket, gateReason(ticket, true));
+    needsHuman(ticket, gateReason(ticket));
     return board();
   }
   if (capReached()) return board();
@@ -1628,13 +1695,13 @@ function finishTicket(record, { code, result, paused }) {
     return;
   }
   if (atLimit) {
-    needsHuman(after, budgetReason(`the session spent ${spent.toFixed(4)} USD of the ${limit.toFixed(2)} USD left`));
+    needsHuman(after, budgetReason(after, `the session spent ${spent.toFixed(4)} USD of the ${limit.toFixed(2)} USD left`));
     return;
   }
   needsHuman(after, {
     question: `the session ended with status ${after.status} and ${how} before the ticket reached a PR. What stopped it?`,
-    recommended: `Read factory/logs/${after.id}.log, fix the cause, then set status to ready. The next session resumes from the first unfinished step.`,
-    options: 'Raise budget_usd when the log shows a budget stop, or close the ticket.',
+    recommended: `Read the log with \`factory/run.sh follow ${after.id} --from-start\`, fix the cause, then run \`factory/run.sh resume ${after.id}\`. The next session resumes from the first unfinished step.`,
+    options: `Add budget with \`factory/run.sh resume ${after.id} --add-budget ${lineBudget(after.line)}\` when the log shows a budget stop, or close the ticket.`,
   });
 }
 
@@ -1719,7 +1786,7 @@ function scheduler(local, ended = () => {}) {
         try {
           needsHuman(parseTicket(t.file), {
             question: `run.sh failed while it ran ${t.id}: ${error.message}. Is a file broken, or is this a bug in run.sh?`,
-            recommended: 'Read factory/logs/watch.log and the ticket file, fix the cause, then set status to ready.',
+            recommended: `Read factory/logs/watch.log and the ticket file, fix the cause, then run \`factory/run.sh resume ${t.id}\`.`,
             options: 'Report the error and the log lines to the plugin owners, or close the ticket.',
           });
         } catch {}
@@ -1787,24 +1854,49 @@ const ago = (time) => {
   return seconds < 120 ? `${seconds} s ago` : seconds < 7200 ? `${Math.round(seconds / 60)} min ago` : `${Math.round(seconds / 3600)} h ago`;
 };
 
-// The health block at the top of `run.sh status`: the watcher, its last tick, the git host, today's spend, the slots
-// and the sessions run.sh follows.
-function health() {
+// The factory's health: the watcher, its last tick, the git host, today's spend, the slots, the sessions run.sh
+// follows and the base branch. `run.sh status` prints it, `run.sh inbox --json` returns it.
+function healthInfo() {
   const lock = readLock(WATCH_LOCK);
   const state = loadState();
-  const watcher = !lock ? 'not running' : isRunning(lock) ? `running, pid ${lock.pid}` : `not running (factory/.watch.lock names pid ${lock.pid}, which no longer runs)`;
   const records = sessionRecords();
-  const live = records.filter((r) => isRunning(r));
   const cap = dailyCap();
   const spent = spentToday();
   const host = state.host ?? {};
+  const base = baseInfo();
+  return {
+    watcher: !lock ? 'not running' : isRunning(lock) ? 'running' : 'stale lock',
+    watcher_pid: lock?.pid || null,
+    last_tick: state.last_tick ?? null,
+    host_failures: Number(host.failures) || 0,
+    host_last_error: host.failures ? host.last_error ?? 'unknown' : '',
+    host_next_try: host.next_at ?? null,
+    spent_today_usd: Number(spent.toFixed(4)),
+    daily_budget_usd: Number.isFinite(cap) ? cap : null,
+    cap_reached: spent >= cap || state.cap_hit === today(),
+    day: today(),
+    slots_in_use: records.filter((r) => r.kind === 'ticket' && isRunning(r)).length,
+    slots: SLOTS,
+    sessions: records.map((r) => ({ id: r.id, pid: r.pid, running: isRunning(r) })),
+    base: { branch: base.branch, ref: base.ref, fallback: base.fallback, default_branch: base.configured },
+  };
+}
+
+const baseText = (base) =>
+  base.fallback ? `${base.ref} (fallback: ${refOf(base.default_branch)} has no factory/run.sh until the init is merged)` : base.ref;
+
+function health() {
+  const h = healthInfo();
+  const watcher = h.watcher === 'running' ? `running, pid ${h.watcher_pid}` : h.watcher === 'stale lock' ? `not running (factory/.watch.lock names pid ${h.watcher_pid}, which no longer runs)` : 'not running';
+  const cap = h.daily_budget_usd ?? Infinity;
   const rows = [
     ['watcher', watcher],
-    ['last tick', state.last_tick ? `${state.last_tick} (${ago(state.last_tick)})` : 'none yet'],
-    ['host failures', `${host.failures ?? 0} in a row${host.failures ? `, last: ${host.last_error ?? 'unknown'}` : ''}${host.next_at ? `, next try ${host.next_at}` : ''}`],
-    ['spend today', `${spent.toFixed(2)} of ${Number.isFinite(cap) ? cap.toFixed(2) : 'no cap,'} USD (UTC ${today()})${spent >= cap ? ', cap reached' : ''}`],
-    ['slots in use', `${live.filter((r) => r.kind === 'ticket').length} of ${SLOTS}`],
-    ['sessions', records.length ? `${records.length} tracked: ${records.map((r) => `${r.id} pid ${r.pid} ${isRunning(r) ? 'running' : 'ended'}`).join(', ')}` : '0 tracked'],
+    ['last tick', h.last_tick ? `${h.last_tick} (${ago(h.last_tick)})` : 'none yet'],
+    ['host failures', `${h.host_failures} in a row${h.host_failures ? `, last: ${h.host_last_error}` : ''}${h.host_next_try ? `, next try ${h.host_next_try}` : ''}`],
+    ['spend today', `${h.spent_today_usd.toFixed(2)} of ${Number.isFinite(cap) ? cap.toFixed(2) : 'no cap,'} USD (UTC ${h.day})${h.spent_today_usd >= cap ? ', cap reached' : ''}`],
+    ['slots in use', `${h.slots_in_use} of ${h.slots}`],
+    ['sessions', h.sessions.length ? `${h.sessions.length} tracked: ${h.sessions.map((r) => `${r.id} pid ${r.pid} ${r.running ? 'running' : 'ended'}`).join(', ')}` : '0 tracked'],
+    ['base', baseText(h.base)],
   ];
   const width = Math.max(...rows.map(([key]) => key.length));
   console.log('Health');
@@ -2109,7 +2201,7 @@ function mergeUsage(file, savedText) {
 // Only a fast-forward of the default branch, and only when BOARD.md and usage.csv are the only changed tracked files.
 // It never stashes, resets or forces: any other change skips the sync with the reason in the log.
 function syncCheckout() {
-  const branch = baseBranch();
+  const branch = defaultBranch();
   const target = `origin/${branch}`;
   const skip = (why) => note('sync', `checkout sync skipped: ${why}`);
   const fetched = git(['fetch', 'origin', branch, '--quiet']);
@@ -2365,8 +2457,8 @@ function sessionLost(ticket, record) {
       ticket,
       {
         question: `The session of ${ticket.id} stopped without a result for the second time, last at ${at}. What ends the sessions on this machine?`,
-        recommended: `Read the end of factory/logs/${ticket.id}.log and factory/logs/watch.log for a crash, a kill or a full disk, fix the cause, then set lost_sessions to 0 and status to ready.`,
-        options: 'Set status to ready without the reset to allow one more try, or close the ticket.',
+        recommended: `Read the end of factory/logs/${ticket.id}.log and factory/logs/watch.log for a crash, a kill or a full disk, fix the cause, then run \`factory/run.sh resume ${ticket.id}\`. It resets lost_sessions.`,
+        options: 'Close the ticket when the machine cannot run it.',
       },
       { lost_sessions: losses },
     );
@@ -2457,7 +2549,7 @@ function interrupt(what, code) {
     if (!ticket) continue;
     needsHuman(ticket, {
       question: `${what} while the session ran, so ${id} stopped mid-line. Should it run again?`,
-      recommended: 'Set status to ready. The next session resumes from the first unfinished step.',
+      recommended: `Run \`factory/run.sh resume ${id}\`. The next session resumes from the first unfinished step.`,
       options: `Read factory/logs/${id}.log first, or close the ticket.`,
     });
   }
@@ -2599,7 +2691,8 @@ async function watch({ local, once, interval }) {
     try {
       await syncMerges();
       syncCheckout();
-      if (!stopping) {
+      // Only host PRs get feedback. Without one, no host is read, so local mode never backs off the merge check.
+      if (!stopping && tickets().some((t) => !t.archived && t.status === 'pr-open' && isUrl(t.pr))) {
         const repo = hostRepo();
         await prFeedback(adapter(repo), repo);
       }
@@ -2726,6 +2819,471 @@ function printLaunchd({ local, interval }) {
   );
 }
 
+// ---------- The person's commands: inbox, resume, split and review ----------
+// They change ticket files through update() and only read git. resume and split refuse to run inside a factory
+// session: a session never raises its own budget or resets its own gate rounds. A PersonError exits 1 when the
+// ticket's state refuses the request and 2 on a usage error.
+
+class PersonError extends Error {
+  constructor(message, code = 1) {
+    super(message);
+    this.code = code;
+  }
+}
+const usageError = (usage, why = '') => new PersonError(`${why ? `${why}\n` : ''}${usage}`, 2);
+const money = (value) => (Number(value) || 0).toFixed(2);
+const localPrFile = (value) => String(value).replace(/^local:\s*/, '').trim();
+
+function personOnly(verb) {
+  if (process.env.FACTORY_TICKET) throw new PersonError(`factory/run.sh ${verb} is for a person. It does not run inside a factory session.`, 2);
+}
+
+// --name value, --name=value and --flag. Any other word that starts with -- is a usage error.
+function personOptions(args, { flags = [], valued = [] }, usage) {
+  const out = { _: [] };
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--([a-z-]+)(?:=([^]*))?$/.exec(args[i]);
+    if (!m) out._.push(args[i]);
+    else if (flags.includes(m[1]) && m[2] === undefined) out[m[1]] = true;
+    else if (valued.includes(m[1])) {
+      const value = m[2] ?? args[++i];
+      if (value === undefined) throw usageError(usage, `--${m[1]} needs a value.`);
+      out[m[1]] = value;
+    } else throw usageError(usage, `unknown option ${args[i]}.`);
+  }
+  return out;
+}
+
+function openTicket(id) {
+  if (!/^T-\d+$/.test(id ?? '')) throw new PersonError(`"${id ?? ''}" is no ticket id. Ticket ids look like T-001.`, 2);
+  const t = tickets().find((x) => x.id === id);
+  if (!t) throw new PersonError(`there is no ticket ${id} in factory/tickets.`);
+  if (t.archived) throw new PersonError(`${id} is archived: its retro is done.`);
+  return t;
+}
+
+// A section's text, or '' when it holds only the template's <placeholder>.
+function sectionBody(text, name) {
+  const body = (new RegExp(`\\n## ${name}\\n([\\s\\S]*?)(?=\\n## |$)`).exec(text)?.[1] ?? '').trim();
+  return /^<[^\n]*>$/.test(body) ? '' : body;
+}
+
+// The alternatives of "Other options": one per sentence or per ", or" clause. A command in backticks stays whole.
+function splitOptions(text) {
+  const spans = [];
+  const masked = String(text).replace(/`[^`]*`/g, (span) => `\u0000${spans.push(span) - 1}\u0000`);
+  const restore = (part) => part.replace(/\u0000(\d+)\u0000/g, (match, i) => spans[Number(i)]);
+  const out = [];
+  for (const sentence of masked.split(/(?<=[.!?])\s+(?=[A-Z\u0000])/)) {
+    for (const piece of sentence.split(/,\s+or\s+/)) {
+      let part = restore(piece.trim()).replace(/^or\s+/i, '');
+      if (!part) continue;
+      part = part[0].toUpperCase() + part.slice(1);
+      out.push(/[.!?]$/.test(part) ? part : `${part}.`);
+    }
+  }
+  return out;
+}
+
+// The first line of a needs-human reason, split into its parts. null for an older free-text reason.
+function parseAttention(text) {
+  const m = /^Question:\s*([^]*?)\s+Recommended:\s*([^]*?)\s+Other options:\s*([^]*?)\s*$/.exec(String(text ?? '').split('\n')[0].trim());
+  return m ? { question: m[1], recommended: m[2], options: splitOptions(m[3]) } : null;
+}
+
+const ACTION_VERBS = new Set(['resume', 'split', 'review', 'retro', 'follow', 'status', 'cleanup']);
+
+// The run.sh commands a reason names in backticks, written relative to the main checkout.
+function commandsIn(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/`([^`]*\bfactory\/run\.sh\s+([a-z]+)\b[^`]*)`/g)) {
+    if (ACTION_VERBS.has(m[2])) out.push(m[1].trim().replace(/^\S*factory\/run\.sh/, 'factory/run.sh'));
+  }
+  return out;
+}
+
+function actionLabel(command) {
+  const words = command.split(/\s+/);
+  const value = (flag) => words[words.indexOf(flag) + 1] ?? '';
+  switch (words[1]) {
+    case 'resume': {
+      const parts = [];
+      if (words.includes('--budget')) parts.push(`raise the budget to ${value('--budget')} USD`);
+      if (words.includes('--add-budget')) parts.push(`add ${value('--add-budget')} USD to the budget`);
+      if (words.includes('--reset-loops')) parts.push('reset the gate rounds');
+      const label = parts.length ? `${parts.join(', ')} and resume` : 'resume';
+      return `${label[0].toUpperCase()}${label.slice(1)}${words.includes('--note') ? ' with a note' : ''}`;
+    }
+    case 'split':
+      return `Move ${value('--criteria')} to a new ticket`;
+    case 'review':
+      return `Review ${words[2]}`;
+    case 'follow':
+      return `Read the session log of ${words[2]}`;
+    case 'retro':
+      return `Run the retro of ${words[2]}`;
+    default:
+      return command;
+  }
+}
+
+const GATE_AGENTS = ['reviewer', 'security', 'qa', 'po'];
+
+// The gate rounds of a ticket: { round, verdicts, findings }. The template's placeholders make no round.
+function gateRounds(text) {
+  const section = /\n## Gate results\n([\s\S]*?)(?=\n## |$)/.exec(text)?.[1] ?? '';
+  const parts = section.split(/^### Round (\d+)[ \t]*$/m);
+  const rounds = [];
+  for (let i = 1; i < parts.length; i += 2) {
+    const verdicts = {};
+    const findings = [];
+    for (const raw of (parts[i + 1] ?? '').split('\n')) {
+      const line = raw.trim();
+      const verdict = /^-\s*(reviewer|security|qa|po)\s*:\s*(PASS|FAIL|ACCEPT|REJECT)\b(?!\s*\|)/i.exec(line);
+      if (verdict) verdicts[verdict[1].toLowerCase()] ??= verdict[2].toUpperCase();
+      else if (/^-\s*\[[a-z]+\]/i.test(line) && !/\(blocker \| major \| minor\)/.test(line)) findings.push(line.replace(/^-\s*/, ''));
+    }
+    if (Object.keys(verdicts).length) rounds.push({ round: Number(parts[i]), verdicts, findings });
+  }
+  return rounds;
+}
+
+const gateLine = (round) => (round ? `R${round.round} ${GATE_AGENTS.map((a) => round.verdicts[a] ?? '-').join('/')}` : '-');
+
+// One inbox item. The keys and their order are the contract of /factory:inbox.
+function inboxItem(kind, t, fields = {}) {
+  return {
+    kind,
+    ticket: t?.id ?? '',
+    title: t?.title ?? '',
+    status: t?.status ?? '',
+    line: t?.line ?? '',
+    question: '',
+    recommended: '',
+    options: [],
+    reason: '',
+    pr: t?.pr ?? '',
+    cost_usd: Number((Number(t?.cost_usd) || 0).toFixed(4)),
+    budget_usd: Number((Number(t?.budget_usd) || 0).toFixed(2)),
+    loop_count: Number(t?.loop_count) || 0,
+    gate: t ? gateLine(gateRounds(t.text).at(-1)) : '-',
+    actions: [],
+    ...fields,
+  };
+}
+
+// A needs-human ticket. The commands its reason names come first, then the resume a person needs: a budget above
+// the cost when the budget ran out, --reset-loops after 3 failed gate rounds, otherwise a note.
+function needsHumanItem(t) {
+  const reason = sectionBody(t.text, 'Needs human');
+  const parsed = parseAttention(reason);
+  const actions = [];
+  const add = (command) => {
+    if (!actions.some((a) => a.command === command)) actions.push({ label: actionLabel(command), command });
+  };
+  for (const command of commandsIn(reason)) add(command);
+  const has = (pattern) => actions.some((a) => pattern.test(a.command));
+  const budget = Number(t.budget_usd) || 0;
+  const broke = (budget > 0 && (Number(t.cost_usd) || 0) >= budget) || /^budget reached/i.test(parsed?.question ?? '');
+  const loops = (Number(t.loop_count) || 0) >= GATE_ROUNDS;
+  if (broke && !has(/ resume \S+ .*--(add-)?budget /)) add(`factory/run.sh resume ${t.id} --budget ${suggestedBudget(t)}`);
+  if (loops && !has(/ --reset-loops/)) add(`factory/run.sh resume ${t.id} --reset-loops --note "<what the coder should change>"`);
+  if (!broke && !loops && !has(/ resume /)) add(`factory/run.sh resume ${t.id} --note "<your answer>"`);
+  return inboxItem('needs-human', t, { question: parsed?.question ?? '', recommended: parsed?.recommended ?? '', options: parsed?.options ?? [], reason, actions });
+}
+
+function reviewItem(t) {
+  const where = isUrl(t.pr) ? `the PR ${t.pr}${t.ci ? `, CI ${t.ci}` : ''}` : `the local PR ${localPrFile(t.pr)}`;
+  return inboxItem('review', t, { reason: `${t.id} waits for your review and merge: ${where}.`, actions: [{ label: `Review ${t.id}`, command: `factory/run.sh review ${t.id}` }] });
+}
+
+// A ready or stale ticket whose dependencies are not merged yet.
+function blockedItem(t, byId) {
+  const waits = list(t.depends_on).filter((id) => !DONE.has(byId.get(id)?.status));
+  if (!waits.length) return null;
+  const names = waits.map((id) => `${id} (${byId.get(id)?.status ?? 'no such ticket'})`).join(', ');
+  const actions = waits.filter((id) => byId.get(id)?.status === 'pr-open').map((id) => ({ label: `Review ${id}`, command: `factory/run.sh review ${id}` }));
+  return inboxItem('blocked', t, { reason: `${t.id} waits for ${names} to merge.`, actions });
+}
+
+function capItem(h) {
+  if (!h.cap_reached || h.daily_budget_usd === null) return null;
+  const spent = h.spent_today_usd.toFixed(2);
+  const cap = h.daily_budget_usd.toFixed(2);
+  const question =
+    h.spent_today_usd >= h.daily_budget_usd
+      ? `The factory spent ${spent} USD today (UTC ${h.day}), at or over daily_budget_usd ${cap} USD. Should it spend more today?`
+      : `A session stopped at the day's limit with ${spent} of ${cap} USD counted today (UTC ${h.day}). Should the factory spend more today?`;
+  const reason = attention({ question, recommended: 'Let it wait. Work starts again after 00:00 UTC.', options: 'Raise daily_budget_usd in factory/config.json. The watcher reads it on its next tick.' });
+  return inboxItem('cap', null, { title: 'Daily spending cap', ...parseAttention(reason.line), reason: reason.line, cost_usd: h.spent_today_usd, budget_usd: h.daily_budget_usd });
+}
+
+function printInbox(items, h) {
+  const heads = { 'needs-human': 'needs you', review: 'waits for your review', blocked: 'waits for a merge' };
+  const out = [items.length ? `Inbox: ${items.length} item${items.length === 1 ? '' : 's'}` : 'Inbox: nothing needs you.'];
+  items.forEach((item, i) => {
+    out.push('');
+    if (item.kind === 'cap') out.push(`${i + 1}. The daily spending cap is reached: ${item.cost_usd.toFixed(2)} of ${item.budget_usd.toFixed(2)} USD today`);
+    else {
+      out.push(`${i + 1}. ${item.ticket} ${heads[item.kind]}: ${item.title}`);
+      const facts = [item.line, item.status, `${item.cost_usd.toFixed(2)} of ${item.budget_usd.toFixed(2)} USD`, `loop ${item.loop_count}`, `gate ${item.gate}`, item.pr ? `PR ${item.pr}` : ''];
+      out.push(`   ${facts.filter(Boolean).join(', ')}`);
+    }
+    if (item.question) {
+      out.push(`   Question: ${item.question}`, `   Recommended: ${item.recommended}`);
+      if (item.options.length) out.push('   Other options:', ...item.options.map((o) => `   - ${o}`));
+    } else if (item.reason) {
+      out.push(...item.reason.split('\n').filter((l) => l.trim()).slice(0, 8).map((l) => `   ${l}`));
+    }
+    if (item.actions.length) out.push('   Commands:', ...item.actions.map((a) => `   - ${a.label}: ${a.command}`));
+  });
+  const cap = h.daily_budget_usd === null ? 'no cap' : `${h.daily_budget_usd.toFixed(2)} USD`;
+  out.push('', `Health: watcher ${h.watcher}. Spend today ${h.spent_today_usd.toFixed(2)} of ${cap}. Slots ${h.slots_in_use} of ${h.slots}. Host failures ${h.host_failures}. Base ${baseText(h.base)}.`);
+  console.log(out.join('\n'));
+}
+
+// run.sh inbox: what waits for a person. needs-human tickets, PRs to review, tickets that wait on a merge, and the
+// daily cap. With --json: { items, health }, the contract the /factory:inbox skill reads.
+async function inbox(args) {
+  const usage = 'usage: factory/run.sh inbox [--json]';
+  const o = personOptions(args, { flags: ['json'] }, usage);
+  if (o._.length) throw usageError(usage);
+  quiet = Boolean(o.json);
+  await mergeCheck();
+  const all = tickets().filter((t) => !t.archived);
+  const byId = new Map(tickets().map((t) => [t.id, t]));
+  const h = healthInfo();
+  const items = [
+    capItem(h),
+    ...all.filter((t) => t.status === 'needs-human').map(needsHumanItem),
+    ...all.filter((t) => t.status === 'pr-open' && hasPr(t)).map(reviewItem),
+    ...all.filter((t) => ['ready', 'stale'].includes(t.status)).map((t) => blockedItem(t, byId)),
+  ].filter(Boolean);
+  if (o.json) console.log(JSON.stringify({ items, health: h }, null, 2));
+  else printInbox(items, h);
+}
+
+// run.sh resume <id>: a person's answer to a needs-human ticket, or changes asked for on an open PR. It sets ready, or
+// stale when the ticket has a PR and its base moved, applies the budget, and writes the note to the Work log for the
+// next session. The same call twice changes nothing the second time.
+function resume(args) {
+  personOnly('resume');
+  const usage = 'usage: factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]';
+  const o = personOptions(args, { flags: ['reset-loops'], valued: ['budget', 'add-budget', 'note'] }, usage);
+  if (o._.length !== 1) throw usageError(usage);
+  if (o.budget !== undefined && o['add-budget'] !== undefined) throw usageError(usage, 'Give --budget or --add-budget, not both.');
+  const usd = (flag) => {
+    const n = Number(o[flag]);
+    if (!(n > 0)) throw usageError(usage, `--${flag} needs an amount in USD above 0, not "${o[flag]}".`);
+    return n;
+  };
+  const note = o.note === undefined ? '' : String(o.note).replace(/\s*\n\s*/g, ' ').trim();
+  if (o.note !== undefined && !note) throw usageError(usage, '--note needs a text.');
+  const t = openTicket(o._[0]);
+  if (!['needs-human', 'ready', 'stale', 'pr-open'].includes(t.status)) {
+    throw new PersonError(`${t.id} is ${t.status}${LIVE.has(t.status) ? ': a session works on it now' : ''}. resume takes a ticket that is needs-human, ready, stale or pr-open.`);
+  }
+  const key = fingerprint(JSON.stringify([o.budget ?? null, o['add-budget'] ?? null, note, Boolean(o['reset-loops'])]));
+  const lastLine = sectionBody(t.text, 'Work log').split('\n').filter((line) => line.trim()).at(-1) ?? '';
+  if (['ready', 'stale'].includes(t.status) && lastLine.includes(`resumed by a person [${key}]`)) {
+    console.log(`${t.id} is already resumed that way: status ${t.status}, budget_usd ${money(t.budget_usd)}. Nothing changed.`);
+    return;
+  }
+  if (t.status === 'pr-open' && !note) throw new PersonError(`${t.id} is pr-open. To send its PR back for changes, say what to change: factory/run.sh resume ${t.id} --note "<what to change>".`);
+  const cost = Number(t.cost_usd) || 0;
+  const before = Number(t.budget_usd) || 0;
+  const budget = o.budget !== undefined ? usd('budget') : o['add-budget'] !== undefined ? before + usd('add-budget') : before;
+  if (budget > 0 && cost >= budget) {
+    throw new PersonError(`${t.id} has spent ${cost.toFixed(2)} USD of budget_usd ${budget.toFixed(2)}, so a session would stop at once. Give it more: factory/run.sh resume ${t.id} --budget ${suggestedBudget({ ...t, budget_usd: budget })}.`);
+  }
+  const loops = Number(t.loop_count) || 0;
+  if (loops >= GATE_ROUNDS && !o['reset-loops']) {
+    throw new PersonError(`${t.id} has loop_count ${loops}: the QC gate failed ${GATE_ROUNDS} rounds, so a session would stop at once. Say what the coder should change: factory/run.sh resume ${t.id} --reset-loops --note "<what to change>".`);
+  }
+  const branch = `refs/heads/factory/${t.id}`;
+  const moved = hasPr(t) && git(['rev-parse', '--verify', '--quiet', branch]).ok && !git(['merge-base', '--is-ancestor', baseRef(), branch]).ok;
+  const next = moved ? 'stale' : 'ready';
+  const fields = { status: next };
+  const changes = [t.status === next ? `status ${next}` : `status ${t.status} -> ${next}`];
+  if (budget !== before) {
+    fields.budget_usd = budget.toFixed(2);
+    changes.push(`budget_usd ${before.toFixed(2)} -> ${budget.toFixed(2)}`);
+  }
+  if (o['reset-loops'] && loops) {
+    fields.loop_count = 0;
+    changes.push(`loop_count ${loops} -> 0`);
+  }
+  if ((Number(t.lost_sessions) || 0) > 0) {
+    fields.lost_sessions = 0;
+    changes.push(`lost_sessions ${t.lost_sessions} -> 0`);
+  }
+  const at = stamp();
+  const workLog = [...(note ? [`- person ${at}: ${note}`] : []), `- run.sh ${at}: resumed by a person [${key}]: ${changes.join(', ')}.`].join('\n');
+  const open = sectionBody(t.text, 'Needs human');
+  update(t, fields, { workLog, ...(open && !open.startsWith('Resolved ') ? { needsHuman: `Resolved ${at}: see the Work log.` } : {}) });
+  event('resumed', { ticket: t.id, status: next, cost_usd: t.cost_usd, detail: `by a person: ${changes.join(', ')}${note ? `. Note: ${note}` : ''}`, message: '' });
+  board();
+  console.log(`${t.id} resumed: ${changes.join(', ')}.${note ? ' The next session reads your note first.' : ''} A running watcher starts it on its next tick. Without one, run factory/run.sh sequential.`);
+}
+
+// The acceptance criteria of a ticket: the lines of the section and each criterion's line range. A criterion is a
+// "- [ ] AC<n>" line plus the indented lines below it.
+function criteriaOf(text) {
+  const heading = '\n## Acceptance criteria\n';
+  const at = text.indexOf(heading);
+  if (at < 0) return { criteria: [], from: -1, end: -1, lines: [] };
+  const from = at + heading.length;
+  const next = text.indexOf('\n## ', from);
+  const end = next < 0 ? text.length : next;
+  const lines = text.slice(from, end).split('\n');
+  const criteria = [];
+  lines.forEach((line, i) => {
+    const m = /^\s*-\s*(?:\[[ xX]\]\s*)?(AC\d+)\b/i.exec(line);
+    if (m) criteria.push({ id: m[1].toUpperCase(), from: i, to: i + 1 });
+    else if (criteria.length && criteria.at(-1).to === i && line.trim() && /^\s/.test(line)) criteria.at(-1).to = i + 1;
+  });
+  return { criteria, from, end, lines };
+}
+
+function nextTicketId() {
+  let max = 0;
+  let width = 3;
+  for (const dir of [TICKETS, ARCHIVE]) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      const m = /^T-(\d+)\.md$/.exec(name);
+      if (!m) continue;
+      max = Math.max(max, Number(m[1]));
+      width = Math.max(width, m[1].length);
+    }
+  }
+  return `T-${String(max + 1).padStart(width, '0')}`;
+}
+
+const MIN_TICKET = '---\nid:\ntitle:\nline:\nstatus:\ndepends_on: []\nexclusive: false\nfiles_expected: []\nfiles_changed: []\nbranch:\nloop_count: 0\nlost_sessions: 0\nbudget_usd:\ntokens_total: 0\ncost_usd: 0\npr:\ncreated:\n---\n\n## Request\n\n## Acceptance criteria\n\n## Knowledge used\n\n## Work log\n\n## Needs human\n';
+
+// run.sh split <id> --criteria AC2[,AC3]: moves acceptance criteria into a new follow-up ticket that depends on the
+// source, and prints the new id. The same call twice prints the same id and changes nothing.
+function split(args) {
+  personOnly('split');
+  const usage =
+    'usage: factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason "Question: ... Recommended: ... Other options: ..."]';
+  const o = personOptions(args, { valued: ['criteria', 'title', 'line', 'status', 'reason'] }, usage);
+  if (o._.length !== 1 || !o.criteria) throw usageError(usage);
+  const ids = [...new Set(String(o.criteria).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean))];
+  if (!ids.length || ids.some((id) => !/^AC\d+$/.test(id))) throw usageError(usage, `--criteria takes criterion ids such as AC2 or AC2,AC3, not "${o.criteria}".`);
+  const line = o.line ?? 'small';
+  if (!(line in LINE_ORDER)) throw usageError(usage, `--line is bug, small or feature, not "${line}".`);
+  const status = o.status ?? 'ready';
+  if (!['ready', 'needs-human'].includes(status)) throw usageError(usage, `--status is ready or needs-human, not "${status}".`);
+  const reason = String(o.reason ?? '').replace(/\s*\n\s*/g, ' ').trim();
+  if (status === 'needs-human' && !reason) throw usageError(usage, '--status needs-human needs --reason "Question: ... Recommended: ... Other options: ...".');
+  if (reason && !parseAttention(reason)) throw usageError(usage, '--reason must read "Question: ... Recommended: ... Other options: ...".');
+  const t = openTicket(o._[0]);
+  for (const m of sectionBody(t.text, 'Work log').matchAll(/split by a person: (AC\d+(?:, AC\d+)*) moved to (T-\d+)\./g)) {
+    if (m[1].split(', ').sort().join() === [...ids].sort().join()) {
+      console.error(`${t.id} already moved ${m[1]} to ${m[2]}. Nothing changed.`);
+      console.log(m[2]);
+      return;
+    }
+  }
+  if (LIVE.has(t.status) || DONE.has(t.status)) throw new PersonError(`${t.id} is ${t.status}. split takes a ticket that no session works on and that is not merged.`);
+  const { criteria, from, end, lines } = criteriaOf(t.text);
+  const missing = ids.filter((id) => !criteria.some((c) => c.id === id));
+  if (missing.length) throw new PersonError(`${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not in the acceptance criteria of ${t.id}. It has ${criteria.map((c) => c.id).join(', ') || 'none'}.`);
+  if (criteria.every((c) => ids.includes(c.id))) throw new PersonError(`${t.id} would keep no criterion. Leave at least one, or close ${t.id}.`);
+  const moved = criteria.filter((c) => ids.includes(c.id));
+  const id = nextTicketId();
+  const at = stamp();
+  const newCriteria = moved.flatMap((c, n) => {
+    const [first, ...more] = lines.slice(c.from, c.to);
+    return [`${first.replace(/^(\s*-\s*)(?:\[[ xX]\]\s*)?AC\d+/i, `$1[ ] AC${n + 1}`)} (was ${t.id} ${c.id})`, ...more];
+  });
+  const template = join(TICKETS, '_TEMPLATE.md');
+  let text = existsSync(template) ? readFileSync(template, 'utf8') : MIN_TICKET;
+  const title = String(o.title ?? `${t.title} (follow-up: ${ids.join(', ')})`).replace(/\s*\n\s*/g, ' ').trim();
+  const fields = {
+    id,
+    title,
+    line,
+    status,
+    depends_on: [t.id],
+    exclusive: 'false',
+    files_expected: [],
+    files_changed: [],
+    branch: `factory/${id}`,
+    local_mode: 'false',
+    loop_count: 0,
+    lost_sessions: 0,
+    budget_usd: lineBudget(line).toFixed(2),
+    tokens_total: 0,
+    cost_usd: 0,
+    created: at,
+  };
+  for (const [key, value] of Object.entries(fields)) text = setField(text, key, value);
+  const request = sectionBody(t.text, 'Request');
+  text = setSection(text, 'Request', `Split from ${t.id} (${t.title}) by a person on ${at}.${request ? `\n\nThe request of ${t.id}:\n${request}` : ''}`);
+  text = setSection(text, 'Acceptance criteria', newCriteria.join('\n'));
+  const knowledge = sectionBody(t.text, 'Knowledge used');
+  if (knowledge) text = setSection(text, 'Knowledge used', knowledge);
+  if (reason) text = setSection(text, 'Needs human', `${reason}\n(run.sh split, ${at})`);
+  writeFileSync(join(TICKETS, `${id}.md`), text, { flag: 'wx' });
+  const movedLines = new Set(moved.flatMap((c) => Array.from({ length: c.to - c.from }, (_, k) => c.from + k)));
+  const kept = lines.filter((_, i) => !movedLines.has(i));
+  writeAtomic(t.file, t.text.slice(0, from) + kept.join('\n') + t.text.slice(end));
+  update(parseTicket(t.file), {}, { workLog: `- run.sh ${at}: split by a person: ${ids.join(', ')} moved to ${id}.` });
+  event('split', { ticket: t.id, status: t.status, detail: `${ids.join(', ')} moved to ${id}, status ${status}`, message: '' });
+  board();
+  console.error(`${id} holds ${ids.join(', ')} of ${t.id}: line ${line}, status ${status}, budget_usd ${fields.budget_usd}, depends on ${t.id}.`);
+  console.log(id);
+}
+
+function gateSummary(t) {
+  const rounds = gateRounds(t.text);
+  const out = ['Gate:'];
+  if (!rounds.length) out.push('  no gate round recorded.');
+  rounds.forEach((r, i) => {
+    out.push(`  Round ${r.round}: ${GATE_AGENTS.map((a) => `${a} ${r.verdicts[a] ?? '-'}`).join(', ')}`);
+    const label = i === rounds.length - 1 ? 'open findings' : 'findings';
+    if (r.findings.length) out.push(`    ${label}:`, ...r.findings.map((f) => `    - ${f}`));
+    else out.push(`    ${label}: none`);
+  });
+  return out;
+}
+
+// run.sh review <id>: what a person needs to review and merge a PR. In local mode: the PR description, the gate, the
+// diffstat, the commands for the full diff and the worktree, and the merge commands the person runs. run.sh never
+// merges. With a host PR: the URL and the gate.
+function review(args) {
+  const usage = 'usage: factory/run.sh review <id>';
+  if (args.length !== 1) throw usageError(usage);
+  const t = openTicket(args[0]);
+  if (!hasPr(t)) throw new PersonError(`${t.id} has no PR yet: its status is ${t.status}.`);
+  const out = [`${t.id}: ${t.title}`, `status ${t.status}, line ${t.line}, ${money(t.cost_usd)} of ${money(t.budget_usd)} USD, loop_count ${Number(t.loop_count) || 0}${t.ci ? `, CI ${t.ci}` : ''}`, ''];
+  const sendBack = ['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
+  if (isUrl(t.pr)) {
+    out.push(`PR: ${t.pr}`, '', ...gateSummary(t), '', 'Review and merge it on the git host. The next watcher tick or factory/run.sh status sees the merge.', ...sendBack);
+    console.log(out.join('\n'));
+    return;
+  }
+  const file = resolve(HOME, localPrFile(t.pr));
+  out.push(`PR description (${localPrFile(t.pr)}):`, existsSync(file) ? readFileSync(file, 'utf8').trimEnd() : `  missing: ${file}`, '', ...gateSummary(t), '');
+  const { branch, ref } = baseInfo();
+  const head = `factory/${t.id}`;
+  const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${head}`]).ok;
+  const stat = exists ? git(['diff', '--stat', `${ref}...refs/heads/${head}`]) : null;
+  const statLines = !exists ? [`the branch ${head} does not exist.`] : stat.ok ? (stat.out || 'no changes').split('\n') : [`git diff failed: ${stat.err}`];
+  out.push(`Changes against ${ref}:`, ...statLines.map((l) => `  ${l.trim()}`), '');
+  const worktree = t.worktree || join(WORKTREES, t.id);
+  out.push('See the full diff:', `  git -C ${HOME} diff ${ref}...${head}`, 'Open the worktree:', `  cd ${worktree}`, '');
+  out.push('Merge it. You run these commands. run.sh never merges:', `  git -C ${HOME} switch ${branch}`, `  git -C ${HOME} merge --no-ff ${head}`);
+  if (ref.startsWith('origin/')) out.push(`  git -C ${HOME} push origin ${branch}`);
+  out.push(`The next watcher tick, factory/run.sh status or factory/run.sh inbox then sets ${t.id} merged and starts the tickets that wait for it.`, '', ...sendBack);
+  console.log(out.join('\n'));
+}
+
+const PERSON_VERBS = { inbox, resume, split, review };
+
 const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
 const local = rest.includes('--local');
 if (command !== 'watch') process.on('SIGINT', () => interrupt('run.sh was interrupted', 130));
@@ -2792,8 +3350,23 @@ switch (command) {
   case 'memcheck':
     memcheck();
     break;
+  case 'inbox':
+  case 'resume':
+  case 'split':
+  case 'review':
+    try {
+      // Unfiltered arguments: a note may be "-".
+      await PERSON_VERBS[command](process.argv.slice(3));
+    } catch (error) {
+      if (!(error instanceof PersonError)) throw error;
+      console.error(`factory/run.sh ${command}: ${error.message}`);
+      process.exitCode = error.code;
+    }
+    break;
   default:
-    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | top | follow <id> | monitor | board | report | cleanup | memcheck | pr');
+    console.error(
+      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | top | follow <id> | monitor | board | report | cleanup | memcheck | pr',
+    );
     process.exit(2);
 }
 FACTORY_JS
