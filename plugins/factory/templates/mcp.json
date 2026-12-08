@@ -16,6 +16,13 @@
         "CODEGRAPH_NO_DOWNLOAD": "1",
         "CODEGRAPH_MCP_TOOLS": "explore,node,search,callers,callees,impact,files,status"
       }
+    },
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp@4.9.8"
+      ]
     }
   }
 }

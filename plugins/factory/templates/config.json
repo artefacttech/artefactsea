@@ -5,6 +5,7 @@
   "commands": {
     "install": "{{INSTALL_COMMAND}}",
     "test": "{{TEST_COMMAND}}",
+    "test_fast": "{{TEST_FAST_COMMAND}}",
     "lint": "{{LINT_COMMAND}}",
     "build": "{{BUILD_COMMAND}}"
   },
@@ -49,6 +50,10 @@
     "baseline": "factory/standard-baseline.json"
   },
   "codegraph": false,
+  "context7": {
+    "enabled": false,
+    "api_key_env": ""
+  },
   "codegraph_index_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 init --yes",
   "codegraph_update_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 sync --quiet"
 }
