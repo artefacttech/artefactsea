@@ -3,7 +3,7 @@ name: init
 description: Installs the factory in the current project in one pass. Runs the doctor, shows every finding and proposal on one screen, asks once, then writes the factory files and commits them on factory/init. Use once per project, with --upgrade after a plugin update, or with --vendor when the repository may not load an outside marketplace.
 argument-hint: "[--upgrade | --vendor]"
 disable-model-invocation: true
-allowed-tools: Read, Write(factory/logs/**), Bash(node *templates/doctor.mjs*), Bash(node *templates/init/render.mjs*), Bash(git status*), Bash(git rev-parse*), Bash(git switch -c factory/init*), Bash(git switch -c factory/upgrade-*), Bash(git fetch*), Bash(git add -A), Bash(git commit -m *), Bash(git push -u origin factory/init), Bash(git ls-files*), Bash(factory/run.sh *)
+allowed-tools: Read, Write(factory/logs/**), Bash(node *templates/doctor.mjs*), Bash(node *templates/init/render.mjs*), Bash(git status*), Bash(git rev-parse*), Bash(git switch -c factory/init*), Bash(git switch -c factory/upgrade-*), Bash(git fetch*), Bash(git add -A), Bash(git commit -m *), Bash(git push -u origin factory/init), Bash(git ls-files*), Bash(factory/run.sh pr *), Bash(factory/run.sh doctor*)
 ---
 
 # /factory:init

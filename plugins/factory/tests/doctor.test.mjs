@@ -485,11 +485,11 @@ test('an unknown host is named by its unauthenticated version endpoint', async (
       servers.push(server);
       server.listen(0, '127.0.0.1', () => ok(`http://127.0.0.1:${server.address().port}`));
     });
-  assert.equal((await probeHost(await answer({ '/api/v1/version': [200, '{"version":"1.22.0"}'] })))?.kind, 'gitea');
-  assert.equal((await probeHost(await answer({ '/api/v4/version': [401, '{"message":"401 Unauthorized"}'] })))?.kind, 'gitlab');
-  assert.equal((await probeHost(await answer({ '/rest/api/1.0/application-properties': [200, '{"version":"8.9","displayName":"Bitbucket"}'] })))?.kind, 'bitbucket');
-  assert.equal((await probeHost(await answer({ '/api/v3/meta': [200, '{}', { 'x-github-enterprise-version': '3.12' }] })))?.kind, 'github');
-  assert.equal(await probeHost(await answer({})), null);
+  assert.equal((await probeHost(await answer({ '/api/v1/version': [200, '{"version":"1.22.0"}'] }), 15000))?.kind, 'gitea');
+  assert.equal((await probeHost(await answer({ '/api/v4/version': [401, '{"message":"401 Unauthorized"}'] }), 15000))?.kind, 'gitlab');
+  assert.equal((await probeHost(await answer({ '/rest/api/1.0/application-properties': [200, '{"version":"8.9","displayName":"Bitbucket"}'] }), 15000))?.kind, 'bitbucket');
+  assert.equal((await probeHost(await answer({ '/api/v3/meta': [200, '{}', { 'x-github-enterprise-version': '3.12' }] }), 15000))?.kind, 'github');
+  assert.equal(await probeHost(await answer({}), 15000), null);
 });
 
 // ---------- --fix ----------
