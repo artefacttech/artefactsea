@@ -1075,7 +1075,7 @@ export function installHint(platform = process.platform) {
   return `tmux is not installed. ${install} enables the split view. Showing top.`;
 }
 
-export const sessionName = (home) => `factory-${basename(home).replace(/[^A-Za-z0-9_-]/g, '-')}`;
+export const sessionName = (home) => `factory-monitor-${basename(home).replace(/[^A-Za-z0-9_-]/g, '-')}`;
 
 // Ticket ids that have a session now: running and qc-gate tickets, and a running retro as retro-<id>.
 function liveIds(ctx) {

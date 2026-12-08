@@ -143,6 +143,25 @@ test('a session never starts run.sh watch or run.sh retro', () => {
   for (const command of [`${f.home}/factory/run.sh board`, 'grep -n "run.sh watch" README.md']) assert.equal(bash(f, command).status, 0, command);
 });
 
+test('a session never runs run.sh approve, open or console: it cannot merge or open a session for itself', () => {
+  const f = factory();
+  const blocked = [
+    `${f.home}/factory/run.sh approve T-001`,
+    'factory/run.sh approve T-001',
+    './factory/run.sh approve T-002',
+    'true && factory/run.sh approve T-001',
+    'echo "$(factory/run.sh approve T-001)"',
+    `${f.home}/factory/run.sh open T-001`,
+    'factory/run.sh console',
+  ];
+  for (const command of blocked) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /a session never starts/);
+  }
+  assert.equal(bash(f, 'grep -n "run.sh approve" README.md').status, 0, 'text that names the command is no call');
+});
+
 test('a session never runs run.sh resume or run.sh split: it cannot raise its own budget or reset its own gate rounds', () => {
   const f = factory();
   for (const command of [`${f.home}/factory/run.sh resume T-001 --budget 50`, 'factory/run.sh resume T-001 --reset-loops', `${f.home}/factory/run.sh split T-001 --criteria AC2`, 'echo "$(factory/run.sh resume T-001)"']) {

@@ -1504,7 +1504,7 @@ test('review shows a local PR with its description, gate, diffstat and the comma
   assert.match(out, /PR description \(factory\/logs\/T-001-pr\.md\):\n## T-001\nWhat changed and why\.\n/);
   assert.match(out, /Gate:\n {2}Round 1: reviewer PASS, security PASS, qa FAIL, po -\n {4}findings:\n {4}- \[qa\] major src\/a\.js:3, AC2 has no test, add one\n {2}Round 2: reviewer PASS, security PASS, qa PASS, po ACCEPT\n {4}open findings: none\n/);
   assert.match(out, /Changes against origin\/main:\n {2}T-001\.txt \| 1 \+\n {2}1 file changed, 1 insertion\(\+\)\n/);
-  for (const line of [`  git -C ${p.home} diff origin/main...factory/T-001`, `  cd ${tree}`, 'Merge it. You run these commands. run.sh never merges:', `  git -C ${p.home} switch main`, `  git -C ${p.home} merge --no-ff factory/T-001`, `  git -C ${p.home} push origin main`, '  factory/run.sh resume T-001 --note "<what to change>"']) {
+  for (const line of [`  git -C ${p.home} diff origin/main...factory/T-001`, `  cd ${tree}`, 'Merge it with one command:', '  factory/run.sh approve T-001', 'Or merge it by hand:', `  git -C ${p.home} switch main`, `  git -C ${p.home} merge --no-ff factory/T-001`, `  git -C ${p.home} push origin main`, '  factory/run.sh resume T-001 --note "<what to change>"']) {
     assert.ok(out.split('\n').includes(line), line);
   }
   assert.equal(gitState(p), before, 'review merges nothing');
@@ -1515,7 +1515,7 @@ test('review shows a local PR with its description, gate, diffstat and the comma
   ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2', ci: 'green' });
   const host = factory(p, ['review', 'T-002']);
   assert.equal(host.status, 0, host.stderr);
-  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nReview and merge it on the git host\./);
+  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nReview and merge it on the git host: one click\./);
   ticket(p, 'T-003');
   const none = factory(p, ['review', 'T-003']);
   assert.equal(none.status, 1);

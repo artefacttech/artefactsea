@@ -11,17 +11,20 @@
 #        factory/run.sh inbox [--json] | review <id>
 #        factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
 #        factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason <text>]
+#        factory/run.sh approve <id> | digest [--since <ISO time>] | open <id> [--here] | console | doctor [options]
 #
-# The pr verbs are the only way agents and skills reach the git host. No verb merges, closes, approves or deletes.
+# The pr verbs are the only way agents and skills reach the git host. No pr verb merges, closes, approves or deletes.
 # Exit codes of the pr verbs: 0 done, 1 no pull request, 2 a usage, configuration or host error such as a network failure.
-# watch, retro, resume and split are for a person. They refuse to run inside a factory session.
-# resume, split and review exit 1 when the ticket's state refuses the request. All four exit 2 on a usage error.
+# approve is the person's one-command merge of a local PR. watch merges by the merge policy, the config's merge block (manual
+# by default), with the host's own merge on github and gitlab only. No verb exposes the host merge.
+# watch, retro, resume, split, approve, open and console are for a person. They refuse to run inside a factory session.
+# resume, split, review, approve and open exit 1 when the ticket's state refuses the request, and 2 on a usage error.
 #
 # Environment for plugin owners and tests: FACTORY_CLAUDE (claude binary), FACTORY_PLUGIN_DIR (load the plugin
 # from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch, or the local
 # factory/init branch while the default branch has no factory/run.sh),
 # FACTORY_WATCH_SECONDS (overlap and merge check interval, default 120), FACTORY_BITBUCKET_API (Bitbucket Cloud
-# API base, default https://api.bitbucket.org/2.0).
+# API base, default https://api.bitbucket.org/2.0), FACTORY_TMUX (tmux binary for open and console).
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
   echo "factory/run.sh must live inside a git repository." >&2
   exit 1
@@ -1040,20 +1043,23 @@ async function syncMerges() {
       failure = error;
     }
   }
-  if (merged.length) {
-    git(['fetch', 'origin', '--quiet']);
-    for (const t of tickets()) {
-      if (!t.archived && t.status === 'pr-open' && hasPr(t)) {
-        // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
-        const extra = Number(config.stale_rework_usd ?? 1.5);
-        const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
-        update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
-        event('stale', { ticket: t.id, status: 'stale', detail: `after ${merged.join(', ')} merged`, message: `${t.id} is stale after ${merged.join(', ')} merged` });
-      }
-    }
-  }
+  if (merged.length) staleAfter(merged);
   if (failure) throw failure;
   return merged;
+}
+
+// After a merge every other open PR lacks the new base: it goes stale, and run.sh rebases it before its next session.
+function staleAfter(merged) {
+  git(['fetch', 'origin', '--quiet']);
+  for (const t of tickets()) {
+    if (!t.archived && t.status === 'pr-open' && hasPr(t)) {
+      // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
+      const extra = Number(config.stale_rework_usd ?? 1.5);
+      const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
+      update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
+      event('stale', { ticket: t.id, status: 'stale', detail: `after ${merged.join(', ')} merged`, message: `${t.id} is stale after ${merged.join(', ')} merged` });
+    }
+  }
 }
 
 // The merge check of sequential, parallel and status. A host failure skips it with the reason in the log.
@@ -1164,6 +1170,22 @@ async function prFeedback(host, repo) {
 
 const fillSlot = (text, slot, port) => String(text).replaceAll('{slot}', slot).replaceAll('{port}', port);
 
+// This machine's fixes: factory/.machine.json, which the doctor writes and git ignores, such as a platform package the
+// lockfile lacks. Its after_install commands run in each fresh worktree after the install command, before the tests.
+function machineFixes() {
+  const machine = readJsonFile(join(F, '.machine.json'));
+  return Array.isArray(machine?.after_install) ? machine.after_install.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
+}
+
+// Runs the machine fixes in dir. Returns null, or the command that failed with its result.
+function afterInstall(dir) {
+  for (const command of machineFixes()) {
+    const result = shell(command, dir);
+    if (!result.ok) return { command, result };
+  }
+  return null;
+}
+
 // B8 steps 1 and 2: create the worktree, give it a slot, install, index, and check the baseline.
 function prepare(ticket, slot, local) {
   const dir = join(WORKTREES, ticket.id);
@@ -1201,6 +1223,16 @@ function prepare(ticket, slot, local) {
       });
       return null;
     }
+  }
+  const fix = fresh ? afterInstall(dir) : null;
+  if (fix) {
+    needsHuman(ticket, {
+      question: `The fix for this machine \`${fix.command}\` from factory/.machine.json failed in the fresh worktree ${dir}. Does this machine still need it?`,
+      recommended: `Run \`factory/run.sh doctor --fix\`, which rewrites factory/.machine.json, then run ${resume}.`,
+      options: 'Delete the line from factory/.machine.json when the lockfile now has the package, or run the command by hand in the worktree to see the error.',
+      details: tail(fix.result),
+    });
+    return null;
   }
   if (fresh && config.slot_setup_command) {
     const r = shell(fillSlot(config.slot_setup_command, slot, port), dir);
@@ -1261,8 +1293,9 @@ function rebaseStale(ticket, dir) {
 
 const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 
-// Commands only a person runs. Project rules that allow them stay out of every session.
-const PERSON_ONLY = /run\.sh (watch|retro|resume|split)\b/;
+// Commands only a person runs, and the person's views. Project rules that allow them stay out of every session: a
+// session never merges, opens a session, starts the watcher or runs the doctor, which installs and runs every suite.
+const PERSON_ONLY = /run\.sh (watch|retro|resume|split|approve|open|console|inbox|review|status|digest|doctor)\b|factory\/doctor\.mjs\b/;
 
 const commandList = (value) => (Array.isArray(value) ? value : [value]).map((v) => String(v ?? '').trim()).filter(Boolean);
 
@@ -1514,7 +1547,8 @@ function launch(ticket, dir, local, { retroOf = null, slot = null } = {}) {
     '--strict-mcp-config',
     '--model', config.main_model || 'claude-sonnet-5-5',
   ];
-  if (config.codegraph && existsSync(join(dir, '.mcp.json'))) args.push('--mcp-config', join(dir, '.mcp.json'));
+  // The factory's .mcp.json holds the CodeGraph and Context7 servers that init turned on.
+  if ((config.codegraph || config.context7?.enabled === true) && existsSync(join(dir, '.mcp.json'))) args.push('--mcp-config', join(dir, '.mcp.json'));
   if (limit > 0) args.push('--max-budget-usd', limit.toFixed(2));
   if (process.env.FACTORY_PLUGIN_DIR) args.push('--plugin-dir', process.env.FACTORY_PLUGIN_DIR);
   const kind = retroOf ? 'retro' : 'ticket';
@@ -2266,6 +2300,8 @@ function prepareRetro(id) {
     const install = shell(config.commands.install, dir);
     if (!install.ok) return { dir, error: `install failed in ${dir}: ${tail(install, 3)}` };
   }
+  const fix = afterInstall(dir);
+  if (fix) return { dir, error: `the fix for this machine \`${fix.command}\` from factory/.machine.json failed in ${dir}: ${tail(fix.result, 3)}` };
   if (config.slot_setup_command) {
     const setup = shell(fillSlot(config.slot_setup_command, slot, port), dir);
     if (!setup.ok) return { dir, error: `slot set-up failed for the retro slot ${slot}: ${tail(setup, 3)}` };
@@ -2698,6 +2734,11 @@ async function watch({ local, once, interval }) {
         const repo = hostRepo();
         await prFeedback(adapter(repo), repo);
       }
+      // The merge policy, once the feedback brought the CI states up to date. Code decides, never an agent.
+      if (!stopping && (await autoMerge()).length) {
+        await syncMerges();
+        syncCheckout();
+      }
       if (autoRetroNow() && !retro && !stopping) {
         const id = await nextRetro(tried);
         if (id && !stopping) startRetro(id);
@@ -2994,9 +3035,14 @@ function needsHumanItem(t) {
   return inboxItem('needs-human', t, { question: parsed?.question ?? '', recommended: parsed?.recommended ?? '', options: parsed?.options ?? [], reason, actions });
 }
 
+// An open PR. With the merge policy on, the reason says why the policy left it to a person. A local PR gets the
+// approve command, which the person runs in a terminal: no session merges.
 function reviewItem(t) {
   const where = isUrl(t.pr) ? `the PR ${t.pr}${t.ci ? `, CI ${t.ci}` : ''}` : `the local PR ${localPrFile(t.pr)}`;
-  return inboxItem('review', t, { reason: `${t.id} waits for your review and merge: ${where}.`, actions: [{ label: `Review ${t.id}`, command: `factory/run.sh review ${t.id}` }] });
+  const held = policyNote(t);
+  const actions = [{ label: `Review ${t.id}`, command: `factory/run.sh review ${t.id}` }];
+  if (isLocalPr(t.pr)) actions.push({ label: `Merge ${t.id}: you run it in a terminal`, command: `factory/run.sh approve ${t.id}` });
+  return inboxItem('review', t, { reason: `${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`, actions });
 }
 
 // A ready or stale ticket whose dependencies are not merged yet.
@@ -3254,17 +3300,19 @@ function gateSummary(t) {
 }
 
 // run.sh review <id>: what a person needs to review and merge a PR. In local mode: the PR description, the gate, the
-// diffstat, the commands for the full diff and the worktree, and the merge commands the person runs. run.sh never
-// merges. With a host PR: the URL and the gate.
+// diffstat, the commands for the full diff and the worktree, and the approve command, the person's one-command merge.
+// With a host PR: the URL and the gate. review itself never merges.
 function review(args) {
   const usage = 'usage: factory/run.sh review <id>';
   if (args.length !== 1) throw usageError(usage);
   const t = openTicket(args[0]);
   if (!hasPr(t)) throw new PersonError(`${t.id} has no PR yet: its status is ${t.status}.`);
   const out = [`${t.id}: ${t.title}`, `status ${t.status}, line ${t.line}, ${money(t.cost_usd)} of ${money(t.budget_usd)} USD, loop_count ${Number(t.loop_count) || 0}${t.ci ? `, CI ${t.ci}` : ''}`, ''];
+  const held = policyNote(t);
+  if (held) out.push(held, '');
   const sendBack = ['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
   if (isUrl(t.pr)) {
-    out.push(`PR: ${t.pr}`, '', ...gateSummary(t), '', 'Review and merge it on the git host. The next watcher tick or factory/run.sh status sees the merge.', ...sendBack);
+    out.push(`PR: ${t.pr}`, '', ...gateSummary(t), '', 'Review and merge it on the git host: one click. The next watcher tick or factory/run.sh status sees the merge.', ...sendBack);
     console.log(out.join('\n'));
     return;
   }
@@ -3278,13 +3326,585 @@ function review(args) {
   out.push(`Changes against ${ref}:`, ...statLines.map((l) => `  ${l.trim()}`), '');
   const worktree = t.worktree || join(WORKTREES, t.id);
   out.push('See the full diff:', `  git -C ${HOME} diff ${ref}...${head}`, 'Open the worktree:', `  cd ${worktree}`, '');
-  out.push('Merge it. You run these commands. run.sh never merges:', `  git -C ${HOME} switch ${branch}`, `  git -C ${HOME} merge --no-ff ${head}`);
+  out.push(
+    'Merge it with one command:',
+    `  factory/run.sh approve ${t.id}`,
+    `It rebases ${head} when ${branch} moved, runs the full test command on the merge result in a temporary worktree, merges with --no-ff${ref.startsWith('origin/') ? ` and pushes ${branch}` : ''}.`,
+    'Or merge it by hand:',
+    `  git -C ${HOME} switch ${branch}`,
+    `  git -C ${HOME} merge --no-ff ${head}`,
+  );
   if (ref.startsWith('origin/')) out.push(`  git -C ${HOME} push origin ${branch}`);
   out.push(`The next watcher tick, factory/run.sh status or factory/run.sh inbox then sets ${t.id} merged and starts the tickets that wait for it.`, '', ...sendBack);
   console.log(out.join('\n'));
 }
 
-const PERSON_VERBS = { inbox, resume, split, review };
+// ---------- Merging: run.sh approve, the merge policy and the digest ----------
+// Code merges, never an agent. approve is the person's one command. The merge policy, the config's merge block, lets the
+// watcher merge what passes every rule. A session can do neither: run.sh refuses inside a session, the session rules
+// deny approve, the guard denies it, and the host merge is no verb of run.sh pr.
+
+const MERGE_LOCK = join(SESSIONS, 'merge.lock');
+// The merge test runs next to ticket sessions and a retro, so it takes the slot after the retro's.
+const mergeSlot = () => SLOTS + 2;
+const mergeMessage = (id, base) => `Merge branch 'factory/${id}' into '${base}'`;
+const revertCommand = (sha) => `git revert -m 1 ${sha}`;
+// The hosts whose own merge the policy calls. A PR on any other host waits for a person.
+const POLICY_HOSTS = new Set(['github', 'gitlab']);
+const testTimeout = () => Math.max(60, Number(config.test_timeout_seconds) || 600) * 1000;
+const headOf = (id) => git(['rev-parse', '--verify', '--quiet', `refs/heads/factory/${id}`]).out;
+
+// Why a merge stopped. kind: conflict (the rebase stopped on conflicts), tests (a command failed on the merge
+// result), git, or refused (the ticket or the host does not allow it now).
+class MergeStop extends Error {
+  constructor(message, kind) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+function mergePolicy() {
+  const m = config.merge ?? {};
+  return {
+    mode: m.mode === 'auto' ? 'auto' : 'manual',
+    protected: list(m.protected_paths).map((p) => String(p).trim()).filter(Boolean),
+    requireCi: m.require_ci !== false,
+  };
+}
+
+// A protected path pattern as a regex. ** crosses folders, * and ? do not, and the pattern starts at the repository
+// root. It also matches every file below the folder it names: db/migrations matches db/migrations/001.sql, and
+// **/auth/** matches an auth folder at any depth.
+function pathPattern(pattern) {
+  const p = pattern.replace(/^\.?\//, '').replace(/\/+$/, '');
+  let re = '';
+  for (let i = 0; i < p.length; i++) {
+    if (p.startsWith('**/', i)) {
+      re += '(?:.*/)?';
+      i += 2;
+    } else if (p.startsWith('**', i)) {
+      re += '.*';
+      i += 1;
+    } else if (p[i] === '*') re += '[^/]*';
+    else if (p[i] === '?') re += '[^/]';
+    else re += p[i].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}(?:/.*)?$`);
+}
+
+// The files factory/<id> changes against the base, or null when git cannot tell.
+function branchFiles(id) {
+  const r = git(['diff', '--name-only', `${baseRef()}...refs/heads/factory/${id}`]);
+  return r.ok ? r.out.split('\n').filter(Boolean) : null;
+}
+
+// The merge policy's verdict on a pr-open ticket: null when every rule holds, else the first rule that fails. The last
+// gate round passed (reviewer, security and qa PASS, po ACCEPT), the gate round limit and the budget hold, a host PR's
+// CI is green or none (red never merges; require_ci false lets pending through), the branch changes no protected
+// path, and the host is one whose merge the policy calls.
+function policyRefusal(t, policy) {
+  const round = gateRounds(t.text).at(-1);
+  if (!round) return 'no gate round is recorded';
+  const passed = ['reviewer', 'security', 'qa'].every((a) => round.verdicts[a] === 'PASS') && round.verdicts.po === 'ACCEPT';
+  if (!passed) return `the last gate round reads ${gateLine(round)}, not PASS/PASS/PASS/ACCEPT`;
+  const loops = Number(t.loop_count) || 0;
+  if (loops >= GATE_ROUNDS) return `loop_count ${loops} reached the limit of ${GATE_ROUNDS} gate rounds`;
+  const budget = Number(t.budget_usd) || 0;
+  const cost = Number(t.cost_usd) || 0;
+  if (budget > 0 && cost > budget) return `the cost ${money(cost)} USD is over budget_usd ${money(budget)}`;
+  if (isUrl(t.pr)) {
+    const ci = t.ci || 'pending';
+    if (ci === 'red') return 'CI is red';
+    if (policy.requireCi && !['green', 'none'].includes(ci)) return `CI is ${ci}, and require_ci needs green or none`;
+  }
+  const files = branchFiles(t.id);
+  if (!files) return `git cannot list the files factory/${t.id} changes`;
+  for (const pattern of policy.protected) {
+    const re = pathPattern(pattern);
+    const hits = files.filter((file) => re.test(file));
+    if (hits.length) return `it changes the protected path ${pattern}: ${hits.slice(0, 3).join(', ')}${hits.length > 3 ? ', ...' : ''}`;
+  }
+  if (isUrl(t.pr) && !POLICY_HOSTS.has(config.git_host)) return `the merge policy merges on github and gitlab only, so merge it on ${config.git_host}: one click`;
+  return null;
+}
+
+// The policy's last word per ticket, in watch-state.json: { why, at, tried }. tried names the branch and base heads of
+// a merge that failed, so the same merge is not tried again until one of them moves.
+const policyState = () => loadState().merge_policy ?? {};
+function setPolicyState(id, value) {
+  const all = { ...policyState() };
+  if (value) all[id] = value;
+  else delete all[id];
+  saveState({ merge_policy: all });
+}
+
+// The line review and the inbox show for a ticket the policy left to a person.
+function policyNote(t) {
+  if (mergePolicy().mode !== 'auto' || t.status !== 'pr-open') return '';
+  const why = policyState()[t.id]?.why;
+  return why ? `Not merged automatically: ${why}.` : '';
+}
+
+function takeMergeLock(owner) {
+  mkdirSync(SESSIONS, { recursive: true });
+  return takeLock(MERGE_LOCK, owner, 'merging');
+}
+
+// The worktree that has the branch checked out, or null.
+function worktreeOf(branch) {
+  const r = git(['worktree', 'list', '--porcelain']);
+  let path = null;
+  for (const line of r.ok ? r.out.split('\n') : []) {
+    if (line.startsWith('worktree ')) path = line.slice('worktree '.length);
+    else if (line === `branch refs/heads/${branch}`) return path;
+  }
+  return null;
+}
+
+function dropTree(dir) {
+  if (existsSync(dir)) git(['worktree', 'remove', '--force', dir]);
+  rmSync(dir, { recursive: true, force: true });
+  git(['worktree', 'prune']);
+}
+
+// A temporary worktree in the project's worktree folder. A leftover of a killed run goes first.
+function tempTree(name, options, commitish) {
+  const dir = join(WORKTREES, name);
+  dropTree(dir);
+  mkdirSync(WORKTREES, { recursive: true });
+  const r = git(['worktree', 'add', ...options, dir, commitish]);
+  if (!r.ok) throw new MergeStop(`git could not create the worktree ${dir}: ${tail(r, 3)}`, 'git');
+  return dir;
+}
+
+// Moves factory/<id> onto the base before the merge: in the ticket's worktree, which has the branch checked out, or in
+// a temporary worktree when none does. A conflict stops the merge.
+function rebaseForMerge(t, ref) {
+  const head = `factory/${t.id}`;
+  const at = worktreeOf(head);
+  if (at) {
+    const dirty = git(['status', '--porcelain', '--untracked-files=no'], at);
+    if (!dirty.ok || dirty.out) throw new MergeStop(`the worktree ${at} has uncommitted changes to tracked files, so run.sh cannot rebase ${head} onto ${ref}`, 'refused');
+  }
+  const dir = at ?? tempTree(`rebase-${t.id}`, [], head);
+  try {
+    const r = git(['rebase', ref], dir);
+    if (r.ok) {
+      update(t, {}, { workLog: `- run.sh ${stamp()}: rebased onto ${ref} for the merge.` });
+      return;
+    }
+    const conflicts = git(['diff', '--name-only', '--diff-filter=U'], dir).out.split('\n').filter(Boolean);
+    git(['rebase', '--abort'], dir);
+    if (conflicts.length) throw new MergeStop(`the rebase of ${head} onto ${ref} stopped on conflicts in ${conflicts.join(', ')}`, 'conflict');
+    throw new MergeStop(`the rebase of ${head} onto ${ref} failed: ${tail(r, 3)}`, 'git');
+  } finally {
+    if (!at) dropTree(dir);
+  }
+}
+
+// The steps a fresh worktree of the merge result needs, then the full test command. Returns null, or what failed.
+function mergeTests(dir) {
+  const test = String(config.commands?.test ?? '').trim();
+  if (!test) return 'commands.test in factory/config.json is empty, so nothing can test the merge result';
+  const slot = mergeSlot();
+  const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
+  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
+  if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
+  const setup = config.slot_setup_command ? fillSlot(config.slot_setup_command, slot, port) : '';
+  const steps = [['install command', config.commands?.install], ...machineFixes().map((c) => ['fix for this machine', c]), ['slot_setup_command', setup], ['test command', test]];
+  try {
+    for (const [what, command] of steps) {
+      if (!String(command ?? '').trim()) continue;
+      const r = sh('/bin/sh', ['-c', command], { cwd: dir, ...(what === 'test command' ? { timeout: testTimeout(), killSignal: 'SIGKILL' } : {}) });
+      if (!r.ok) return `the ${what} \`${command}\` failed on the merge result:\n${tail(r, 12)}`;
+    }
+    return null;
+  } finally {
+    if (setup && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, slot, port), dir);
+  }
+}
+
+// Moves the local base branch to the merge. Without an origin it must move: the local branch is the base. With an
+// origin, origin has the merge: the local branch follows when no worktree has it checked out, and the checkout sync
+// fast-forwards the main checkout. git refuses a fast-forward that would overwrite a local change.
+function advanceBase(base, sha, required) {
+  const local = `refs/heads/${base}`;
+  const old = git(['rev-parse', '--verify', '--quiet', local]);
+  if (!old.ok || !git(['merge-base', '--is-ancestor', old.out, sha]).ok) {
+    if (required) throw new MergeStop(`the local branch ${base} moved during the merge`, 'git');
+    return;
+  }
+  const at = worktreeOf(base);
+  if (!at) {
+    const r = git(['update-ref', local, sha, old.out]);
+    if (!r.ok && required) throw new MergeStop(`git could not move ${base} to the merge: ${tail(r, 2)}`, 'git');
+    return;
+  }
+  if (!required) return;
+  const ff = git(['merge', '--ff-only', '--quiet', sha], at);
+  if (!ff.ok) throw new MergeStop(`the merge passed its tests, but git could not fast-forward ${base} in ${at}: ${tail(ff, 3)}. Commit or discard the local changes there, then run git -C ${at} merge --ff-only ${sha}`, 'git');
+}
+
+// The merge of a local-mode PR, for approve and the merge policy, in a temporary worktree of the base, never in the
+// person's checkout. It rebases factory/<id> when the base moved, merges it with --no-ff, runs the full test command on
+// the merge result, and moves the base only when that passes: a push to origin, or without an origin the local base
+// branch. Returns { sha, base }. Throws MergeStop.
+function mergeLocal(t) {
+  const { branch: base, ref } = baseInfo();
+  const head = `factory/${t.id}`;
+  if (!headOf(t.id)) throw new MergeStop(`the branch ${head} does not exist`, 'refused');
+  const origin = ref.startsWith('origin/');
+  if (origin) {
+    const f = git(['fetch', 'origin', base, '--quiet']);
+    if (!f.ok) throw new MergeStop(`git fetch origin ${base} failed: ${tail(f, 2)}`, 'git');
+  }
+  if (!git(['merge-base', '--is-ancestor', ref, `refs/heads/${head}`]).ok) rebaseForMerge(t, ref);
+  const dir = tempTree(`merge-${t.id}`, ['--detach'], ref);
+  try {
+    const merge = git(['merge', '--no-ff', '-m', mergeMessage(t.id, base), head], dir);
+    if (!merge.ok) throw new MergeStop(`git merge --no-ff ${head} failed: ${tail(merge, 3)}`, 'conflict');
+    const sha = git(['rev-parse', 'HEAD'], dir).out;
+    const failed = mergeTests(dir);
+    if (failed) throw new MergeStop(failed, 'tests');
+    if (origin) {
+      const push = git(['push', '--quiet', 'origin', `${sha}:refs/heads/${base}`]);
+      if (!push.ok) throw new MergeStop(`git push origin ${base} failed: ${tail(push, 3)}`, 'git');
+      git(['fetch', 'origin', base, '--quiet']);
+    }
+    advanceBase(base, sha, !origin);
+    return { sha, base };
+  } finally {
+    dropTree(dir);
+  }
+}
+
+// A merge run.sh made: the ticket is merged, the event and the notification name the merge commit and its revert, and
+// the other open PRs go stale. A merged ticket's dependents start at the next tick.
+function recordMerge(t, { sha, base }, auto) {
+  const revert = revertCommand(sha);
+  update(t, { status: 'merged' }, { workLog: `- run.sh ${stamp()}: ${auto ? 'merged by the merge policy' : 'merged by a person with factory/run.sh approve'} into ${base} as ${sha.slice(0, 7)}. Revert: \`${revert}\`.` });
+  event(auto ? 'auto-merged' : 'merged', {
+    ticket: t.id,
+    status: 'merged',
+    cost_usd: t.cost_usd,
+    detail: `merge ${sha} into ${base}${auto ? '' : ' by a person'}. Revert: ${revert}`,
+    message: `${t.id} is merged into ${base} as ${sha.slice(0, 7)}${auto ? ' by the merge policy' : ''}`,
+  });
+  notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base} as ${sha.slice(0, 7)}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
+  setPolicyState(t.id, null);
+  staleAfter([t.id]);
+}
+
+// What a stopped merge leaves. A conflict sends the ticket back: stale, so run.sh rebases it before the next session,
+// which resolves the conflicts. Any other stop leaves the ticket as it was.
+function mergeStopped(t, error, auto) {
+  const who = auto ? 'the merge policy' : 'approve';
+  const now = parseTicket(t.file);
+  const back = error.kind === 'conflict' && now.status === 'pr-open';
+  if (back) update(now, { status: 'stale' }, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message}. Status stale: the next session rebases and resolves the conflicts.` });
+  event('merge-stopped', { ticket: t.id, status: back ? 'stale' : now.status, cost_usd: t.cost_usd, detail: `${who}: ${error.message.split('\n')[0]}`, message: `${t.id} is not merged: ${error.message.split('\n')[0]}` });
+}
+
+// run.sh approve <id>: the person's one-command merge of a local-mode PR, with the routine of mergeLocal. A host PR
+// is merged on the host, one click, and the watcher does the rest: approve never calls the host.
+function approve(args) {
+  personOnly('approve');
+  const usage = 'usage: factory/run.sh approve <id>';
+  const o = personOptions(args, {}, usage);
+  if (o._.length !== 1) throw usageError(usage);
+  const t = openTicket(o._[0]);
+  if (DONE.has(t.status)) throw new PersonError(`${t.id} is already ${t.status}.`);
+  if (!hasPr(t)) throw new PersonError(`${t.id} has no PR yet: its status is ${t.status}.`);
+  if (isUrl(t.pr)) {
+    console.log(
+      [
+        `${t.id} has a PR on the git host: ${t.pr}`,
+        'Merge it there: one click. The watcher sees the merge at its next tick, marks the ticket merged, starts the tickets that wait for it and runs the retro.',
+        'approve merges only local-mode PRs. It never calls the host.',
+      ].join('\n'),
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (!['pr-open', 'stale'].includes(t.status)) throw new PersonError(`${t.id} is ${t.status}. approve takes a ticket whose local PR is open: pr-open or stale.`);
+  const record = readJsonFile(sessionFile(t.id));
+  if (record && isRunning(record)) throw new PersonError(`a session works on ${t.id} now (pid ${record.pid}). Approve it when the session ends.`);
+  const lock = takeMergeLock(`approve ${t.id}`);
+  if (!lock.ok) throw new PersonError(`another merge runs now: ${lock.held?.owner || 'unknown'}, pid ${lock.held?.pid || 'unknown'}. Try again when it ends.`);
+  try {
+    console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
+    const merged = mergeLocal(t);
+    recordMerge(t, merged, false);
+    if (merged.base === defaultBranch()) syncCheckout();
+    board();
+    const pushed = baseRef().startsWith('origin/') ? ` and pushed to origin/${merged.base}` : '';
+    console.log(
+      [
+        `${t.id} is merged into ${merged.base} as ${merged.sha.slice(0, 7)}${pushed}: ${mergeMessage(t.id, merged.base)}.`,
+        'The full test command passed on the merge result.',
+        `Revert it with: ${revertCommand(merged.sha)}`,
+        `The tickets that wait for ${t.id} start at the next watcher tick.`,
+      ].join('\n'),
+    );
+  } catch (error) {
+    if (!(error instanceof MergeStop)) throw error;
+    mergeStopped(t, error, false);
+    board();
+    const next = {
+      tests: `The base is unchanged. Send ${t.id} back with what to fix: factory/run.sh resume ${t.id} --note "<what to fix>"`,
+      conflict: `${t.id} is stale now: the next session rebases it onto ${baseBranch()} and resolves the conflicts. Approve it again after its gate.`,
+    }[error.kind];
+    throw new PersonError(`${t.id} is not merged: ${error.message}${next ? `\n${next}` : ''}`);
+  } finally {
+    releaseLock(MERGE_LOCK);
+  }
+}
+
+// The host's own merge, for the merge policy only: no run.sh verb calls it, so neither a person's command nor a session
+// reaches it. github: gh pr merge --merge. gitlab: glab mr merge. Throws HostError when the host refuses.
+function hostMerge(repo, number) {
+  if (repo.kind === 'github') return cli('gh', ['pr', 'merge', String(number), `--repo=${repo.host}/${repo.owner}/${repo.repo}`, '--merge'], { GH_HOST: repo.host, GH_PROMPT_DISABLED: '1' });
+  if (repo.kind === 'gitlab') return cli('glab', ['mr', 'merge', String(number), `--repo=${repo.path}`, '--yes'], { GITLAB_HOST: repo.host });
+  throw new HostError(`the merge policy merges on github and gitlab only, not on ${repo.kind}`);
+}
+
+// The merge commit on the first-parent line of ref whose second parent holds head, among the last 200 merges.
+function mergeCommitOf(head, ref) {
+  if (!head) return null;
+  const r = git(['rev-list', '--first-parent', '--merges', '--max-count=200', ref]);
+  for (const sha of r.ok ? r.out.split('\n').filter(Boolean) : []) {
+    if (git(['merge-base', '--is-ancestor', head, `${sha}^2`]).ok && !git(['merge-base', '--is-ancestor', head, `${sha}^1`]).ok) return sha;
+  }
+  return null;
+}
+
+// A host PR the policy accepted: the host merges it. The merge check then marks the ticket merged.
+async function mergeOnHost(t, repo) {
+  const pr = await viewPr(adapter(repo), repo, t.pr);
+  if (!pr || pr.state !== 'OPEN') return null;
+  if (pr.mergeable === false) throw new MergeStop(`the host reports a conflict with ${baseBranch()}`, 'refused');
+  try {
+    hostMerge(repo, pr.number);
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    throw new MergeStop(`the host refused the merge: ${error.message.split('\n').filter(Boolean).at(-1)}`, 'refused');
+  }
+  const base = baseBranch();
+  git(['fetch', 'origin', base, '--quiet']);
+  const sha = mergeCommitOf(headOf(t.id), refOf(base)) ?? '';
+  const revert = sha ? revertCommand(sha) : `git log --merges --first-parent ${base} shows the merge commit of factory/${t.id}; revert it with git revert -m 1 <commit>`;
+  update(t, {}, { workLog: `- run.sh ${stamp()}: merged by the merge policy on the host into ${base}${sha ? ` as ${sha.slice(0, 7)}` : ''}. Revert: \`${revert}\`.` });
+  event('auto-merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: `merge ${sha || 'unknown'} into ${base} on the host, ${t.pr}. Revert: ${revert}`, message: `${t.id} is merged on the host by the merge policy: ${t.pr}` });
+  notify('auto-merged', { id: t.id, status: 'merged', reason: `merged into ${base} on the host. Revert: ${revert}`, url: t.pr });
+  setPolicyState(t.id, null);
+  return { sha, base };
+}
+
+// The merge policy in the watcher, after the PR feedback of a tick brought the CI states up to date. mode manual does
+// nothing. mode auto merges each pr-open ticket the rules accept: a local PR with the routine of approve, a github or
+// gitlab PR with the host's own merge. A refused ticket waits in the inbox with the reason, logged once per change.
+// A host lookup failure throws HostError, so the host back-off applies. Returns the ids it merged.
+async function autoMerge() {
+  const policy = mergePolicy();
+  if (policy.mode !== 'auto') return [];
+  const merged = [];
+  let repo = null;
+  for (const listed of tickets()) {
+    // A merge earlier in this loop makes the other open PRs stale, so each ticket is read again.
+    if (listed.archived || !existsSync(listed.file)) continue;
+    const t = parseTicket(listed.file);
+    if (t.status !== 'pr-open' || !hasPr(t)) continue;
+    const state = policyState()[t.id];
+    const why = policyRefusal(t, policy);
+    if (why) {
+      if (state?.why !== why) {
+        setPolicyState(t.id, { why, at: stamp() });
+        event('merge-held', { ticket: t.id, status: t.status, cost_usd: t.cost_usd, detail: why, message: `${t.id} waits for a person: ${why}` });
+      }
+      continue;
+    }
+    const attempt = `${headOf(t.id)}:${git(['rev-parse', baseRef()]).out}`;
+    if (state?.tried === attempt) continue;
+    const lock = takeMergeLock(`merge policy ${t.id}`);
+    if (!lock.ok) continue;
+    try {
+      if (isLocalPr(t.pr)) {
+        recordMerge(t, mergeLocal(t), true);
+        merged.push(t.id);
+      } else {
+        repo ??= hostRepo();
+        if (await mergeOnHost(t, repo)) merged.push(t.id);
+      }
+    } catch (error) {
+      if (!(error instanceof MergeStop)) throw error;
+      mergeStopped(t, error, true);
+      setPolicyState(t.id, { why: error.message.split('\n')[0], at: stamp(), tried: attempt });
+    } finally {
+      releaseLock(MERGE_LOCK);
+    }
+  }
+  return merged;
+}
+
+// run.sh digest [--since <ISO time>]: the merges the policy made, oldest first, each with the command that reverts it.
+// Without --since it covers the last 24 hours.
+function digest(args) {
+  const usage = 'usage: factory/run.sh digest [--since <ISO time>]';
+  const o = personOptions(args, { valued: ['since'] }, usage);
+  if (o._.length) throw usageError(usage);
+  const since = o.since === undefined ? Date.now() - 24 * 3600 * 1000 : Date.parse(o.since);
+  if (!Number.isFinite(since)) throw usageError(usage, `--since takes an ISO time such as 2026-12-09T00:00:00Z, not "${o.since}".`);
+  const from = new Date(since).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const entries = existsSync(EVENTS) ? jsonLines(readFileSync(EVENTS, 'utf8')).filter(Boolean) : [];
+  const merges = entries.filter((e) => e.event === 'auto-merged' && Date.parse(e.time) >= since);
+  const titles = new Map(tickets().map((t) => [t.id, t.title]));
+  const out = [merges.length ? `Automatic merges since ${from}: ${merges.length}` : `No automatic merges since ${from}.`];
+  for (const e of merges) {
+    // The detail reads "merge <sha> into <base>[ on the host, <PR URL>]. Revert: <command>". A branch name may hold dots.
+    const [, sha = 'unknown', base = '?'] = /^merge (\S+) into (.+?)(?: by a person| on the host, \S+)?\. Revert: /.exec(e.detail) ?? [];
+    const revert = /Revert: (.+)$/.exec(e.detail)?.[1] ?? 'unknown';
+    out.push('', `${e.ticket} ${titles.get(e.ticket) ?? ''}`.trimEnd(), `  merged ${e.time} into ${base}${sha === 'unknown' ? '' : ` as ${sha.slice(0, 7)}`}, ${money(e.cost_usd)} USD`, `  revert: ${revert}`);
+  }
+  if (merges.length) out.push('', 'Run a revert in a checkout of the base branch, then push it. A revert is a new commit: nothing is rewritten.');
+  const held = tickets().filter((t) => !t.archived && t.status === 'pr-open' && policyNote(t));
+  if (held.length) out.push('', `Waiting for you: ${held.map((t) => t.id).join(', ')}. factory/run.sh inbox says why.`);
+  console.log(out.join('\n'));
+}
+
+// ---------- Sessions for a person: run.sh open and run.sh console ----------
+
+const TMUX = process.env.FACTORY_TMUX || 'tmux';
+const shq = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+// The person's terminal for an interactive child. run.sh's own stdin is its script, so the child gets /dev/tty.
+function terminal() {
+  try {
+    return openSync('/dev/tty', 'r+');
+  } catch {
+    return 'ignore';
+  }
+}
+
+// The ticket's last session id, from its start event, or from the result line of a finished session.
+function savedSession(id) {
+  const start = existsSync(EVENTS)
+    ? jsonLines(readFileSync(EVENTS, 'utf8'))
+        .filter((e) => e?.event === 'session-start' && e.ticket === id)
+        .at(-1)
+    : null;
+  const fromStart = /\bsession ([0-9a-f-]{36})\b/.exec(start?.detail ?? '')?.[1];
+  if (fromStart) return fromStart;
+  const results = join(LOGS, `${id}.results.jsonl`);
+  return existsSync(results) ? jsonLines(readFileSync(results, 'utf8')).filter(Boolean).at(-1)?.session_id ?? null : null;
+}
+
+// run.sh open <id> [--here]: resumes the ticket's saved session for the person, in its worktree, with its session
+// settings. Inside tmux it opens a new window named after the ticket, unless --here.
+function openSession(args) {
+  personOnly('open');
+  const usage = 'usage: factory/run.sh open <id> [--here]';
+  const o = personOptions(args, { flags: ['here'] }, usage);
+  if (o._.length !== 1) throw usageError(usage);
+  const t = openTicket(o._[0]);
+  const record = readJsonFile(sessionFile(t.id));
+  if ((record && isRunning(record)) || LIVE.has(t.status)) {
+    throw new PersonError(`a session works on ${t.id} now${record?.pid ? ` (pid ${record.pid})` : ''}: its status is ${t.status}. Watch it with factory/run.sh follow ${t.id}, and open it when it ends.`);
+  }
+  const watcher = readLock(WATCH_LOCK);
+  if (['ready', 'stale'].includes(t.status) && watcher?.pid && isRunning(watcher)) {
+    throw new PersonError(`${t.id} is ${t.status}, so the watcher (pid ${watcher.pid}) may start a session on it next to yours. Open it when it stops for you, or stop the watcher first.`);
+  }
+  const sid = savedSession(t.id);
+  if (!sid) throw new PersonError(`${t.id} has no saved session: no session has run for it yet.`);
+  const dir = t.worktree || join(WORKTREES, t.id);
+  if (!existsSync(dir)) throw new PersonError(`the worktree ${dir} of ${t.id} is gone, so its session cannot resume there.`);
+  const settings = join(LOGS, `${t.id}.settings.json`);
+  if (!existsSync(settings)) throw new PersonError(`${settings} is missing. run.sh writes it when a session of ${t.id} starts.`);
+  const claudeArgs = ['--resume', sid, '--settings', settings, '--setting-sources', 'project,local', ...(process.env.FACTORY_PLUGIN_DIR ? ['--plugin-dir', process.env.FACTORY_PLUGIN_DIR] : [])];
+  // The variables of the headless session, so the guard keeps its rules and the usage hook counts the cost.
+  const env = {
+    FACTORY_TICKET: t.id,
+    FACTORY_HOME: HOME,
+    FACTORY_SESSION_ID: sid,
+    FACTORY_WORKTREE: dir,
+    FACTORY_BASE_BRANCH: baseBranch(),
+    FACTORY_BASE_REF: baseRef(),
+    FACTORY_LOCAL: t.local_mode === 'true' ? '1' : '0',
+    FACTORY_RETRO: '0',
+  };
+  const opened = () => {
+    update(t, {}, { workLog: `- run.sh ${stamp()}: a person opened session ${sid} with factory/run.sh open.` });
+    event('session-opened', { ticket: t.id, status: t.status, detail: `session ${sid} by a person`, message: '' });
+  };
+  if (process.env.TMUX && !o.here) {
+    const command = `exec env ${Object.entries(env).map(([key, value]) => `${key}=${shq(value)}`).join(' ')} ${[CLAUDE, ...claudeArgs].map(shq).join(' ')}`;
+    const r = spawnSync(TMUX, ['new-window', '-n', t.id, '-c', dir, command], { encoding: 'utf8' });
+    if (r.status !== 0) throw new PersonError(`tmux could not open a window for ${t.id}: ${(r.stderr || r.error?.message || '').trim()}`);
+    opened();
+    console.log(`${t.id}: session ${sid} opened in the tmux window ${t.id}.`);
+    return;
+  }
+  opened();
+  console.log(`${t.id}: resuming session ${sid} in ${dir}. Quit claude to come back.`);
+  // Ctrl-C belongs to claude now. run.sh waits for it and changes nothing.
+  process.removeAllListeners('SIGINT');
+  process.on('SIGINT', () => {});
+  const r = spawnSync(CLAUDE, claudeArgs, { cwd: dir, env: { ...process.env, ...env }, stdio: [terminal(), 'inherit', 'inherit'] });
+  process.exitCode = r.status ?? 1;
+}
+
+// run.sh console: the tmux session factory-<project folder> with the board, the inbox and one window per ticket that
+// waits for a person. It attaches when the session exists, and adds a window for each new waiting ticket. Without
+// tmux it prints the commands for separate terminals.
+function consoleCmd(args) {
+  personOnly('console');
+  const usage = 'usage: factory/run.sh console';
+  if (args.length) throw usageError(usage);
+  const name = `factory-${basename(HOME).replace(/[^A-Za-z0-9_-]/g, '-')}`;
+  const runSh = join(process.env.FACTORY_CHECKOUT || HOME, 'factory', 'run.sh');
+  const waiting = tickets()
+    .filter((t) => !t.archived && t.status === 'needs-human')
+    .map((t) => t.id);
+  const pluginDir = process.env.FACTORY_PLUGIN_DIR ? ['--plugin-dir', process.env.FACTORY_PLUGIN_DIR] : [];
+  const tmux = which(TMUX);
+  if (!tmux) {
+    const install = process.platform === 'darwin' ? 'brew install tmux' : 'sudo apt install tmux on Debian and Ubuntu, or sudo dnf install tmux on Fedora';
+    console.log(
+      [
+        `tmux is not installed. Open three terminals in ${HOME} and run:`,
+        '  1. factory/run.sh top            the board',
+        `  2. claude "/factory:inbox"${pluginDir.length ? ` ${pluginDir.map(shq).join(' ')}` : ''}       the inbox`,
+        waiting.length ? `  3. factory/run.sh open ${waiting[0]}    one terminal per ticket that waits for you: ${waiting.join(', ')}` : '  3. factory/run.sh open <id>      for a ticket that waits for you. None waits now.',
+        `Install tmux to get them in one window: ${install}.`,
+      ].join('\n'),
+    );
+    return;
+  }
+  // The windows run in tmux's environment, so the factory variables of this terminal travel in the command.
+  const carry = ['FACTORY_PLUGIN_DIR', 'FACTORY_CLAUDE', 'FACTORY_TMUX'].filter((key) => process.env[key]).map((key) => `${key}=${shq(process.env[key])}`);
+  const prefix = carry.length ? `env ${carry.join(' ')} ` : '';
+  const board = `${prefix}${shq(runSh)} top`;
+  const inboxWindow = [CLAUDE, '/factory:inbox', ...pluginDir].map(shq).join(' ');
+  const openWindow = (id) => `${prefix}${shq(runSh)} open ${id} --here || { echo; echo 'Press Enter to close this window.'; read _; }`;
+  const run = (...a) => spawnSync(tmux, a, { encoding: 'utf8' });
+  const target = `=${name}`;
+  let windows;
+  if (run('has-session', '-t', target).status !== 0) {
+    const r = run('new-session', '-d', '-s', name, '-n', 'board', '-c', HOME, board);
+    if (r.status !== 0) throw new PersonError(`tmux could not start the session ${name}: ${(r.stderr || r.error?.message || '').trim()}`);
+    run('new-window', '-d', '-t', `${target}:`, '-n', 'inbox', '-c', HOME, inboxWindow);
+    windows = ['board', 'inbox'];
+  } else {
+    windows = (run('list-windows', '-t', target, '-F', '#{window_name}').stdout ?? '').split('\n').map((w) => w.trim());
+  }
+  for (const id of waiting.filter((w) => !windows.includes(w))) run('new-window', '-d', '-t', `${target}:`, '-n', id, '-c', HOME, openWindow(id));
+  console.log(`${name}: board, inbox${waiting.length ? `, ${waiting.join(', ')}` : ''}. Detach with Ctrl-b d, and run factory/run.sh console again to come back.`);
+  const attach = process.env.TMUX ? ['switch-client', '-t', target] : ['attach-session', '-t', target];
+  const r = spawnSync(tmux, attach, { stdio: [terminal(), 'inherit', 'inherit'] });
+  process.exitCode = r.status ?? 1;
+}
+
+const PERSON_VERBS = { inbox, resume, split, review, approve, digest, open: openSession, console: consoleCmd };
 
 const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
 const local = rest.includes('--local');
@@ -3356,6 +3976,10 @@ switch (command) {
   case 'resume':
   case 'split':
   case 'review':
+  case 'approve':
+  case 'digest':
+  case 'open':
+  case 'console':
     try {
       // Unfiltered arguments: a note may be "-".
       await PERSON_VERBS[command](process.argv.slice(3));
@@ -3367,7 +3991,7 @@ switch (command) {
     break;
   default:
     console.error(
-      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | top | follow <id> | monitor | board | report | cleanup | memcheck | pr',
+      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | approve <id> | digest | open <id> | console | doctor | top | follow <id> | monitor | board | report | cleanup | memcheck | pr',
     );
     process.exit(2);
 }

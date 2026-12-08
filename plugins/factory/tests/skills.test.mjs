@@ -16,9 +16,10 @@ const CONTRACT = {
   review: [],
   doctor: ['--json', '--fix', '--quick'],
   status: [],
+  digest: ['--since'],
 };
-// Verbs the inbox may only name for the person to run. watch runs until stopped.
-const PERSON_ONLY = ['watch'];
+// Verbs the inbox may only name for the person to run in a terminal. watch runs until stopped. approve merges.
+const PERSON_ONLY = ['watch', 'approve'];
 
 function parse(name) {
   const text = readFileSync(join(SKILLS, name, 'SKILL.md'), 'utf8');
@@ -91,11 +92,66 @@ test('the inbox passes only the flags the contract defines', () => {
   }
 });
 
-test('the inbox names watch only for the person to start', () => {
-  const { text } = parse('inbox');
-  for (const line of text.split('\n').filter((l) => /run\.sh\s+watch/.test(l))) {
-    assert.match(line, /\bperson\b.*\bterminal\b/, `watch named outside a hand-over to the person: ${line}`);
+test('the inbox names watch and approve only for the person to run in a terminal', () => {
+  const { text, fields } = parse('inbox');
+  for (const line of text.split('\n').filter((l) => /run\.sh\s+(watch|approve)/.test(l))) {
+    assert.match(line, /\bperson\b.*\bterminal\b/, `named outside a hand-over to the person: ${line}`);
   }
+  assert.match(text, /run\.sh approve/, 'the inbox shows the approve command for a local PR');
+  assert.doesNotMatch(fields['allowed-tools'], /approve|watch/, 'the inbox pre-approves neither');
+});
+
+// The allowed-tools field takes a comma- or space-separated string or a YAML list
+// (https://code.claude.com/docs/en/skills.md). Commas inside a rule's parentheses belong to the rule.
+function allowedTools(value) {
+  const tools = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of String(value ?? '')) {
+    if (ch === '(') depth += 1;
+    if (ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0) {
+      tools.push(current.trim());
+      current = '';
+    } else current += ch;
+  }
+  if (current.trim()) tools.push(current.trim());
+  return tools;
+}
+
+test('every skill pre-approves only rules that Claude Code matches', () => {
+  // https://code.claude.com/docs/en/permissions.md: Write(path), Glob(path) and Grep(path) rules are accepted but never
+  // match, so Edit(path) and Read(path) stand in for them. A Bash rule matches the words before its first * as
+  // written, so the program comes first.
+  const TOOLS = new Set(['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', 'AskUserQuestion', 'WebFetch', 'WebSearch', 'Agent', 'Task', 'Skill']);
+  for (const name of skillNames) {
+    const { fields } = parse(name);
+    if (!fields['allowed-tools']) continue;
+    for (const tool of allowedTools(fields['allowed-tools'])) {
+      const m = /^([A-Za-z_]+)(?:\((.*)\))?$/.exec(tool);
+      assert.ok(m, `${name}: "${tool}" is no tool rule`);
+      const [, tool_name, spec] = m;
+      assert.ok(TOOLS.has(tool_name) || tool_name.startsWith('mcp__'), `${name}: unknown tool ${tool_name}`);
+      if (spec === undefined) continue;
+      assert.ok(!['Write', 'Glob', 'Grep', 'NotebookEdit'].includes(tool_name), `${name}: ${tool} never matches; use Edit(...) or Read(...)`);
+      assert.equal((spec.match(/\(/g) ?? []).length, (spec.match(/\)/g) ?? []).length, `${name}: unbalanced parentheses in ${tool}`);
+      if (tool_name === 'Bash') {
+        assert.doesNotMatch(spec.split(/\s+/)[0], /\*/, `${name}: ${tool} has a * in its program`);
+        assert.equal((spec.match(/"/g) ?? []).length % 2, 0, `${name}: unbalanced quotes in ${tool}`);
+      }
+    }
+  }
+});
+
+test('the init skill pre-approves the doctor and render commands it tells Claude to run', () => {
+  const { fields, body } = parse('init');
+  const tools = allowedTools(fields['allowed-tools']);
+  for (const script of ['templates/doctor.mjs', 'templates/init/render.mjs']) {
+    const rule = tools.find((t) => t.includes(script));
+    assert.equal(rule, `Bash(node "\${CLAUDE_PLUGIN_ROOT}/${script}" *)`);
+    assert.ok(body.includes(`node "\${CLAUDE_PLUGIN_ROOT}/${script}" --root .`), `the body runs ${script} the way the rule names it`);
+  }
+  assert.ok(tools.includes('Edit(factory/logs/**)'), 'the skill writes its facts file and PR body under factory/logs');
 });
 
 test('the inbox pre-approves only contract verbs and no file tools', () => {

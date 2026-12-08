@@ -341,10 +341,10 @@ test('monitor starts a tmux session with top and the pane loop, then attaches', 
   assert.equal(r.status, 0, r.stderr);
   const lines = readFileSync(calls, 'utf8').trimEnd().split('\n');
   assert.equal(lines.length, 4, lines.join('\n'));
-  assert.equal(lines[0], 'has-session -t =factory-my-app');
-  assert.match(lines[1], /^new-session -d -s factory-my-app -n factory -P -F #\{window_id\} #\{pane_id\} 'env' 'FACTORY_HOME=.*\/my\.app' '.*' '.*monitor\.mjs' 'top'$/);
-  assert.match(lines[2], /^new-window -d -t =factory-my-app: -n panes .*'panes' 'factory-my-app' '@7' '%3'$/);
-  assert.equal(lines[3], 'attach-session -t =factory-my-app');
+  assert.equal(lines[0], 'has-session -t =factory-monitor-my-app');
+  assert.match(lines[1], /^new-session -d -s factory-monitor-my-app -n factory -P -F #\{window_id\} #\{pane_id\} 'env' 'FACTORY_HOME=.*\/my\.app' '.*' '.*monitor\.mjs' 'top'$/);
+  assert.match(lines[2], /^new-window -d -t =factory-monitor-my-app: -n panes .*'panes' 'factory-monitor-my-app' '@7' '%3'$/);
+  assert.equal(lines[3], 'attach-session -t =factory-monitor-my-app');
 });
 
 test('the pane loop opens a pane per running ticket and closes it when the ticket stops', () => {

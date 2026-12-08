@@ -298,7 +298,7 @@ test('in a ticket session pr create refuses a head other than factory/<ticket>, 
   assert.equal(ok.stdout.trim(), 'https://github.com/acme/pilot/pull/1');
 });
 
-test('the pr verbs have no merge, close, approve or delete', () => {
+test('the pr verbs have no merge, close, approve or delete, and only approve and the merge policy merge', () => {
   const p = project({ gitHost: 'github', remote: 'https://github.com/acme/pilot.git', prs: PRS });
   for (const verb of ['merge', 'close', 'approve', 'delete', 'update']) {
     const r = factorySync(p, ['pr', verb, 'factory/T-002']);
@@ -313,7 +313,27 @@ test('the pr verbs have no merge, close, approve or delete', () => {
   // Bitbucket Data Center reports mergeability on GET .../pull-requests/{id}/merge. A POST there would merge.
   const mergeCheck = "request('GET', `${path}/pull-requests/${pr.number}/merge`)";
   assert.equal(source.split(mergeCheck).length, 2, 'the Data Center merge check is one GET');
-  assert.doesNotMatch(source.replace(fastForward, '').replace(mergeCheck, ''), /'merge'|"merge"|set-vote|--status=completed|\/merge\b/, 'no adapter calls a merge');
+  // The merges of 1.4: the local merge of approve and the merge policy, the fast-forward of a base without an origin,
+  // and the host's own merge on github and gitlab, which only the merge policy of the watcher calls.
+  const merges = [
+    "git(['merge', '--no-ff', '-m', mergeMessage(t.id, base), head], dir)",
+    "git(['merge', '--ff-only', '--quiet', sha], at)",
+    "cli('gh', ['pr', 'merge', String(number)",
+    "cli('glab', ['mr', 'merge', String(number)",
+  ];
+  let rest = source.replace(fastForward, '').replace(mergeCheck, '');
+  for (const call of merges) {
+    assert.equal(rest.split(call).length, 2, `one call: ${call}`);
+    rest = rest.replace(call, '');
+  }
+  assert.doesNotMatch(rest, /'merge'|"merge"|set-vote|--status=completed|\/merge\b/, 'no adapter and no verb calls another merge');
+  // One caller chain each: hostMerge from mergeOnHost, mergeOnHost from autoMerge, autoMerge from the watcher tick,
+  // mergeLocal from approve and autoMerge. No pr verb reaches them.
+  const count = (text) => source.split(text).length - 1;
+  assert.deepEqual([count('hostMerge('), count('mergeOnHost('), count('autoMerge()'), count('mergeLocal(')], [2, 2, 2, 3]);
+  assert.match(source, /async function autoMerge\(\)[^]*?\n}\n/);
+  assert.match(source, /const hostWork = async \(\) => \{[^]*await autoMerge\(\)[^]*?\n {2}\};/);
+  assert.doesNotMatch(/async function pr\(\[verb, \.\.\.args\]\) \{[^]*?\n}\n/.exec(source)[0], /\bmerge\b|hostMerge|mergeLocal|mergeOnHost|autoMerge/, 'the pr verbs never reach a merge');
 });
 
 test('a PR URL on another host or of another repository is refused before any call', () => {

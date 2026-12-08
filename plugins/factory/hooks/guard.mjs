@@ -65,11 +65,12 @@ function checkWriteTarget(path, { allowTemp = false } = {}) {
 }
 
 // run.sh watch and run.sh retro start sessions. run.sh resume and run.sh split answer a needs-human ticket: they raise
-// budgets and reset gate rounds. Only a person runs them, never a session.
-const PERSON_ONLY = new Set(['watch', 'retro', 'resume', 'split']);
+// budgets and reset gate rounds. run.sh approve merges. run.sh open and run.sh console open sessions for a person.
+// Only a person runs them, never a session.
+const PERSON_ONLY = new Set(['watch', 'retro', 'resume', 'split', 'approve', 'open', 'console']);
 
 function checkPersonOnly(command) {
-  if (/(\$\(|`)[^)`]*\brun\.sh['"]?\s+['"]?(watch|retro|resume|split)\b/.test(command)) deny('a session never starts run.sh watch, retro, resume or split. A person runs them.');
+  if (/(\$\(|`)[^)`]*\brun\.sh['"]?\s+['"]?(watch|retro|resume|split|approve|open|console)\b/.test(command)) deny('a session never starts run.sh watch, retro, resume, split, approve, open or console. A person runs them.');
   for (const segment of segments(command)) {
     const ws = words(expand(segment));
     for (let i = 0; i < ws.length - 1; i++) {

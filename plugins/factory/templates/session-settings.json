@@ -43,7 +43,15 @@
       "Bash({{ROOT}}/factory/run.sh resume *)",
       "Bash({{ROOT}}/factory/run.sh split *)",
       "Bash(factory/run.sh resume *)",
-      "Bash(factory/run.sh split *)"
+      "Bash(factory/run.sh split *)",
+      "Bash({{ROOT}}/factory/run.sh approve)",
+      "Bash({{ROOT}}/factory/run.sh approve *)",
+      "Bash(factory/run.sh approve)",
+      "Bash(factory/run.sh approve *)",
+      "Bash({{ROOT}}/factory/run.sh open *)",
+      "Bash(factory/run.sh open *)",
+      "Bash({{ROOT}}/factory/run.sh console)",
+      "Bash(factory/run.sh console)"
     ]
   },
   "attribution": {
