@@ -128,6 +128,7 @@ Tests: <test command>, <N> passed, 0 failed
 - Never force-push. The one exception is `git push --force-with-lease origin factory/<id>` after the main session rebased a stale ticket.
 - Never delete a branch. Never remove or prune the worktree. `factory/run.sh cleanup` owns cleanup after `/factory:retro`.
 - Never post comments or reviews on the PR.
+- Never add a "Generated with Claude Code" line or any other tool attribution to the PR title or description.
 
 ## Common rationalizations
 
