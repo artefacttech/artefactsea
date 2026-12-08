@@ -144,6 +144,20 @@ test('with the sandbox on, push and gh commands must run alone so they leave the
   }
 });
 
+test('a fourth coder round is denied once the gate failed 3 rounds', () => {
+  const f = factory();
+  const file = join(f.home, 'factory/tickets/T-001.md');
+  const loops = (n) => writeFileSync(file, readFileSync(file, 'utf8').replace(/^loop_count:.*$/m, `loop_count: ${n}`));
+  const launch = (type) => hook(guard, 'agent', { tool_name: 'Agent', tool_input: { subagent_type: type, prompt: 'fix the findings' } }, f);
+  loops(2);
+  assert.equal(launch('factory:coder').status, 0, 'the third coder round may start');
+  loops(3);
+  const denied = launch('factory:coder');
+  assert.equal(denied.status, 2);
+  assert.match(denied.stderr, /the QC gate failed 3 rounds/);
+  for (const type of ['factory:reviewer', 'factory:qa', 'general-purpose']) assert.equal(launch(type).status, 0, type);
+});
+
 test('with the sandbox off, compound push and gh commands are allowed', () => {
   const f = factory({ sandbox: false });
   assert.equal(bash(f, 'which gh; gh pr view factory/T-001 --json url').status, 0);

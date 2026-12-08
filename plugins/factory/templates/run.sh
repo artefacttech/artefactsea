@@ -36,6 +36,8 @@ const CLAUDE = process.env.FACTORY_CLAUDE || 'claude';
 const WATCH_MS = Number(process.env.FACTORY_WATCH_SECONDS || 120) * 1000;
 const DONE = new Set(['merged', 'done']);
 const LIVE = new Set(['running', 'qc-gate']);
+// The QC gate stops a ticket after this many failed rounds (loop_count). The guard hook enforces it inside a session.
+const GATE_ROUNDS = 3;
 const COLUMNS = [
   ['To Do', ['ready']],
   ['In Progress', ['running']],
@@ -418,6 +420,10 @@ async function runTicket(ticket, slot, local) {
     needsHuman(ticket, `budget reached: cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}. Raise budget_usd and set status to ready to continue.`);
     return board();
   }
+  if ((Number(ticket.loop_count) || 0) >= GATE_ROUNDS) {
+    needsHuman(ticket, `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${ticket.loop_count}). Fix the cause, then set loop_count to 0 and status to ready to try again.`);
+    return board();
+  }
   const dir = prepare(ticket, slot, local);
   if (!dir) return board();
   say(`${ticket.id} (${ticket.line}) starts in slot ${slot}: ${dir}`);
@@ -429,6 +435,10 @@ async function runTicket(ticket, slot, local) {
   const result = saveResult(ticket, run);
   const after = parseTicket(ticket.file);
   say(`${ticket.id} session ended: exit ${code}, status ${after.status}, cost ${result?.total_cost_usd ?? '?'} USD`);
+  if (!run.paused && (Number(after.loop_count) || 0) >= GATE_ROUNDS && !['needs-human', 'pr-open', ...DONE].includes(after.status)) {
+    needsHuman(after, `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${after.loop_count}).`);
+    return board();
+  }
   if (!run.paused && (LIVE.has(after.status) || (after.status === before && ['ready', 'stale'].includes(after.status)))) {
     const spent = Number(result?.total_cost_usd) || 0;
     if (result?.subtype === 'error_max_budget_usd' || (run.budget && spent >= 0.9 * run.budget)) {
@@ -672,10 +682,12 @@ function memcheck() {
       .replace(/<[^<>\n]*>/g, '');
     return [...text.matchAll(/\[\[([^\]|#\n]+)(?:[#|][^\]\n]*)?\]\]/g)].map((m) => m[1].trim());
   };
+  // The board lists runtime tickets, which git ignores, so a fresh checkout such as a retro worktree has no file for them.
+  const runtimeTicket = (path, link) => path === join(factoryDir, 'BOARD.md') && /^T-\d+$/.test(link);
   for (const path of files) {
     if (path === join(factoryDir, 'tickets', '_TEMPLATE.md')) continue;
     for (const link of linksIn(path)) {
-      if (!byName.has(link)) errors.push(`${path.slice(root.length + 1)} links [[${link}]], which has no file under factory/`);
+      if (!byName.has(link) && !runtimeTicket(path, link)) errors.push(`${path.slice(root.length + 1)} links [[${link}]], which has no file under factory/`);
     }
   }
   const memory = join(factoryDir, 'memory');

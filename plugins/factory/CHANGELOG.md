@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.3 (2026-12-08)
+
+Fixes from the first real retros, on the pilot's T-003 and T-002, and the round limit of proof run 5.
+
+- The QC gate's 3-round limit is enforced in code. The guard hook denies launching the coder when `loop_count` is 3, and `run.sh` stops a session that ends there and refuses to restart such a ticket. Before, only the main session counted the rounds.
+- `memcheck` accepts links in `BOARD.md` to runtime tickets. A retro worktree is a fresh checkout without the git-ignored ticket files, so the board's links failed there.
+- The retro commit title is `chore(retro): lessons and regression tests for <id>`. The old `retro(<id>): ...` broke the code standard's commit rule: no `retro` type and no upper-case scope.
+- `retro-notes` keeps only lessons an agent can act on during a ticket. Advice for the person, such as merge order, goes in the retro PR body. A cost line needs a cause inside the ticket.
+
 ## 1.1.2 (2026-12-08)
 
 Fixes from the first real post-merge run on the pilot, where both tickets stopped for a human.
