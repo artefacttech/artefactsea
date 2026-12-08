@@ -3,10 +3,15 @@
 # Do not edit it in a project: /factory:init --upgrade replaces it. FACTORY_BUILD.md B8 is its specification.
 #
 # Usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck
+#        factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file>
+#        factory/run.sh pr view <branch or PR URL> | pr comments <branch or PR URL> | pr repo
+#
+# The pr verbs are the only way agents and skills reach the git host. No verb merges, closes, approves or deletes.
 #
 # Environment for plugin owners and tests: FACTORY_CLAUDE (claude binary), FACTORY_PLUGIN_DIR (load the plugin
 # from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch),
-# FACTORY_WATCH_SECONDS (overlap and merge check interval, default 120).
+# FACTORY_WATCH_SECONDS (overlap and merge check interval, default 120), FACTORY_BITBUCKET_API (Bitbucket Cloud
+# API base, default https://api.bitbucket.org/2.0).
 common=$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
   echo "factory/run.sh must live inside a git repository." >&2
   exit 1
@@ -193,22 +198,553 @@ function startable(ticket, all, runningIds) {
   return true;
 }
 
-function prState(url) {
-  const r = config.git_host === 'gitlab' ? sh('glab', ['mr', 'view', url, '--output', 'json']) : sh('gh', ['pr', 'view', url, '--json', 'state']);
-  if (!r.ok) return '';
+// ---------- Git host adapter: the pr verbs ----------
+// One result shape for every host: a PR is { url, state, number } with state OPEN, MERGED or CLOSED.
+// github and gitlab go through gh and glab, azure through az with the azure-devops extension. bitbucket and gitea
+// go through their REST APIs with the credential git push uses, from `git credential fill`.
+
+const HOSTS = ['github', 'gitlab', 'bitbucket', 'azure', 'gitea'];
+const STATE_ORDER = ['OPEN', 'MERGED', 'CLOSED'];
+// Users that mark a Bitbucket access token, which the REST API takes as a Bearer token.
+const BEARER_USERS = new Set(['x-token-auth', 'x-bitbucket-api-token-auth']);
+// Azure DevOps rejects longer pull request descriptions.
+const AZURE_DESCRIPTION_MAX = 4000;
+const MAX_PAGES = 50;
+
+class HostError extends Error {}
+
+function originUrl() {
+  // The configured value, before url.<base>.insteadOf rewrites it: ssh host aliases and rewrites hide the real host.
+  const r = git(['config', '--get', 'remote.origin.url']);
+  if (!r.ok || !r.out) throw new HostError('the repository has no remote "origin".');
+  return r.out;
+}
+
+// Splits a remote URL into scheme, host and path segments. Takes https://, ssh:// and the scp form user@host:path.
+function splitRemote(url) {
+  let scheme;
+  let host;
+  let raw;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      throw new HostError(`cannot read the origin URL ${url}.`);
+    }
+    scheme = u.protocol.slice(0, -1).toLowerCase();
+    host = u.host;
+    raw = u.pathname;
+  } else {
+    const scp = /^(?:[^@/:]+@)?([^/:]+):(?!\/\/)(.+)$/.exec(url);
+    if (!scp) throw new HostError(`cannot read a host and repository from the origin URL ${url}.`);
+    scheme = 'ssh';
+    host = scp[1];
+    raw = scp[2];
+  }
+  const segments = raw
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+  host = host.toLowerCase();
+  return { scheme, host, hostname: host.replace(/:\d+$/, ''), segments };
+}
+
+// The web origin of the host, with a path for a host served below one, such as https://example.com/gitea.
+function webBase(remote, base, prefix = []) {
+  if (base) return base;
+  if (remote.scheme === 'https' || remote.scheme === 'http') return [`${remote.scheme}://${remote.host}`, ...prefix].join('/');
+  return `https://${remote.hostname}`;
+}
+
+// What the adapter reads from config.json and the origin remote. `run.sh pr repo` prints it.
+function hostRepo() {
+  const kind = config.git_host;
+  if (!HOSTS.includes(kind)) throw new HostError(`git_host in factory/config.json is "${kind ?? ''}". Use one of: ${HOSTS.join(', ')}.`);
+  const remote = splitRemote(originUrl());
+  let base = null;
+  if (config.git_host_url) {
+    try {
+      base = new URL(String(config.git_host_url)).href.replace(/\/+$/, '');
+    } catch {
+      throw new HostError(`git_host_url "${config.git_host_url}" in factory/config.json is not a URL.`);
+    }
+  }
+  // A base URL with a path, such as https://example.com/gitea, prefixes the repository path of an https remote.
+  const basePath = base ? new URL(base).pathname.split('/').filter(Boolean) : [];
+  const segs = basePath.length && basePath.every((s, i) => remote.segments[i] === s) ? remote.segments.slice(basePath.length) : remote.segments;
+  const need = (ok, form) => {
+    if (!ok) throw new HostError(`the origin URL does not have the ${form} form that git_host ${kind} needs.`);
+  };
+  if (kind === 'github' || kind === 'gitea') {
+    need(segs.length >= 2, 'owner/repository');
+    const web = webBase(remote, base, segs.slice(0, -2));
+    return { kind, web, host: new URL(web).host, owner: segs.at(-2), repo: segs.at(-1) };
+  }
+  if (kind === 'gitlab') {
+    need(segs.length >= 2, 'group/project');
+    const web = webBase(remote, base);
+    return { kind, web, host: new URL(web).host, path: segs.join('/'), repo: segs.at(-1) };
+  }
+  if (kind === 'bitbucket') {
+    if ((base ? new URL(base).hostname : remote.hostname) === 'bitbucket.org') {
+      need(segs.length === 2, 'workspace/repository');
+      const api = (process.env.FACTORY_BITBUCKET_API || 'https://api.bitbucket.org/2.0').replace(/\/+$/, '');
+      return { kind, cloud: true, web: 'https://bitbucket.org', host: 'bitbucket.org', api, workspace: segs[0], repo: segs[1] };
+    }
+    // Data Center: https://host[/context]/scm/PROJECT/repo.git or ssh://git@host:7999/PROJECT/repo.git.
+    const scm = segs.indexOf('scm');
+    const http = remote.scheme.startsWith('http');
+    need(http ? scm >= 0 && segs.length === scm + 3 : segs.length >= 2, 'PROJECT/repository');
+    const web = webBase(remote, base, http ? segs.slice(0, scm) : []);
+    const key = segs.at(-2);
+    return { kind, cloud: false, web, host: new URL(web).host, project: key.startsWith('~') ? key : key.toUpperCase(), repo: segs.at(-1) };
+  }
+  // azure: https://dev.azure.com/{org}/{project}/_git/{repo}, https://{org}.visualstudio.com/{project}/_git/{repo},
+  // git@ssh.dev.azure.com:v3/{org}/{project}/{repo}, and Azure DevOps Server https://host/tfs/{collection}/{project}/_git/{repo}.
+  let org;
+  let project;
+  let repo;
+  const at = remote.segments.indexOf('_git');
+  if (at >= 0) {
+    need(at + 1 < remote.segments.length, 'organization/project/_git/repository');
+    repo = remote.segments[at + 1];
+    if (remote.hostname === 'dev.azure.com') {
+      org = `https://dev.azure.com/${encodeURIComponent(remote.segments[0])}`;
+      project = at >= 2 ? remote.segments[at - 1] : repo;
+    } else if (remote.hostname.endsWith('.visualstudio.com')) {
+      org = `https://${remote.hostname}`;
+      project = at >= 1 && remote.segments[at - 1] !== 'DefaultCollection' ? remote.segments[at - 1] : repo;
+    } else {
+      need(at >= 2, 'collection/project/_git/repository');
+      project = remote.segments[at - 1];
+      org = webBase(remote, null, remote.segments.slice(0, at - 1).map(encodeURIComponent));
+    }
+  } else {
+    need(remote.segments[0] === 'v3' && remote.segments.length === 4, 'v3/organization/project/repository');
+    const [, name, p, r] = remote.segments;
+    org = remote.hostname === 'vs-ssh.visualstudio.com' ? `https://${name}.visualstudio.com` : `https://dev.azure.com/${encodeURIComponent(name)}`;
+    project = p;
+    repo = r;
+  }
+  if (base) org = base;
+  return { kind, web: org, host: new URL(org).host, org, project, repo };
+}
+
+function pick(prs) {
+  const rank = (p) => STATE_ORDER.indexOf(p.state);
+  return [...prs].filter((p) => p && p.url).sort((a, b) => rank(a) - rank(b) || b.number - a.number)[0] ?? null;
+}
+
+// A PR URL on the configured host gives a number; anything else is a branch name.
+function target(arg, repo) {
+  if (!/^https?:\/\//i.test(arg)) return { branch: arg };
+  let u;
   try {
-    return String(JSON.parse(r.out).state).toLowerCase();
+    u = new URL(arg);
+  } catch {
+    throw new HostError(`${arg} is not a URL.`);
+  }
+  if (u.host.toLowerCase() !== repo.host.toLowerCase()) throw new HostError(`${arg} is not on the configured git host ${repo.host}.`);
+  const path = decodeURIComponent(u.pathname).toLowerCase();
+  if (!path.includes(`/${String(repo.repo).toLowerCase()}/`)) throw new HostError(`${arg} is not a pull request of the repository ${repo.repo}.`);
+  const m = /\/(?:pull|pulls|pull-requests|merge_requests|pullrequest)\/(\d+)(?:\/|$)/.exec(u.pathname);
+  if (!m) throw new HostError(`cannot read a pull request number from ${arg}.`);
+  return { number: Number(m[1]) };
+}
+
+const NOT_FOUND = /\b404\b|not found|could not resolve|does not exist|no pull requests? found/i;
+
+function cli(command, args, env = {}, { missingIsNull = false } = {}) {
+  const r = spawnSync(command, args, { cwd: HOME, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...env } });
+  if (r.error?.code === 'ENOENT') throw new HostError(`${command} is not installed. git_host ${config.git_host} needs it.`);
+  if (r.status !== 0) {
+    const why = `${r.stderr ?? ''}\n${r.stdout ?? ''}`.trim();
+    if (missingIsNull && NOT_FOUND.test(why)) return null;
+    throw new HostError(`${command} ${args.slice(0, 2).join(' ')} failed: ${why.split('\n').slice(-5).join('\n')}`);
+  }
+  return r.stdout ?? '';
+}
+
+function cliJson(command, args, env, options) {
+  const out = cli(command, args, env, options);
+  if (out === null) return null;
+  try {
+    return JSON.parse(out);
+  } catch {
+    throw new HostError(`${command} ${args.slice(0, 2).join(' ')} printed no JSON.`);
+  }
+}
+
+const lastUrl = (text) => (String(text).match(/https?:\/\/\S+/g) ?? []).at(-1) ?? null;
+
+function github(repo) {
+  const env = { GH_HOST: repo.host, GH_PROMPT_DISABLED: '1' };
+  const R = `--repo=${repo.host}/${repo.owner}/${repo.repo}`;
+  const norm = (p) => ({ url: p.url, state: String(p.state).toUpperCase(), number: Number(p.number) });
+  const get = (n) => {
+    const p = cliJson('gh', ['pr', 'view', String(n), R, '--json=url,state,number'], env, { missingIsNull: true });
+    return p && norm(p);
+  };
+  return {
+    create: ({ base, head, title, bodyFile }) => lastUrl(cli('gh', ['pr', 'create', R, `--base=${base}`, `--head=${head}`, `--title=${title}`, `--body-file=${bodyFile}`], env)),
+    get,
+    byBranch: (branch) => cliJson('gh', ['pr', 'list', R, `--head=${branch}`, '--state=all', '--json=url,state,number', '--limit=100'], env).map(norm),
+    comments: (n) => {
+      const p = cliJson('gh', ['pr', 'view', String(n), R, '--json=comments,reviews'], env);
+      const inline = cliJson('gh', ['api', `--hostname=${repo.host}`, `repos/${repo.owner}/${repo.repo}/pulls/${n}/comments?per_page=100`], env);
+      return [
+        ...(p.reviews ?? []).map((r) => ({ author: r.author?.login, body: r.body })),
+        ...inline.map((c) => ({ author: c.user?.login, path: c.path, line: c.line ?? c.original_line, body: c.body })),
+        ...(p.comments ?? []).map((c) => ({ author: c.author?.login, body: c.body })),
+      ];
+    },
+  };
+}
+
+function gitlab(repo) {
+  const env = { GITLAB_HOST: repo.host };
+  const project = `projects/${encodeURIComponent(repo.path)}`;
+  const api = (path, options) => cliJson('glab', ['api', `--hostname=${repo.host}`, path], env, options);
+  const STATES = { opened: 'OPEN', locked: 'OPEN', merged: 'MERGED', closed: 'CLOSED' };
+  const norm = (m) => ({ url: m.web_url, state: STATES[m.state] ?? 'CLOSED', number: Number(m.iid) });
+  return {
+    create: ({ base, head, title, body }) => {
+      cli('glab', ['mr', 'create', `--repo=${repo.path}`, `--source-branch=${head}`, `--target-branch=${base}`, `--title=${title}`, `--description=${body}`, '--yes', '--no-editor'], env);
+      return null;
+    },
+    get: (n) => {
+      const m = api(`${project}/merge_requests/${n}`, { missingIsNull: true });
+      return m && norm(m);
+    },
+    byBranch: (branch) => api(`${project}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=all&per_page=100`).map(norm),
+    comments: (n) =>
+      api(`${project}/merge_requests/${n}/discussions?per_page=100`)
+        .flatMap((d) => d.notes ?? [])
+        .filter((note) => !note.system)
+        .map((note) => ({ author: note.author?.username, path: note.position?.new_path ?? note.position?.old_path, line: note.position?.new_line ?? note.position?.old_line, body: note.body })),
+  };
+}
+
+// az takes the description as one argument per line. A line that starts with "-" and has no space reads as an
+// option, so it gets a markdown escape.
+function azureDescription(body) {
+  let text = body;
+  if (text.length > AZURE_DESCRIPTION_MAX) text = `${text.slice(0, AZURE_DESCRIPTION_MAX - 40)}\n\n(description shortened to fit Azure DevOps)`;
+  return text.split('\n').map((line) => (/^-\S*$/.test(line) && line !== '-' ? `\\${line}` : line));
+}
+
+function azure(repo) {
+  const common = [`--org=${repo.org}`, '--detect=false', '--only-show-errors', '--output=json'];
+  const scope = [`--project=${repo.project}`, `--repository=${repo.repo}`];
+  const STATES = { active: 'OPEN', completed: 'MERGED', abandoned: 'CLOSED' };
+  const webOf = (p) => p.repository?.webUrl || `${repo.org}/${encodeURIComponent(repo.project)}/_git/${encodeURIComponent(repo.repo)}`;
+  const norm = (p) => ({ url: `${webOf(p)}/pullrequest/${p.pullRequestId}`, state: STATES[p.status] ?? 'CLOSED', number: Number(p.pullRequestId) });
+  return {
+    create: ({ base, head, title, body }) =>
+      norm(cliJson('az', ['repos', 'pr', 'create', ...scope, `--source-branch=${head}`, `--target-branch=${base}`, `--title=${title}`, '--description', ...azureDescription(body), ...common])).url,
+    get: (n) => {
+      const p = cliJson('az', ['repos', 'pr', 'show', `--id=${n}`, ...common], {}, { missingIsNull: true });
+      return p && norm(p);
+    },
+    byBranch: (branch) =>
+      cliJson('az', ['repos', 'pr', 'list', ...scope, `--source-branch=${branch}`, '--status=all', '--top=100', ...common])
+        .filter((p) => !p.sourceRefName || p.sourceRefName === `refs/heads/${branch}`)
+        .map(norm),
+    comments: (n) =>
+      (cliJson('az', ['devops', 'invoke', '--area=git', '--resource=pullRequestThreads', '--route-parameters', `project=${repo.project}`, `repositoryId=${repo.repo}`, `pullRequestId=${n}`, ...common]).value ?? [])
+        .filter((t) => !t.isDeleted)
+        .flatMap((t) =>
+          (t.comments ?? [])
+            .filter((c) => c.commentType === 'text' && !c.isDeleted)
+            .map((c) => ({ author: c.author?.displayName ?? c.author?.uniqueName, path: t.threadContext?.filePath?.replace(/^\//, ''), line: t.threadContext?.rightFileStart?.line ?? t.threadContext?.leftFileStart?.line, body: c.content })),
+        ),
+  };
+}
+
+// The credential git uses for the host, from the person's credential helper. Never from the environment.
+function credential(url) {
+  const u = new URL(url);
+  const r = spawnSync('git', ['credential', 'fill'], {
+    cwd: HOME,
+    encoding: 'utf8',
+    input: `protocol=${u.protocol.slice(0, -1)}\nhost=${u.host}\n\n`,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '' },
+  });
+  const values = {};
+  for (const line of (r.stdout ?? '').split('\n')) {
+    const at = line.indexOf('=');
+    if (at > 0) values[line.slice(0, at)] = line.slice(at + 1);
+  }
+  if (r.status !== 0 || !values.password) {
+    throw new HostError(`git has no stored credential for ${u.protocol}//${u.host}. Store one with a git credential helper, for example by one HTTPS push.`);
+  }
+  return { username: values.username ?? '', password: values.password };
+}
+
+// fetch with the git credential. Redirects are refused, so the credential never goes to another host.
+// Returns the parsed JSON, or null on 404.
+function restClient(credentialUrl, apiOrigin, { bearerRetry = false } = {}) {
+  let cred = null;
+  const basic = () => `Basic ${Buffer.from(`${cred.username}:${cred.password}`).toString('base64')}`;
+  const bearer = () => `Bearer ${cred.password}`;
+  return async function request(method, url, body) {
+    if (new URL(url).origin !== apiOrigin) throw new HostError(`refused to send the credential to ${new URL(url).origin}.`);
+    cred ??= credential(credentialUrl);
+    const send = (authorization) =>
+      fetch(url, {
+        method,
+        redirect: 'error',
+        headers: { Accept: 'application/json', Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    let res;
+    try {
+      res = await send(BEARER_USERS.has(cred.username) ? bearer() : basic());
+      if (res.status === 401 && bearerRetry && !BEARER_USERS.has(cred.username)) res = await send(bearer());
+    } catch (error) {
+      throw new HostError(`${method} ${url} failed: ${error.cause?.message ?? error.message}`);
+    }
+    if (res.status === 404 && method === 'GET') return null;
+    const text = await res.text();
+    if (!res.ok) throw new HostError(`${method} ${new URL(url).pathname} returned HTTP ${res.status}: ${text.slice(0, 300)}`);
+    try {
+      return text ? JSON.parse(text) : {};
+    } catch {
+      throw new HostError(`${method} ${new URL(url).pathname} returned no JSON.`);
+    }
+  };
+}
+
+const enc = encodeURIComponent;
+
+function bitbucketCloud(repo) {
+  const request = restClient(repo.web, new URL(repo.api).origin, { bearerRetry: true });
+  const path = `${repo.api}/repositories/${enc(repo.workspace)}/${enc(repo.repo)}`;
+  const norm = (p) => ({ url: p.links?.html?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id) });
+  const pages = async (url) => {
+    const out = [];
+    for (let next = url, n = 0; next && n < MAX_PAGES; n++) {
+      const page = await request('GET', next);
+      if (!page) break;
+      out.push(...(page.values ?? []));
+      next = page.next;
+    }
+    return out;
+  };
+  return {
+    create: async ({ base, head, title, body }) =>
+      norm(await request('POST', `${path}/pullrequests`, { title, description: body, source: { branch: { name: head } }, destination: { branch: { name: base } } })).url,
+    get: async (n) => {
+      const p = await request('GET', `${path}/pullrequests/${n}`);
+      return p && norm(p);
+    },
+    byBranch: async (branch) => {
+      // The q filter narrows the list where the API takes it. The branch check below keeps the answer right without it.
+      const list = `${path}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED&pagelen=50`;
+      const q = enc(`source.branch.name="${branch.replaceAll('"', '\\"')}"`);
+      let all;
+      try {
+        all = await pages(`${list}&q=${q}`);
+      } catch (error) {
+        if (!/HTTP 400/.test(error.message)) throw error;
+        all = await pages(list);
+      }
+      return all.filter((p) => p.source?.branch?.name === branch).map(norm);
+    },
+    comments: async (n) =>
+      (await pages(`${path}/pullrequests/${n}/comments?pagelen=50`))
+        .filter((c) => !c.deleted)
+        .map((c) => ({ author: c.user?.display_name ?? c.user?.nickname, path: c.inline?.path, line: c.inline?.to ?? c.inline?.from, body: c.content?.raw })),
+  };
+}
+
+function bitbucketDataCenter(repo) {
+  const request = restClient(repo.web, new URL(repo.web).origin, { bearerRetry: true });
+  const path = `${repo.web}/rest/api/1.0/projects/${enc(repo.project)}/repos/${enc(repo.repo)}`;
+  const ref = (branch) => ({ id: `refs/heads/${branch}`, repository: { slug: repo.repo, project: { key: repo.project } } });
+  const norm = (p) => ({ url: p.links?.self?.[0]?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id) });
+  const pages = async (url) => {
+    const out = [];
+    let start = 0;
+    for (let n = 0; n < MAX_PAGES; n++) {
+      const page = await request('GET', `${url}${url.includes('?') ? '&' : '?'}limit=100&start=${start}`);
+      if (!page) break;
+      out.push(...(page.values ?? []));
+      if (page.isLastPage !== false || page.nextPageStart === undefined) break;
+      start = page.nextPageStart;
+    }
+    return out;
+  };
+  return {
+    create: async ({ base, head, title, body }) => norm(await request('POST', `${path}/pull-requests`, { title, description: body, fromRef: ref(head), toRef: ref(base) })).url,
+    get: async (n) => {
+      const p = await request('GET', `${path}/pull-requests/${n}`);
+      return p && norm(p);
+    },
+    byBranch: async (branch) =>
+      (await pages(`${path}/pull-requests?at=${enc(`refs/heads/${branch}`)}&direction=OUTGOING&state=ALL`)).filter((p) => p.fromRef?.id === `refs/heads/${branch}`).map(norm),
+    comments: async (n) => {
+      const seen = new Set();
+      const out = [];
+      const walk = (c, anchor) => {
+        if (!c || seen.has(c.id)) return;
+        seen.add(c.id);
+        out.push({ author: c.author?.displayName ?? c.author?.name, path: anchor?.path, line: anchor?.line, body: c.text });
+        for (const reply of c.comments ?? []) walk(reply, anchor);
+      };
+      for (const a of await pages(`${path}/pull-requests/${n}/activities`)) if (a.action === 'COMMENTED') walk(a.comment, a.commentAnchor);
+      return out;
+    },
+  };
+}
+
+function gitea(repo) {
+  const request = restClient(repo.web, new URL(repo.web).origin);
+  const path = `${repo.web}/api/v1/repos/${enc(repo.owner)}/${enc(repo.repo)}`;
+  const norm = (p) => ({ url: p.html_url, state: p.merged ? 'MERGED' : p.state === 'open' ? 'OPEN' : 'CLOSED', number: Number(p.number) });
+  // The server caps the page size, so only an empty page ends the list.
+  const pages = async (url) => {
+    const out = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const items = await request('GET', `${url}${url.includes('?') ? '&' : '?'}limit=50&page=${page}`);
+      if (!items?.length) break;
+      out.push(...items);
+    }
+    return out;
+  };
+  return {
+    create: async ({ base, head, title, body }) => norm(await request('POST', `${path}/pulls`, { base, head, title, body })).url,
+    get: async (n) => {
+      const p = await request('GET', `${path}/pulls/${n}`);
+      return p && norm(p);
+    },
+    byBranch: async (branch) => (await pages(`${path}/pulls?state=all`)).filter((p) => p.head?.ref === branch).map(norm),
+    comments: async (n) => {
+      const out = [];
+      for (const review of await pages(`${path}/pulls/${n}/reviews`)) {
+        out.push({ author: review.user?.login, body: review.body });
+        for (const c of (await request('GET', `${path}/pulls/${n}/reviews/${review.id}/comments`)) ?? []) {
+          out.push({ author: c.user?.login, path: c.path, line: c.position || c.original_position, body: c.body });
+        }
+      }
+      for (const c of (await request('GET', `${path}/issues/${n}/comments`)) ?? []) {
+        out.push({ author: c.user?.login, body: c.body });
+      }
+      return out;
+    },
+  };
+}
+
+function adapter(repo) {
+  if (repo.kind === 'bitbucket') return repo.cloud ? bitbucketCloud(repo) : bitbucketDataCenter(repo);
+  return { github, gitlab, azure, gitea }[repo.kind](repo);
+}
+
+async function findPr(host, repo, arg) {
+  const t = target(arg, repo);
+  if (t.number) return host.get(t.number);
+  return pick(await host.byBranch(t.branch));
+}
+
+function prOptions(args) {
+  const known = ['base', 'head', 'title', 'body-file'];
+  const out = {};
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(args[i]);
+    if (!m || !known.includes(m[1])) throw new HostError(`unknown argument "${args[i]}".`);
+    out[m[1]] = m[2] ?? args[++i];
+  }
+  for (const key of known) if (!out[key]) throw new HostError(`--${key} is missing.`);
+  return out;
+}
+
+async function prCreate(args) {
+  const { base, head, title, 'body-file': file } = prOptions(args);
+  const ticket = process.env.FACTORY_TICKET;
+  if (process.env.FACTORY_LOCAL === '1') throw new HostError('local mode opens no PR. pr-writing writes factory/logs/<id>-pr.md instead.');
+  if (ticket && head !== `factory/${ticket}`) throw new HostError(`the session for ${ticket} opens a PR only from factory/${ticket}, not from ${head}.`);
+  if (head === base) throw new HostError('--head and --base name the same branch.');
+  const bodyFile = resolve(process.cwd(), file);
+  if (!existsSync(bodyFile)) throw new HostError(`the body file ${bodyFile} does not exist.`);
+  const body = readFileSync(bodyFile, 'utf8');
+  const repo = hostRepo();
+  const host = adapter(repo);
+  // One PR per branch: an open PR answers with its URL instead of a second PR.
+  const open = pick((await host.byBranch(head)).filter((p) => p.state === 'OPEN'));
+  if (open) return console.log(open.url);
+  const url = (await host.create({ base, head, title, body, bodyFile })) ?? (await findPr(host, repo, head))?.url;
+  if (!url) throw new HostError('the host took the pull request but returned no URL. Run pr view to find it.');
+  console.log(url);
+}
+
+function printComments(comments) {
+  const blocks = comments
+    .filter((c) => String(c.body ?? '').trim())
+    .map((c) => `[${c.author || 'unknown'}]${c.path ? ` ${c.path}${c.line ? `:${c.line}` : ''}` : ''}\n${String(c.body).trim()}`);
+  if (blocks.length) console.log(blocks.join('\n\n'));
+}
+
+async function pr([verb, ...args]) {
+  const usage = 'usage: factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file> | pr view <branch or URL> | pr comments <branch or URL> | pr repo';
+  try {
+    if (verb === 'create') return await prCreate(args);
+    if (verb === 'repo' && !args.length) return console.log(JSON.stringify(hostRepo(), null, 2));
+    if ((verb === 'view' || verb === 'comments') && args.length === 1 && args[0]) {
+      const repo = hostRepo();
+      const host = adapter(repo);
+      const found = await findPr(host, repo, args[0]);
+      if (!found) {
+        if (verb === 'comments') console.error(`factory/run.sh pr: no pull request for ${args[0]}.`);
+        process.exitCode = 1;
+        return;
+      }
+      if (verb === 'view') return console.log(JSON.stringify(found));
+      return printComments(await host.comments(found.number));
+    }
+    console.error(usage);
+    process.exitCode = 2;
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    // exitCode instead of exit(): stderr to a pipe is asynchronous on macOS, and exit() can cut the message.
+    console.error(`factory/run.sh pr: ${error.message}`);
+    process.exitCode = 2;
+  }
+}
+
+// The merge check reads the state through the same adapter. A failed check counts as not merged.
+async function prState(url, host, repo) {
+  try {
+    return (await findPr(host, repo, url))?.state.toLowerCase() ?? '';
   } catch {
     return '';
   }
 }
 
 // B8 step 5: detect merged PRs, then mark every other open PR stale.
-function syncMerges() {
+async function syncMerges() {
   const merged = [];
-  for (const t of tickets()) {
-    if (t.archived || !['pr-open', 'stale'].includes(t.status) || !/^https?:\/\//.test(t.pr || '')) continue;
-    if (prState(t.pr) === 'merged') {
+  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && /^https?:\/\//.test(t.pr || ''));
+  if (!waiting.length) return merged;
+  let repo;
+  let host;
+  try {
+    repo = hostRepo();
+    host = adapter(repo);
+  } catch (error) {
+    say(`merge check skipped: ${error.message}`);
+    return merged;
+  }
+  for (const t of waiting) {
+    if ((await prState(t.pr, host, repo)) === 'merged') {
       update(t, { status: 'merged' });
       merged.push(t.id);
       say(`${t.id} is merged`);
@@ -306,7 +842,7 @@ function sessionSettings(ticket, dir, local) {
   for (const rule of template.permissions.deny) {
     for (const root of new Set([dir, HOME])) deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
   }
-  if (local) deny.push(...(template.local_mode?.deny ?? []));
+  if (local) deny.push(...(template.local_mode?.deny ?? []).map(fill));
   // Headless sessions ignore a project's allow rules until someone accepts the folder's trust prompt.
   // Settings passed with --settings apply regardless, so the project's rules travel with the session.
   const projectFile = join(dir, '.claude', 'settings.json');
@@ -488,7 +1024,7 @@ async function sequential(local) {
   // A sandboxed session cannot write BOARD.md in the main checkout, so run.sh refreshes it while the session runs.
   const timer = setInterval(board, WATCH_MS);
   for (;;) {
-    syncMerges();
+    await syncMerges();
     const all = tickets();
     const next = all.find((t) => startable(t, all, []));
     if (!next) break;
@@ -518,13 +1054,21 @@ async function parallel(local) {
       runs.add(run);
     }
   };
-  syncMerges();
+  await syncMerges();
   fill();
-  const timer = setInterval(() => {
-    checkOverlap();
-    syncMerges();
-    fill();
-    board();
+  // The merge check awaits the git host, so a slow host must not start a second round on top of the first.
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      checkOverlap();
+      await syncMerges();
+      fill();
+      board();
+    } finally {
+      checking = false;
+    }
   }, WATCH_MS);
   while (runs.size) {
     await Promise.race(runs);
@@ -557,8 +1101,8 @@ function board() {
   writeAtomic(join(F, 'BOARD.md'), lines.join('\n'));
 }
 
-function status() {
-  syncMerges();
+async function status() {
+  await syncMerges();
   const rows = tickets()
     .filter((t) => !t.archived)
     .map((t) => [t.id, t.line, t.status, currentStep(t), t.loop_count || 0, elapsed(t), (Number(t.cost_usd) || 0).toFixed(2), t.pr || '']);
@@ -724,7 +1268,11 @@ switch (command) {
     await parallel(local);
     break;
   case 'status':
-    status();
+    await status();
+    break;
+  case 'pr':
+    // Unfiltered arguments: a title may be "-".
+    await pr(process.argv.slice(3));
     break;
   case 'board':
     board();
@@ -739,7 +1287,7 @@ switch (command) {
     memcheck();
     break;
   default:
-    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck');
+    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck | pr');
     process.exit(2);
 }
 FACTORY_JS

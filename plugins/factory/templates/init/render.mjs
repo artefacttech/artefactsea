@@ -29,7 +29,9 @@
 // The facts file (init only). An unknown key is an error. Optional keys show their default.
 // {
 //   "project_name": "pilot",                       repository name
-//   "git_host": "github",                          github or gitlab
+//   "git_host": "github",                          github, gitlab, bitbucket, azure or gitea
+//   "git_host_url": "",                            optional; base URL of a self-hosted or enterprise host,
+//                                                  for example https://gitlab.example.com
 //   "default_branch": "main",
 //   "commands": {                                  "" when the project has none; test is required
 //     "install": "npm ci", "test": "npm test", "lint": "npm run lint", "build": ""
@@ -79,6 +81,13 @@ const VENDOR_SOURCE = { source: 'directory', path: './vendor/claude-plugins' };
 const CODEGRAPH_OVER = 300;
 const COMMANDS = ['install', 'test', 'lint', 'build'];
 const STANDARD_COMMANDS = ['boundaries', 'gen', 'secrets', 'deps'];
+const GIT_HOSTS = {
+  github: 'GitHub, with `gh`',
+  gitlab: 'GitLab, with `glab`',
+  bitbucket: 'Bitbucket, through its REST API',
+  azure: 'Azure DevOps, with `az` and the azure-devops extension',
+  gitea: 'Gitea or Forgejo, through its REST API',
+};
 const SCAFFOLD_STANDARD = '.factory-standard.json';
 const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock'];
 const USAGE_HEADER =
@@ -128,7 +137,8 @@ function parseJson(text, where, ErrorType = Error) {
 const TEXT = { need: 'a non-empty string', ok: isText };
 const FACTS = {
   project_name: TEXT,
-  git_host: { need: '"github" or "gitlab"', ok: (v) => v === 'github' || v === 'gitlab' },
+  git_host: { need: `one of ${Object.keys(GIT_HOSTS).map((h) => `"${h}"`).join(', ')}`, ok: (v) => Object.hasOwn(GIT_HOSTS, v) },
+  git_host_url: { need: 'an http or https URL, or ""', ok: (v) => v === '' || (isString(v) && /^https?:\/\/[^\s/]+(\/\S*)?$/.test(v)), default: () => '' },
   default_branch: { need: 'a branch name', ok: (v) => isText(v) && !/\s/.test(v) },
   commands: {
     need: 'an object with the strings install, test, lint and build, where test is not empty',
@@ -352,7 +362,7 @@ const cell = (text) =>
 function factsTable(facts, config, standardSource, marketplaceRepo) {
   const b = config.budgets_usd;
   const rows = [
-    ['Git host', facts.git_host === 'github' ? 'GitHub, with `gh`' : 'GitLab, with `glab`'],
+    ['Git host', `${GIT_HOSTS[facts.git_host]}${facts.git_host_url ? `, at ${facts.git_host_url}` : ''}`],
     ['Default branch', code(facts.default_branch)],
     ['Stack', facts.stack],
     ['Package manager', facts.package_manager],
@@ -525,7 +535,7 @@ function planInit(p, facts, version) {
   }
   const config = fillJson(
     templateConfig,
-    { GIT_HOST: facts.git_host, DEFAULT_BRANCH: facts.default_branch, ...commandValues(facts.commands) },
+    { GIT_HOST: facts.git_host, GIT_HOST_URL: facts.git_host_url, DEFAULT_BRANCH: facts.default_branch, ...commandValues(facts.commands) },
     'templates/config.json',
   );
   Object.assign(config, {
@@ -646,7 +656,7 @@ function planUpgrade(p, version) {
   // C7 missing config keys. A key the project has keeps its value.
   const template = fillJson(
     pluginJson('templates/config.json'),
-    { GIT_HOST: config.git_host ?? '', DEFAULT_BRANCH: config.default_branch, ...commandValues(commands) },
+    { GIT_HOST: config.git_host ?? '', GIT_HOST_URL: '', DEFAULT_BRANCH: config.default_branch, ...commandValues(commands) },
     'templates/config.json',
   );
   ops.push(mergeJson(p, 'factory/config.json', (existing) => addMissing(existing, template)));

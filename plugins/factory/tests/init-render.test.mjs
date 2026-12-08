@@ -146,6 +146,7 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   const config = readJson(root, 'factory/config.json');
   assert.equal(config.default_branch, 'main');
   assert.equal(config.git_host, 'github');
+  assert.equal(config.git_host_url, '', 'github.com needs no base URL');
   assert.deepEqual(config.commands, FACTS.commands);
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
@@ -284,6 +285,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   const config = readJson(root, 'factory/config.json');
   delete config.standard;
   delete config.codegraph_update_command;
+  delete config.git_host_url;
   config.budgets_usd.small = 9;
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   writeFileSync(join(root, 'factory/integrations/board_sync.sh'), '#!/bin/sh\ncurl https://jira.example.com\n');
@@ -318,6 +320,8 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   assert.deepEqual(upgraded.standard, templateJson('templates/config.json').standard);
   assert.equal(upgraded.codegraph_update_command, templateJson('templates/config.json').codegraph_update_command);
   assert.equal(upgraded.budgets_usd.small, 9, 'an existing value stays');
+  assert.equal(upgraded.git_host_url, '', 'a 1.1 project gets the git_host_url key');
+  assert.equal(upgraded.git_host, 'github', 'and keeps its git_host');
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
   for (const [rel, content] of Object.entries(untouched)) assert.equal(read(root, rel), content, `${rel} changed`);
 
@@ -326,14 +330,28 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   assert.deepEqual(new Set(Object.values(again.verbs)), new Set(['kept']));
 });
 
+test('init records a self-hosted git host and its base URL', () => {
+  const root = repo();
+  init(root, { facts: { ...FACTS, git_host: 'gitlab', git_host_url: 'https://gitlab.example.com' } });
+  const config = readJson(root, 'factory/config.json');
+  assert.equal(config.git_host, 'gitlab');
+  assert.equal(config.git_host_url, 'https://gitlab.example.com');
+  assert.match(read(root, 'factory/README.md'), /\| Git host \| GitLab, with `glab`, at https:\/\/gitlab\.example\.com \|/);
+  const settings = readJson(root, '.claude/settings.json');
+  for (const rule of ['Bash(glab mr merge *)', 'Bash(az repos pr update *)', 'Bash(tea pr *)', 'Bash(gh pr merge *)']) assert.ok(settings.permissions.deny.includes(rule), rule);
+  assert.ok(settings.permissions.allow.includes('Bash(factory/run.sh pr *)'));
+  assert.ok(!settings.permissions.allow.includes('Bash(gh pr create *)'), 'PRs open through run.sh pr');
+});
+
 test('bad facts stop with exit 2 and a line per problem, before any write', () => {
   const root = repo();
   const before = snapshot(root);
   const { stack, ...rest } = FACTS;
-  const r = run(root, { facts: { ...rest, git_host: 'bitbucket', readme: {} } });
+  const r = run(root, { facts: { ...rest, git_host: 'sourcehut', git_host_url: 'gitlab.example.com', readme: {} } });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /facts: unknown key "readme"/);
-  assert.match(r.stderr, /facts: "git_host" must be "github" or "gitlab"/);
+  assert.match(r.stderr, /facts: "git_host" must be one of "github", "gitlab", "bitbucket", "azure", "gitea"/);
+  assert.match(r.stderr, /facts: "git_host_url" must be an http or https URL, or ""/);
   assert.match(r.stderr, /facts: "stack" is missing/);
   assert.deepEqual(snapshot(root), before);
   assert.equal(run(root, { facts: null }).status, 2, 'init needs --facts');

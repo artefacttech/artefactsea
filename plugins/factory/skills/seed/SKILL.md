@@ -13,12 +13,12 @@ Turn one document into rule lines in `factory/memory/`. The document is `$ARGUME
 
 1. Run in the main checkout, not in a worktree. Stop when `git status --porcelain` prints anything.
 2. Stop when a ticket in `factory/tickets/` has status `running` and an empty `worktree` field. `factory/run.sh sequential` uses this checkout.
-3. Read `default_branch` and `git_host` from `factory/config.json`.
+3. Read `default_branch` from `factory/config.json`. Reach the git host only through `factory/run.sh pr`: it works the same on every host in `git_host`.
 4. When no file is given, list `factory/seeds/` and ask which document to seed.
 5. The document lives in `factory/seeds/`. A bare file name means `factory/seeds/<file>`. When the file lies elsewhere, ask the user to copy it into `factory/seeds/`, and stop.
 6. The document name is the file name without its extension, in lowercase kebab-case. `Lessons 2025.pdf` becomes `lessons-2025`. The branch is `factory/seed-<document-name>`. When that branch exists locally or on the remote, tell the user and stop.
 7. Run `find factory -name '<file name>'`. When it finds a second file with the same name, ask the user to rename the document. `memcheck` fails when two files under `factory/` share a name.
-8. Only one retro or seed writes memory at a time. List open PRs from branches `factory/retro-*` and `factory/seed-*` with `gh pr list --state open --json headRefName,url` or `glab mr list`. When one changes `factory/memory/`, show it and ask the user whether to continue.
+8. Only one retro or seed writes memory at a time. List the remote branches with `git ls-remote --heads origin 'factory/retro-*' 'factory/seed-*'`. For each branch, run `factory/run.sh pr view <branch>`. A branch whose `state` is `OPEN` has an open PR. When one changes `factory/memory/`, show it and ask the user whether to continue.
 
 The Read tool handles markdown, plain text and PDF. For a Word file or another format, ask the user to save it as markdown or PDF.
 
@@ -90,7 +90,7 @@ Ask the user to approve, edit or drop lines. Write nothing before the user appro
 1. Stage `factory/memory/` and the document, when git does not track it yet and the user did not object.
 2. Commit in the format from `repo-conventions`, with the subject "seed memory from <file name>".
 3. Run `git push -u origin factory/seed-<document-name>`.
-4. GitHub: `gh pr create --base <default_branch> --head factory/seed-<document-name> --title "Seed memory from <file name>" --body "<notes changed, rule lines added, lessons dropped>"`. GitLab: `glab mr create --target-branch <default_branch> --source-branch factory/seed-<document-name> --title "..." --description "..."`.
+4. Write the PR body to `factory/logs/seed-<document-name>-pr-body.md`: the notes changed, the rule lines added and the lessons dropped. Run `factory/run.sh pr create --base <default_branch> --head factory/seed-<document-name> --title "Seed memory from <file name>" --body-file factory/logs/seed-<document-name>-pr-body.md`.
 5. Print the PR link. Switch back to `<default_branch>`.
 
 Never merge. The user merges.

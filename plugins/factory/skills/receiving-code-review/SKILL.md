@@ -8,7 +8,7 @@ user-invocable: false
 
 A gate finding is a claim about the code. Check the claim before you act on it. Technical correctness counts. Agreement does not.
 
-The main session runs this skill through the coder after a gate round fails. The main session has already raised `loop_count`. You change code, commit, and write the Work log and `files_changed`. You never write Gate results, `loop_count`, `status` or `pr`.
+The main session runs this skill through the coder after a gate round fails, or after a person sent the PR back with review comments. After a failed round the main session has already raised `loop_count`. You change code, commit, and write the Work log and `files_changed`. You never write Gate results, `loop_count`, `status` or `pr`.
 
 ## Inputs
 
@@ -16,6 +16,7 @@ The main session runs this skill through the coder after a gate round fails. The
 - The latest round in "Gate results": the `### Round <N>` block with the highest N. Its findings come from reviewer, security, qa and po. Each finding is one line: `[agent] severity file:line, issue, suggested fix`.
 - Acceptance criteria, Knowledge used, Architecture note and Plan in the same ticket.
 - Earlier `### Responses to round <N>` blocks in the Work log.
+- After a review, the last `### Review comments <date>` block in the Work log. The main session copied it from `factory/run.sh pr comments`. Each comment is a finding from a person: `[author] file:line` or `[author]`, then the text. Comments that an earlier `### Responses to review comments` block answered are done. Answer the others.
 - The `repo-conventions` skill for the test, lint and commit rules.
 
 The main session also passes the findings in its prompt. The ticket is the record. When the two differ, use the ticket.
@@ -42,6 +43,8 @@ Answer these questions for every finding:
 5. Did the gate agent see the full context? A finding can rest on a line the diff hides.
 
 Every gate agent is an outside reviewer. Be skeptical, and check carefully.
+
+A person's review comment carries the weight of a `major` finding. When it asks for a change outside the acceptance criteria, answer `escalated` and name the criterion it conflicts with.
 
 A po finding names an acceptance criterion. The user approved that criterion. Treat the criterion as the requirement. Check whether the result meets it, and cite a test name or a file and line as evidence.
 
@@ -100,6 +103,8 @@ Add one block at the end of the Work log:
 - [po] major AC2: escalated. AC2 asks for CSV export. The Architecture note excludes export from this ticket. A person must choose.
 ```
 
+For review comments, name the block `### Responses to review comments <date>` and start each line with `[author] file:line` as the comment shows it.
+
 - Write one line per finding. The number of lines equals the number of findings in the round.
 - Start each line with the finding's agent, severity and location, copied unchanged.
 - Follow with the response word and the evidence.
@@ -137,4 +142,4 @@ State the correction and move on. No long apology. No defence of the earlier dec
 - Commit: `22f0b463e7a5e579904dd6211a520321035526f7` (default branch `main`)
 - Licence: MIT, Copyright (c) 2025 Jesse Vincent. Text in `licenses/obra-superpowers-LICENSE`.
 - Date copied: 2026-12-08
-- Changes: Input is the latest round in the ticket's Gate results. Output is one response line per finding in the Work log and a short reply to the main session. Asking the human partner became the `unclear` and `escalated` responses, because ticket sessions run headless. The human partner's prior decisions became the acceptance criteria, the Architecture note, ADRs and Knowledge used. All gate agents count as outside reviewers. The fix order maps to the blocker, major and minor severities. Fixes follow `test-first-coding` and the coder loop limit of 5 attempts. Added the repeated-findings rule and the writers rule. Removed the GitHub thread-reply step (`gh api .../comments/{id}/replies`), the source-specific split between partner and outside reviewer, and the spoken-reply examples. Rewritten in short declarative sentences.
+- Changes: Input is the latest round in the ticket's Gate results. Output is one response line per finding in the Work log and a short reply to the main session. Asking the human partner became the `unclear` and `escalated` responses, because ticket sessions run headless. The human partner's prior decisions became the acceptance criteria, the Architecture note, ADRs and Knowledge used. All gate agents count as outside reviewers. The fix order maps to the blocker, major and minor severities. Fixes follow `test-first-coding` and the coder loop limit of 5 attempts. Added the repeated-findings rule and the writers rule. Removed the GitHub thread-reply step (`gh api .../comments/{id}/replies`), the source-specific split between partner and outside reviewer, and the spoken-reply examples. Added a person's review comments as findings, read through `factory/run.sh pr comments` on any git host. Rewritten in short declarative sentences.

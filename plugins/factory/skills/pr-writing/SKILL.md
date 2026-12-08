@@ -1,6 +1,6 @@
 ---
 name: pr-writing
-description: Opens the pull request for a factory ticket that passed the QC gate. Verifies the tests, writes the PR title and description from the ticket's acceptance criteria, plan, work log and gate results, pushes branch factory/<id> and runs gh pr create, or writes factory/logs/<id>-pr.md in local mode. Returns the PR link. Use after a full gate pass and the rebase. Never merges.
+description: Opens the pull request for a factory ticket that passed the QC gate. Verifies the tests, writes the PR title and description from the ticket's acceptance criteria, plan, work log and gate results, pushes branch factory/<id> and opens the PR with factory/run.sh pr create, or writes factory/logs/<id>-pr.md in local mode. Returns the PR link. Use after a full gate pass and the rebase. Never merges.
 user-invocable: false
 ---
 
@@ -92,20 +92,22 @@ Read `local_mode` in the ticket frontmatter.
 
 ### Normal mode (`local_mode: false`)
 
+The factory reaches the git host only through `factory/run.sh pr`. It works the same on GitHub, GitLab, Bitbucket, Azure DevOps and Gitea. Never run `gh`, `glab`, `az`, `tea` or `curl` against the host: the guard denies them.
+
 1. Write the description to `$FACTORY_HOME/factory/logs/<id>-pr-body.md`.
-2. Check for an open PR: `gh pr view factory/<id> --json url`. When one exists, push in item 3, skip item 4, and return its URL. Never open a second PR for one branch.
-3. Run each push and `gh` command on its own: no `;`, `&&`, `|` or `$(...)` around it. Only the bare command leaves the sandbox. Push only the ticket branch: `git push -u origin factory/<id>`. When the main session says the ticket was rebased and item 2 found an open PR, push with `git push --force-with-lease origin factory/<id>` instead.
+2. Check for an open PR: `<FACTORY_HOME value>/factory/run.sh pr view factory/<id>`. It prints `{"url": ..., "state": ..., "number": ...}`. Exit 1 with no output means the branch has no PR. When the state is `OPEN`, push in item 3, skip item 4, and return its URL. Never open a second PR for one branch.
+3. Run each push and `run.sh pr` command on its own: no `;`, `&&`, `|` or `$(...)` around it, and no variable in it. Write the `FACTORY_HOME` value into the path, without quotes. Only the bare command leaves the sandbox. Push only the ticket branch: `git push -u origin factory/<id>`. When the main session says the ticket was rebased and item 2 found an open PR, push with `git push --force-with-lease origin factory/<id>` instead.
 4. Open the PR against the base branch that `factory/run.sh` set in `FACTORY_BASE_BRANCH`:
    ```bash
-   gh pr create --base "$FACTORY_BASE_BRANCH" --head factory/<id> --title "<title>" --body-file "$FACTORY_HOME/factory/logs/<id>-pr-body.md"
+   <FACTORY_HOME value>/factory/run.sh pr create --base <FACTORY_BASE_BRANCH value> --head factory/<id> --title "<title>" --body-file <FACTORY_HOME value>/factory/logs/<id>-pr-body.md
    ```
-5. `gh pr create` prints the PR URL. That URL is the PR link.
+5. `run.sh pr create` prints the PR URL. That URL is the PR link. It refuses a head other than `factory/<id>`.
 
 A rejected push means the remote branch moved. Stop and report it. Never use a plain `--force`.
 
 ### Local mode (`local_mode: true`)
 
-1. Push nothing. Run no `gh` command.
+1. Push nothing. Run no `run.sh pr` command.
 2. Write `$FACTORY_HOME/factory/logs/<id>-pr.md`: the title as `# <title>` on line 1, a blank line, then the description.
 3. The PR link is `local: factory/logs/<id>-pr.md`.
 
@@ -123,7 +125,7 @@ Tests: <test command>, <N> passed, 0 failed
 
 ## Never
 
-- Never merge. No `gh pr merge`, no `git merge`.
+- Never merge. `run.sh pr` has no merge verb. No `git merge`.
 - Never push the default branch or any branch other than `factory/<id>`.
 - Never force-push. The one exception is `git push --force-with-lease origin factory/<id>` after `run.sh` rebased a stale ticket.
 - Never delete a branch. Never remove or prune the worktree. `factory/run.sh cleanup` owns cleanup after `/factory:retro`.

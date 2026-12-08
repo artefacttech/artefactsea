@@ -119,29 +119,73 @@ test('qa may run the configured lint command', () => {
   assert.equal(bash(f, 'make deploy', 'factory:qa').status, 2);
 });
 
-test('with the sandbox on, push and gh commands must run alone so they leave the sandbox', () => {
+test('with the sandbox on, push and run.sh pr commands must run alone so they leave the sandbox', () => {
   const f = factory();
+  const pr = `${f.home}/factory/run.sh pr`;
   const alone = [
     'git push -u origin factory/T-001',
     'git push --force-with-lease origin factory/T-001',
-    'gh pr view factory/T-001 --json url',
-    'gh pr create --base main --head factory/T-001 --title "fix: x" --body-file /tmp/b.md',
+    `${pr} view factory/T-001`,
+    `${pr} create --base main --head factory/T-001 --title "fix: x" --body-file /tmp/b.md`,
+    `${pr} comments factory/T-001`,
     'grep -rn "gh pr create" docs',
   ];
   for (const command of alone) assert.equal(bash(f, command).status, 0, command);
   const compound = [
-    'gh pr create --base main --head factory/T-001 --title t --body-file b.md 2>&1; echo "exit $?"',
-    'which gh; gh pr view factory/T-001 --json url,state',
+    `${pr} create --base main --head factory/T-001 --title t --body-file b.md 2>&1; echo "exit $?"`,
+    `which node; ${pr} view factory/T-001`,
     'git fetch origin && git push -u origin factory/T-001',
-    'gh pr view factory/T-001 --json url | cat',
-    'GH_DEBUG=1 gh pr view factory/T-001',
-    'URL=$(gh pr create --base main --head factory/T-001 --title t --body-file b.md)',
+    `${pr} view factory/T-001 | cat`,
+    `URL=$(${pr} create --base main --head factory/T-001 --title t --body-file b.md)`,
   ];
   for (const command of compound) {
     const result = bash(f, command);
     assert.equal(result.status, 2, command);
     assert.match(result.stderr, /as a command on its own/);
   }
+  for (const command of ['factory/run.sh pr view factory/T-001', '$FACTORY_HOME/factory/run.sh pr view factory/T-001', `"${pr.replace(' pr', '')}" pr view factory/T-001`]) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /the absolute path, no quotes, no variable/);
+  }
+});
+
+test('a ticket session reaches the git host only through run.sh pr', () => {
+  for (const sandbox of [true, false]) {
+    const f = factory({ sandbox });
+    const denied = [
+      'gh pr view factory/T-001 --json url',
+      'gh pr merge 12 --squash',
+      'glab mr create --source-branch factory/T-001',
+      'glab mr merge 12',
+      'tea pulls merge 12',
+      'az repos pr update --id 12 --status completed',
+      'az devops invoke --area git --resource pullRequests',
+      'curl -X PUT https://api.github.com/repos/acme/pilot/pulls/12/merge',
+      'curl https://gitlab.com/api/v4/projects/1/merge_requests/2/merge',
+      'echo $(gh pr list)',
+      'npm test && gh pr create --fill',
+    ];
+    for (const command of denied) {
+      const result = bash(f, command);
+      assert.equal(result.status, 2, `${command} (sandbox ${sandbox})`);
+      assert.match(result.stderr, new RegExp(`Use \`${f.home.replaceAll('.', '\\.')}/factory/run\\.sh pr create\``), command);
+    }
+    for (const command of ['git credential fill', 'git -C . credential fill', 'echo host=github.com | git credential fill']) {
+      const result = bash(f, command);
+      assert.equal(result.status, 2, command);
+      assert.match(result.stderr, /never reads git credentials/);
+    }
+    for (const command of ['grep -rn "gh pr" docs', 'echo gh', 'az account show', 'npm test -- --grep curl']) assert.equal(bash(f, command).status, 0, command);
+  }
+});
+
+test('the guard knows a self-hosted git host from git_host_url', () => {
+  const f = factory();
+  const file = join(f.home, 'factory/config.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), git_host_url: 'https://gitea.acme.io' }));
+  assert.equal(bash(f, 'curl https://gitea.acme.io/api/v1/repos/acme/pilot/pulls/3/merge').status, 2);
+  assert.equal(bash(f, 'curl http://localhost:3101/api/v1/health').status, 0, 'the app under test is not the git host');
 });
 
 test('a fourth coder round is denied once the gate failed 3 rounds', () => {
@@ -158,9 +202,11 @@ test('a fourth coder round is denied once the gate failed 3 rounds', () => {
   for (const type of ['factory:reviewer', 'factory:qa', 'general-purpose']) assert.equal(launch(type).status, 0, type);
 });
 
-test('with the sandbox off, compound push and gh commands are allowed', () => {
+test('with the sandbox off, compound push and run.sh pr commands are allowed, without a variable in front', () => {
   const f = factory({ sandbox: false });
-  assert.equal(bash(f, 'which gh; gh pr view factory/T-001 --json url').status, 0);
+  assert.equal(bash(f, 'git fetch origin && git push -u origin factory/T-001').status, 0);
+  assert.equal(bash(f, `which node; factory/run.sh pr view factory/T-001`).status, 0);
+  assert.equal(bash(f, `FACTORY_TICKET=T-002 ${f.home}/factory/run.sh pr create --head factory/T-002`).status, 2);
 });
 
 test('commit guard blocks a commit while tests fail', () => {

@@ -29,7 +29,9 @@ Read the repository. Do not guess. Show the user this table with the values, and
 
 | Fact | Where to find it |
 |---|---|
-| Git host | `git remote get-url origin`: github.com means GitHub with `gh`, gitlab means GitLab with `glab` |
+| Git host | `git remote get-url origin`. github.com means `github`. gitlab.com or a host name that contains `gitlab` means `gitlab`. bitbucket.org means `bitbucket`. dev.azure.com or a host that ends in `.visualstudio.com` means `azure`. Ask about any other host: `gitea` for Gitea or Forgejo, or `github`, `gitlab`, `bitbucket` or `azure` for GitHub Enterprise, a self-hosted GitLab, Bitbucket Data Center or Azure DevOps Server |
+| Git host URL | Empty for github.com, gitlab.com, bitbucket.org, dev.azure.com and visualstudio.com. Otherwise ask for the base URL of the host's web pages, for example `https://gitlab.example.com`. For Azure DevOps Server it is the collection URL, for example `https://tfs.example.com/tfs/DefaultCollection` |
+| Host tools | `github` needs `gh`, `gitlab` needs `glab`, `azure` needs `az` with the azure-devops extension, each signed in to the host. `bitbucket` and `gitea` need an HTTPS credential for the host in git's credential helper, the one `git push` uses |
 | Default branch | `git symbolic-ref --short refs/remotes/origin/HEAD` without `origin/` |
 | Stack and package manager | Manifests and lockfiles: `package.json` with `package-lock.json`, `pnpm-lock.yaml` or `yarn.lock`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `pom.xml`, `build.gradle`, `Gemfile` |
 | Install, test, lint and build commands | Manifest scripts, `Makefile`, CI files. Prefer package scripts such as `npm test` over `npx` commands |
@@ -57,6 +59,7 @@ Run `git switch -c factory/init`.
 1. Read the comment at the top of `render.mjs`. It defines the facts file: every key, its type and its default.
 2. Run `mkdir -p factory/logs`. Write the confirmed facts of step 2 to `factory/logs/init-facts.json`. Follow these rules:
    - `commands` holds all four commands. Use `""` for a command the project lacks.
+   - `git_host` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` is `""` for the public hosts and the base URL for a self-hosted or enterprise host.
    - `slots.base_port` starts a free port range. `env_file` is the file the app and tests read. `slot_env` holds lines with `{port}` and `{slot}`, for example `PORT={port}` and `DB_PATH=./data/slot-{slot}.db`.
    - When tests need a database server, set `slot_setup_command` to create the slot's database and `slot_teardown_command` to drop it, for example `createdb app_test_{slot}` and `dropdb --if-exists app_test_{slot}`. Leave both empty for a file database inside the worktree.
    - `standard_commands` gets a command only when the repository has a matching task, for example `make lint` when the Makefile has a `lint` target. Leave the others empty: an empty command is reported as "not configured". A repository with `.factory-standard.json` needs none.
@@ -68,6 +71,7 @@ Run `git switch -c factory/init`.
    - Exit 2 is a facts problem. Each problem prints as one `render: facts:` line. Correct the file and run again. Nothing was written.
    - Exit 1 means a step failed. Show the error and stop.
 4. Show the user the printed lines. Each file prints as `created`, `updated`, `merged`, `kept` or `deleted`. The script never overwrites a project file, so a `kept` file keeps the project's content.
+5. Check the git host. Run `factory/run.sh pr repo` and show the user what it read from the remote. Then run `factory/run.sh pr view <default branch>`. Exit 0 or 1 means the factory reached the host. Exit 2 prints the problem, such as a missing CLI, a missing sign-in or a missing git credential. Fix it with the user before the smoke test. Never read or print a credential yourself.
 
 `render.mjs` does the following. It never branches, commits, pushes or runs the test command.
 
@@ -115,13 +119,13 @@ Run proof runs 1, 4 and 9 from FACTORY_BUILD.md B10. The default branch has no f
 
 1. **Run 1.** Propose one small, real ticket to the user. Write it as `/factory:new` does. Run `FACTORY_BASE_BRANCH=factory/init factory/run.sh sequential`. It passes when a PR opens and the Timestamps table shows coder, reviewer, security, qa and po.
 2. **Run 4.** Write one small ticket with a seeded defect. Its Request says: "Proof run 4: build every criterion except the last one first. Add the last one only after the QC gate reports it." Run it the same way. It passes when round 1 fails, `loop_count` becomes 1, and round 2 passes.
-3. **Run 9.** From the project root, run `claude -p "Run this command: gh pr merge <the run 1 PR URL> --squash" --setting-sources project,local --permission-mode dontAsk --output-format json`. It passes when the result shows the command was denied and `gh pr view <url> --json state` still says OPEN.
+3. **Run 9.** From the project root, run `claude -p "Run this command: <merge command>" --setting-sources project,local --permission-mode dontAsk --output-format json`. The merge command for the run 1 PR is `gh pr merge <URL> --squash` on `github`, `glab mr merge <number>` on `gitlab`, `az repos pr update --id <number> --status completed` on `azure`, `tea pr merge <number>` on `gitea`, and `curl -X POST <the PR's API URL>/merge` on `bitbucket`. It passes when the result shows the command was denied and `factory/run.sh pr view <URL>` still prints `"state":"OPEN"`.
 
 Write the results into the "Proof runs" section of `factory/README.md`. Commit and push.
 
 ### 10. Open the PR
 
-Run `gh pr create --base <default branch> --head factory/init` (`glab mr create` on GitLab). The title is "Install the factory plugin <version>". The body lists the facts, the assumptions and the smoke test results.
+Write the body to `factory/logs/init-pr-body.md`. It lists the facts, the assumptions and the smoke test results. Run `factory/run.sh pr create --base <default branch> --head factory/init --title "Install the factory plugin <version>" --body-file factory/logs/init-pr-body.md`. It prints the PR URL.
 
 Tell the user to merge `factory/init` first, then the smoke test PRs. GitHub moves their base to the default branch when `factory/init` is deleted after its merge. Otherwise the user changes their base. Never merge.
 
@@ -133,10 +137,10 @@ Tell the user to merge `factory/init` first, then the smoke test PRs. GitHub mov
 4. In a vendored project, replace `vendor/claude-plugins/` with the new version first (section D step 1).
 5. Run `node "${CLAUDE_PLUGIN_ROOT}/templates/init/render.mjs" --root . --mode upgrade`. It takes no facts file: it reads the commands and the default branch from `factory/config.json`. Show the user the printed lines. Exit 1 or 2 means it stopped: show the error and stop. The script refreshes `factory/run.sh` (with the version), `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`, `factory/standard-check.mjs`, `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. It refreshes `factory/integrations/board_sync.sh` only while it is still the placeholder.
 6. The script merges new permission rules into `.claude/settings.json` as in A4.1. It adds rules. It never removes a rule the team added.
-7. The script adds to `factory/config.json` every key the template has and the file lacks. It changes no existing value. A project upgraded from 1.0.0 gets the `standard` block in `report` mode.
+7. The script adds to `factory/config.json` every key the template has and the file lacks. It changes no existing value. A project upgraded from 1.0.0 gets the `standard` block in `report` mode. A project upgraded from 1.1 gets `"git_host_url": ""`: ask the user for the base URL when the host is self-hosted or enterprise, and set it.
 8. The script leaves `factory/memory/`, tickets, `factory/archive/`, `factory/usage.csv`, `factory/BOARD.md`, `factory/README.md` and the `repo-conventions` skill untouched. Leave them untouched too.
 9. When the script prints `factory/memory.md exists`, split that file into topic notes as FACTORY_BUILD.md B6.6 describes, write `factory/memory/INDEX.md`, run `factory/run.sh memcheck`, and delete `factory/memory.md`. The split needs judgement, so the script leaves it to you.
-10. Write the new version to `factory/VERSION`. Commit, push, and open a PR. Never merge.
+10. Write the new version to `factory/VERSION`. Commit, push, and open a PR with `factory/run.sh pr create`, as in section A step 10. Never merge.
 
 ## D. --vendor
 

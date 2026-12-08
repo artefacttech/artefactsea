@@ -231,26 +231,87 @@ function checkQa(command) {
   }
 }
 
-function isRemoteCommand(ws) {
-  const [name, ...rest] = ws;
-  return name === 'gh' || (name === 'git' && rest.find((w) => !w.startsWith('-')) === 'push');
+// The git subcommand, past the -C and -c options and their values.
+function gitSubcommand(ws) {
+  if (basename(ws[0] ?? '') !== 'git') return null;
+  for (let i = 1; i < ws.length; i++) {
+    if (ws[i] === '-C' || ws[i] === '-c') {
+      i++;
+      continue;
+    }
+    if (!ws[i].startsWith('-')) return ws[i];
+  }
+  return null;
 }
 
-// The sandbox lets only a bare push or gh command out (excludedCommands in session-settings.json).
-// Inside it, git and gh cannot read the GitHub login, so a compound command fails.
+const prCommand = () => `${home}/factory/run.sh pr`;
+const isPrCommand = (ws) => basename(ws[0] ?? '') === 'run.sh' && ws[1] === 'pr';
+const isRemoteCommand = (ws) => gitSubcommand(ws) === 'push' || isPrCommand(ws);
+
+// Host CLIs and APIs that can open, merge or close a pull request. Ticket sessions use run.sh pr instead.
+const HOST_CLIS = new Set(['gh', 'glab', 'tea', 'gt']);
+const HTTP_CLIS = new Set(['curl', 'wget', 'http', 'https', 'xh']);
+const HOST_API = /(^|[/.@])(github\.com|gitlab\.com|bitbucket\.org|dev\.azure\.com|visualstudio\.com)([/:]|$)/i;
+const NESTED_HOST_CLI = /(\$\(|`)\s*(gh|glab|tea|gt|az\s+(repos|devops))\s/;
+
+// The configured git host and the origin's host, for a self-hosted host that HOST_API does not name.
+function ownHosts() {
+  const hosts = [];
+  try {
+    if (config().git_host_url) hosts.push(new URL(config().git_host_url).hostname);
+  } catch {
+    // An unreadable git_host_url leaves only the origin's host.
+  }
+  const origin = spawnSync('git', ['-C', worktree, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).stdout?.trim() ?? '';
+  const host = /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)/i.exec(origin)?.[1];
+  if (host && host.includes('.')) hosts.push(host);
+  return hosts.map((h) => h.toLowerCase());
+}
+
+function hostAccess(ws) {
+  const [command, ...rest] = ws;
+  const name = basename(command ?? '');
+  if (HOST_CLIS.has(name)) return name;
+  const sub = rest.filter((w) => !w.startsWith('-'));
+  if (name === 'az' && ['repos', 'devops'].includes(sub[0])) return `az ${sub[0]}`;
+  if (gitSubcommand(ws) === 'credential') return 'git credential';
+  if (HTTP_CLIS.has(name)) {
+    const hosts = ownHosts();
+    if (rest.some((w) => HOST_API.test(w) || hosts.some((h) => w.toLowerCase().includes(h)))) return `${name} to the git host`;
+  }
+  return null;
+}
+
+// Ticket sessions reach the git host only through run.sh pr, which has no merge, close or approve verb.
+function checkHostAccess(command) {
+  for (const segment of segments(command)) {
+    const ws = withoutEnvAssignments(words(expand(segment)));
+    const what = hostAccess(ws) ?? (NESTED_HOST_CLI.test(segment) ? 'a host CLI inside "$(...)"' : null);
+    if (!what) continue;
+    if (what === 'git credential') deny('a ticket session never reads git credentials.');
+    deny(`a ticket session does not run ${what}. Use \`${prCommand()} create\`, \`${prCommand()} view\` or \`${prCommand()} comments\`.`);
+  }
+}
+
+// The sandbox lets only a bare push or run.sh pr command out (excludedCommands in session-settings.json).
+// Inside it, git cannot read the login and run.sh cannot reach the git host, so a compound command fails.
 function checkRemoteCommand(command) {
-  if (config().sandbox === false) return;
   const parts = segments(command);
   for (const segment of parts) {
     const raw = words(segment);
     const ws = withoutEnvAssignments(raw);
-    const nested = /(\$\(|`)\s*(gh|git\s+push)\s/.test(segment);
+    if (isPrCommand(ws) && ws.length !== raw.length) deny(`run \`${segment}\` without a variable assignment in front of it.`);
+    if (config().sandbox === false) continue;
+    const nested = /(\$\(|`)\s*(\S*run\.sh\s+pr|git\s+push)\s/.test(segment);
     if (!nested && !isRemoteCommand(ws)) continue;
     if (nested || parts.length > 1 || ws.length !== raw.length) {
       deny(
         `run \`${segment}\` as a command on its own, with no other command, ";", "&&", "|", variable assignment or "$(...)" around it. ` +
-          'Only a bare git push or gh command runs outside the sandbox, where it can use the GitHub login.',
+          'Only a bare git push or run.sh pr command runs outside the sandbox, where it can reach the git host.',
       );
+    }
+    if (isPrCommand(ws) && !segment.startsWith(`${prCommand()} `)) {
+      deny(`write the command as \`${prCommand()} ...\`: the absolute path, no quotes, no variable. Only that form runs outside the sandbox.`);
     }
   }
 }
@@ -350,6 +411,7 @@ if (mode === 'bash') {
   const agent = String(input.agent_type ?? '').split(':').pop();
   if (agent === 'qa') checkQa(command);
   for (const segment of segments(command)) checkSegment(segment);
+  checkHostAccess(command);
   checkRemoteCommand(command);
   if (isCommit(command)) {
     checkCommitTitle(command);

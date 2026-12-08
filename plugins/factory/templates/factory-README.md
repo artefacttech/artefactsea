@@ -16,6 +16,9 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 | `factory/run.sh board` | Regenerates `factory/BOARD.md` |
 | `factory/run.sh report` | Tokens and cost per ticket, agent and line |
 | `factory/run.sh memcheck` | Checks memory links and `factory/memory/INDEX.md` |
+| `factory/run.sh pr view <branch or URL>` | URL, state and number of a PR on the git host |
+| `factory/run.sh pr comments <branch or URL>` | Review comments of a PR |
+| `factory/run.sh pr repo` | What the factory read from `git_host`, `git_host_url` and the origin remote |
 | `/factory:retro T-001` | Learns from T-001 after you merge its PR |
 | `/factory:audit` | Full security audit, for example before a release |
 | `factory/run.sh cleanup` | Removes worktrees and branches of merged tickets |
@@ -34,6 +37,10 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 6. On a pass the branch is rebased, pushed, and a PR opens.
 7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`.
 8. `/factory:retro <id>` adds tests and memory notes and archives the ticket.
+
+## Git host
+
+`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view` and `pr comments`. None of them can merge, close, approve or delete. You merge every PR.
 
 ## Status values
 
@@ -109,6 +116,8 @@ Check the draft for client names and project details before you open that PR. Th
   - Budget reached: raise `budget_usd`.
   - Gate failed 3 rounds: split the ticket or correct its criteria.
 - **`stale`.** Run `factory/run.sh sequential`. It rebases the ticket, reruns the gate and updates the PR.
+- **Changes after review.** Leave comments on the PR, set `status: ready` in the ticket, and run `factory/run.sh sequential`. The coder answers the comments, the gate runs again, and the same PR updates.
+- **`factory/run.sh pr` exits 2.** It prints the cause: a missing CLI, a missing sign-in, or no git credential for the host. Fix it, then run `factory/run.sh pr view <default branch>` until it exits 0 or 1.
 - **A permission prompt or denial in a headless run.** Open `claude` once in the project root and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's allow rules.
 - **Pulling after a retro.** `factory/usage.csv` and `factory/BOARD.md` change during runs. Pull with `git pull --autostash`.
 

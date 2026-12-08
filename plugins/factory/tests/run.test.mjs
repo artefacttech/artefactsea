@@ -28,8 +28,14 @@ log({ id, end: Date.now() });
 console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: args[args.indexOf('--session-id') + 1], total_cost_usd: 0.25 }));
 `;
 
-const FAKE_GH = `#!/bin/sh
-if grep -qx "$3" "$FAKE_MERGED" 2>/dev/null; then echo '{"state":"MERGED"}'; else echo '{"state":"OPEN"}'; fi
+// run.sh pr view <PR URL> calls gh pr view <number> --repo=github.com/acme/pilot --json=url,state,number.
+const FAKE_GH = `#!/usr/bin/env node
+const fs = require('fs');
+const [pr, verb, number] = process.argv.slice(2);
+if (pr !== 'pr' || verb !== 'view' || !process.argv.includes('--repo=github.com/acme/pilot')) process.exit(1);
+const url = 'https://github.com/acme/pilot/pull/' + number;
+const merged = fs.existsSync(process.env.FAKE_MERGED) ? fs.readFileSync(process.env.FAKE_MERGED, 'utf8').split('\\n') : [];
+console.log(JSON.stringify({ url, number: Number(number), state: merged.includes(url) ? 'MERGED' : 'OPEN' }));
 `;
 
 function run(cmd, args, cwd) {
@@ -44,6 +50,9 @@ function project({ testCommand = 'true', extraConfig = {} } = {}) {
   const bin = join(base, 'bin');
   run('git', ['init', '-q', '--bare', '-b', 'main', join(base, 'origin.git')], base);
   run('git', ['clone', '-q', join(base, 'origin.git'), home], base);
+  // The adapter reads the host from the configured origin URL. insteadOf sends git's own traffic to the local bare repository.
+  run('git', ['remote', 'set-url', 'origin', 'https://github.com/acme/pilot.git'], home);
+  run('git', ['config', `url.${join(base, 'origin.git')}.insteadOf`, 'https://github.com/acme/pilot.git'], home);
   run('git', ['config', 'user.email', 'factory@example.com'], home);
   run('git', ['config', 'user.name', 'factory test'], home);
   writeFileSync(join(home, 'README.md'), 'pilot\n');
@@ -52,7 +61,7 @@ function project({ testCommand = 'true', extraConfig = {} } = {}) {
   mkdirSync(join(home, 'factory/memory'), { recursive: true });
   mkdirSync(join(home, 'factory/archive'), { recursive: true });
   const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
-  Object.assign(config, { git_host: 'github', default_branch: 'main', slot_env: ['PORT={port}', 'DB_PATH=./data/slot-{slot}.db'] });
+  Object.assign(config, { git_host: 'github', git_host_url: '', default_branch: 'main', slot_env: ['PORT={port}', 'DB_PATH=./data/slot-{slot}.db'] });
   config.commands = { install: '', test: testCommand, lint: '', build: '' };
   Object.assign(config, extraConfig);
   writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config, null, 2));
@@ -135,11 +144,16 @@ test('ticket sessions get the Bash sandbox with this ticket\'s paths filled in',
   assert.equal(sandbox.autoAllowBashIfSandboxed, false, 'the permission rules still decide which commands run');
   assert.deepEqual(sandbox.filesystem.allowWrite, [first.cwd, join(p.home, 'factory/tickets/T-001.md'), join(p.home, 'factory/logs'), ...new Set([realpathSync(tmpdir()), realpathSync('/tmp')])]);
   assert.deepEqual(sandbox.filesystem.denyWrite, [file], 'the session cannot rewrite its own settings');
-  for (const host of ['github.com', 'api.github.com', 'registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
+  for (const host of ['registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
+  for (const host of ['github.com', 'api.github.com']) assert.ok(!sandbox.network.allowedDomains.includes(host), `${host}: pushes and PR calls run outside the sandbox`);
   assert.equal(sandbox.network.strictAllowlist, true);
   assert.equal(sandbox.network.allowLocalBinding, true, 'tests that start a server can listen on localhost');
   assert.deepEqual(sandbox.excludedCommands.slice(0, 2), [`${p.home}/factory/run.sh board`, `${p.home}/factory/integrations/board_sync.sh T-001`]);
-  assert.ok(sandbox.excludedCommands.includes('gh pr create *'), 'gh cannot read its credentials inside the sandbox');
+  assert.ok(sandbox.excludedCommands.includes(`${p.home}/factory/run.sh pr *`), 'the git host adapter runs outside the sandbox');
+  assert.ok(sandbox.excludedCommands.includes('git push -u origin factory/*'));
+  assert.ok(!sandbox.excludedCommands.some((c) => c.startsWith('gh ')), 'sessions never run gh');
+  assert.ok(permissions.allow.includes(`Bash(${p.home}/factory/run.sh pr *)`));
+  assert.ok(permissions.deny.includes('Bash(git credential *)'), 'a session never reads git credentials');
   const addDirs = first.args.flatMap((arg, i) => (arg === '--add-dir' ? [first.args[i + 1]] : []));
   assert.deepEqual(addDirs, [join(p.home, 'factory/logs')], 'the tickets folder is not a working directory, so commands cannot write other tickets');
   assert.ok(permissions.allow.includes(`Read(/${join(p.home, 'factory/tickets')}/**)`), 'the other tickets stay readable');
@@ -163,7 +177,7 @@ test('local mode denies push and PR creation in the session settings', () => {
   assert.equal(factory(p, ['sequential', '--local']).status, 0);
   const settings = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8'));
   assert.ok(settings.permissions.deny.includes('Bash(git push *)'));
-  assert.ok(settings.permissions.deny.includes('Bash(gh pr create *)'));
+  assert.ok(settings.permissions.deny.includes(`Bash(${p.home}/factory/run.sh pr create *)`));
   assert.equal(field(p, 'T-001', 'local_mode'), 'true');
   assert.equal(calls(p)[0].local, '1');
 });

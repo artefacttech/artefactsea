@@ -115,6 +115,8 @@ git push -u origin promote/<project>-<id>
 gh pr create --repo artefacttech/artefactsea --head promote/<project>-<id> --title "Promote: <summary>" --body-file <absolute path of the draft>
 ~~~
 
+These commands target the marketplace repository, not the project, so they do not go through `factory/run.sh pr`. They are examples for the person. The marketplace lives on GitHub, so they use `gh`. A person who keeps a mirror of the marketplace on GitLab uses `glab repo clone` and `glab mr create` instead.
+
 Never run these commands. Never clone, push to or open a PR on the marketplace repository. The user runs them.
 
 ## After the release
