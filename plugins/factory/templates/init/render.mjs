@@ -44,7 +44,8 @@
 //   "default_branch": "main",
 //   "commands": {                                  "" when the project has none; test is required
 //     "install": "npm ci", "test": "npm test", "lint": "npm run lint", "build": "",
-//     "test_fast": "npm run test:unit"             optional; the fast suites for commits and coding
+//     "test_fast": "npm run test:unit",            optional; the fast suites for commits and coding
+//     "typecheck": ["npm run typecheck -w web"]    optional; a command or a list, allowed alone and with arguments
 //   },
 //   "stack": "TypeScript, Express 5, Node 22",
 //   "package_manager": "npm 10",
@@ -179,8 +180,8 @@ const FACTS = {
   git_host_url: { need: 'an http or https URL, or ""', ok: (v) => v === '' || (isString(v) && /^https?:\/\/[^\s/]+(\/\S*)?$/.test(v)), default: () => '' },
   default_branch: { need: 'a branch name', ok: (v) => isText(v) && !/\s/.test(v) },
   commands: {
-    need: 'an object with the strings install, test, lint and build, and optionally test_fast, where test is not empty',
-    ok: (v) => record(COMMAND_KEYS, isString)(v) && COMMANDS.every((k) => k in v) && isText(v.test),
+    need: 'an object with the strings install, test, lint and build, optionally test_fast, and optionally typecheck (a command or a list of commands), where test is not empty',
+    ok: (v) => record([...COMMAND_KEYS, 'typecheck'], (x, k) => (k === 'typecheck' ? isString(x) || isTextList(x) : isString(x)))(v) && COMMANDS.every((k) => k in v) && isText(v.test),
   },
   stack: TEXT,
   package_manager: TEXT,
@@ -327,7 +328,7 @@ function readFacts(file, templateConfig, doctor = null) {
   for (const [key, spec] of Object.entries(FACTS)) {
     if (!(key in facts)) facts[key] = spec.default(facts, templateConfig);
   }
-  const commands = { test_fast: '', ...facts.commands };
+  const commands = { test_fast: '', typecheck: '', ...facts.commands };
   const extra = facts.add_to_test.filter((c) => !commands.test.includes(c));
   if (extra.length) commands.test = [commands.test, ...extra].join(' && ');
   facts.commands = commands;
@@ -369,6 +370,13 @@ function addMissing(target, source) {
   for (const [key, value] of Object.entries(source)) out[key] = addMissing(target[key], value);
   return out;
 }
+
+// A command or a list of commands, as commands.typecheck holds them.
+const commandList = (value) => (Array.isArray(value) ? value : [value]).map((v) => String(v ?? '').trim()).filter(Boolean);
+// commands.test_targeted holds permission patterns: "npm test -w api *", or a whole Bash(...) rule. run.sh reads them the same way.
+const patternRule = (pattern) => (/^Bash\([^]*\)$/.test(pattern) ? pattern : `Bash(${pattern})`);
+// The targeted test commands the doctor found, as test_targeted patterns. A trailing " *" also matches the bare command.
+const targetedPatterns = (commands) => [...new Set(commands.filter(Boolean).map((c) => `${c} *`))];
 
 const globRegex = (pattern) =>
   new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
@@ -422,7 +430,7 @@ function trackedFiles(root) {
 // rule that would block one of the project's own commands, and so is a Read or Edit deny rule that would hide a
 // tracked file. The fast test command, the targeted test commands and the doctor's rules for untracked secret
 // files are added.
-function renderSettings(commands, defaultBranch, { targeted = [], tracked = [], deny = [], context7 = false } = {}) {
+function renderSettings(commands, defaultBranch, { targeted = [], patterns = [], tracked = [], deny = [], context7 = false } = {}) {
   const template = pluginJson('templates/settings.json');
   const values = { ...commandValues(commands), DEFAULT_BRANCH: defaultBranch };
   const dropped = [];
@@ -444,7 +452,8 @@ function renderSettings(commands, defaultBranch, { targeted = [], tracked = [], 
       else if (!permissions[list].includes(filled)) permissions[list].push(filled);
     }
   }
-  const allow = [commands.test_fast, ...targeted].filter(Boolean).flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]);
+  const allow = [commands.test_fast, ...commandList(commands.typecheck), ...targeted].filter(Boolean).flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]);
+  allow.push(...patterns.map(patternRule));
   if (context7) allow.push('mcp__context7__*');
   permissions.allow = [...new Set([...permissions.allow, ...allow])];
   permissions.deny = [...new Set([...permissions.deny, ...deny.filter((rule) => !fixtureHit(rule, tracked))])];
@@ -520,6 +529,7 @@ function factsTable(facts, config, standardSource, marketplaceRepo) {
     ...COMMAND_KEYS.map((name) => [COMMAND_LABELS[name], code(facts.commands[name])]),
     ['One full test run', facts.test_duration],
     ['Test timeout', `${config.test_timeout_seconds} s`],
+    ['Typecheck commands', commandList(facts.commands.typecheck).length ? commandList(facts.commands.typecheck).map(code).join(', ') : 'none'],
     ['Targeted test commands', facts.targeted_tests.length ? facts.targeted_tests.map(code).join(', ') : 'none'],
     ['Mode', facts.mode ? `${facts.mode.value}: ${facts.mode.reason ?? ''}` : 'not checked: no doctor run'],
     ['Test database', facts.test_database],
@@ -733,6 +743,9 @@ function planInit(p, facts, version, doctor = null) {
     codegraph: facts.codegraph,
     context7: facts.context7,
   });
+  // The runner's keys from the doctor's proposals: the targeted test commands as permission patterns, and typecheck.
+  config.commands.test_targeted = targetedPatterns(facts.targeted_tests);
+  config.commands.typecheck = Array.isArray(facts.commands.typecheck) ? [...facts.commands.typecheck] : facts.commands.typecheck ?? '';
   ops.push(create(p, 'factory/config.json', json(config)));
 
   // A4.4 and A4.10 copies.
@@ -864,7 +877,9 @@ function planUpgrade(p, version) {
   }
 
   // C6 new permission rules. A template deny rule that would hide a tracked file stays out here too.
-  const { settings } = renderSettings(commands, config.default_branch, { tracked: trackedFiles(p.root), context7: config.context7?.enabled === true });
+  const runner = { typecheck: config.commands?.typecheck ?? '' };
+  const patterns = commandList(config.commands?.test_targeted);
+  const { settings } = renderSettings({ ...commands, ...runner }, config.default_branch, { patterns, tracked: trackedFiles(p.root), context7: config.context7?.enabled === true });
   ops.push(mergeJson(p, '.claude/settings.json', (existing) => mergeSettings(existing, settings)));
 
   // C7 missing config keys. A key the project has keeps its value.

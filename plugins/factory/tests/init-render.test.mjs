@@ -152,7 +152,8 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(config.default_branch, 'main');
   assert.equal(config.git_host, 'github');
   assert.equal(config.git_host_url, '', 'github.com needs no base URL');
-  assert.deepEqual(config.commands, { ...FACTS.commands, test_fast: '' });
+  assert.deepEqual(config.commands, { ...FACTS.commands, test_fast: '', test_targeted: [], typecheck: '' });
+  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', protected_paths: [], require_ci: true }], 'the runner keys and the merge policy, manual by default');
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
   assert.deepEqual(
@@ -358,6 +359,12 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   const config = readJson(root, 'factory/config.json');
   delete config.daily_budget_usd;
   delete config.telemetry;
+  // A 1.3 project lacks the runner keys of 1.4 and the merge policy.
+  delete config.read_roots;
+  delete config.merge;
+  delete config.commands.test_targeted;
+  delete config.commands.typecheck;
+  config.commands.test_fast = 'npm run test:unit';
   config.notify_command = 'printf kept';
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   // A 1.2 project: no watch lock, no session records. factory/logs/ is ignored, so the event log needs no own line.
@@ -372,7 +379,9 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
   assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
   assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
-  assert.equal(run(root, { facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
+  assert.deepEqual(upgraded.merge, { mode: 'manual', protected_paths: [], require_ci: true }, 'the merge policy arrives manual');
+  assert.deepEqual([upgraded.read_roots, upgraded.commands.test_targeted, upgraded.commands.typecheck, upgraded.commands.test_fast], [[], [], '', 'npm run test:unit']);
+  assert.equal(run(root,{ facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
 
   // Without factory/logs/ in .gitignore, the event log gets its own line.
   writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
@@ -430,7 +439,7 @@ function doctorRepo() {
         'packages/web': { version: '1.0.0' },
       },
     },
-    'packages/api/package.json': { name: 'api', version: '1.0.0', scripts: { 'test:unit': 'node -e ""', test: 'node -e ""', lint: 'eslint . || true' } },
+    'packages/api/package.json': { name: 'api', version: '1.0.0', scripts: { 'test:unit': 'node -e ""', test: 'node -e ""', typecheck: 'node -e ""', lint: 'eslint . || true' } },
     'packages/api/test/tls/localhost.key': 'fixture\n',
     'packages/api/src/index.js': 'export const api = 1;\n',
     'packages/web/package.json': { name: 'web', version: '1.0.0', scripts: { test: 'node -e "console.log(\' FAIL  a.test.ts > b > c\'); process.exit(1)"' } },
@@ -469,9 +478,12 @@ test('render takes the doctor JSON: fast tests, targeted test rules, secret rule
   assert.equal(config.commands.lint, '', 'the lint that cannot fail stays out');
   assert.ok(Number.isInteger(config.test_timeout_seconds) && config.test_timeout_seconds >= 300);
   assert.deepEqual(config.context7, { enabled: true, api_key_env: 'CONTEXT7_KEY' });
+  // The runner's keys come from the doctor's proposals.
+  assert.deepEqual(config.commands.typecheck, ['npm run typecheck -w packages/api']);
+  for (const pattern of ['npm test -w packages/api *', 'npm run typecheck -w packages/api *']) assert.ok(config.commands.test_targeted.includes(pattern), pattern);
 
   const settings = readJson(root, '.claude/settings.json');
-  for (const rule of ['Bash(npm run test:unit -w packages/api)', 'Bash(npm run test:unit -w packages/api *)', 'Bash(npm test -w packages/api *)', 'mcp__context7__*']) {
+  for (const rule of ['Bash(npm run test:unit -w packages/api)', 'Bash(npm run test:unit -w packages/api *)', 'Bash(npm test -w packages/api *)', 'Bash(npm run typecheck -w packages/api)', 'Bash(npm run typecheck -w packages/api *)', 'mcp__context7__*']) {
     assert.ok(settings.permissions.allow.includes(rule), rule);
   }
   assert.ok(!settings.permissions.deny.includes('Read(**/*.key)'), 'the template rule would hide the committed fixture');

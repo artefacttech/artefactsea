@@ -2383,7 +2383,7 @@ function propose(doc, facts) {
   const wsDirs = new Set(node.flatMap((s) => s.workspaces));
 
   doc.proposals = {
-    commands: { install, test: testCmd, test_fast: testFast, lint: joinCommands(lint), build },
+    commands: { install, test: testCmd, test_fast: testFast, lint: joinCommands(lint), build, typecheck: uniq(typecheck) },
     targeted_tests: uniq(facts.stacks.flatMap((s) => s.targeted)),
     test_duration: fullSeconds ? `about ${seconds(fullSeconds)} for commands.test, measured by the doctor` : measured ? 'not measured: no full suite passed' : 'not measured (--no-verify)',
     test_timeout_seconds: fullSeconds ? timeoutS : 600,
@@ -2471,7 +2471,7 @@ function report(doc) {
   const p = doc.proposals;
   if (p.commands) {
     out.push('Proposals');
-    for (const [k, v] of Object.entries(p.commands)) out.push(`  commands.${k}: ${v || '(none)'}`);
+    for (const [k, v] of Object.entries(p.commands)) out.push(`  commands.${k}: ${(Array.isArray(v) ? v.join(' | ') : v) || '(none)'}`);
     out.push(`  test_timeout_seconds: ${p.test_timeout_seconds}`);
     out.push(`  slots: ${p.slots.count} from port ${p.slots.base_port} (${p.slots.reason})`);
     out.push(`  budgets_usd: feature ${p.budgets_usd.feature}, small ${p.budgets_usd.small}, bug ${p.budgets_usd.bug} (${p.budgets_reason})`);

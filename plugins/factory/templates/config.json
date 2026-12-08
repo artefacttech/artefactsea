@@ -6,6 +6,8 @@
     "install": "{{INSTALL_COMMAND}}",
     "test": "{{TEST_COMMAND}}",
     "test_fast": "{{TEST_FAST_COMMAND}}",
+    "test_targeted": [],
+    "typecheck": "",
     "lint": "{{LINT_COMMAND}}",
     "build": "{{BUILD_COMMAND}}"
   },
@@ -43,6 +45,12 @@
   "main_model": "claude-sonnet-5-5",
   "sandbox": true,
   "sandbox_local_binding": true,
+  "read_roots": [],
+  "merge": {
+    "mode": "manual",
+    "protected_paths": [],
+    "require_ci": true
+  },
   "standard": {
     "mode": "report",
     "branch_exempt": ["factory/*", "promote/*", "dependabot/*", "renovate/*"],
