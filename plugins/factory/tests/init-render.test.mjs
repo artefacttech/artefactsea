@@ -49,6 +49,8 @@ const TREE = [
   'factory/prices.json',
   'factory/session-settings.json',
   'factory/standard-check.mjs',
+  'factory/monitor.mjs',
+  'factory/launchd/factory-watch.plist',
   'factory/usage.csv',
   'factory/BOARD.md',
   'factory/memory/INDEX.md',
@@ -58,9 +60,9 @@ const TREE = [
   'factory/archive/.gitkeep',
   'factory/seeds/.gitkeep',
 ];
-const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', '.env'];
-// Copies that keep run-time placeholders: run.sh fills them per ticket session.
-const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json']);
+const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', '.env'];
+// Copies that keep run-time placeholders: run.sh fills them per ticket session, and per print of the launchd agent.
+const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json', 'factory/launchd/factory-watch.plist']);
 
 function git(root, ...args) {
   const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -134,6 +136,7 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(read(root, 'factory/usage.csv').split('\n')[0].split(',')[0], 'ticket_id');
   assert.equal(read(root, 'factory/memory/INDEX.md'), '');
   assert.equal(read(root, 'factory/standard-check.mjs'), template('templates/standard-check.mjs'));
+  assert.equal(read(root, 'factory/monitor.mjs'), template('templates/monitor.mjs'));
   assert.equal(read(root, 'docs/conventions/code-standard.md'), template('standards/code-standard.md'));
   const ignore = read(root, '.gitignore').split('\n');
   assert.equal(ignore[0], 'node_modules/', 'the project line stays first');
@@ -150,6 +153,13 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.deepEqual(config.commands, FACTS.commands);
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
+  assert.deepEqual(
+    { watch_interval_seconds: config.watch_interval_seconds, auto_retro: config.auto_retro, retro_budget_usd: config.retro_budget_usd, notify_command: config.notify_command },
+    { watch_interval_seconds: 300, auto_retro: true, retro_budget_usd: 1, notify_command: '' },
+    'the unattended mode keys with their defaults',
+  );
+  const settings = readJson(root, '.claude/settings.json');
+  assert.ok(settings.permissions.allow.includes('Bash(factory/run.sh watch *)'), 'the person may start the watcher from claude');
   assert.match(read(root, 'factory/BOARD.md'), /^# Factory board/);
   const readme = read(root, 'factory/README.md');
   assert.match(readme, /\| Test command \| `npx vitest run` \|/);
@@ -278,6 +288,8 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   // no standard block, a changed budget, a custom board_sync.sh, and runtime state.
   writeFileSync(join(root, 'factory/run.sh'), '#!/bin/sh\n# factory/run.sh from the factory plugin 1.0.0.\n');
   rmSync(join(root, 'factory/standard-check.mjs'));
+  rmSync(join(root, 'factory/monitor.mjs'));
+  rmSync(join(root, 'factory/launchd'), { recursive: true });
   const settings = readJson(root, '.claude/settings.json');
   settings.permissions.allow.push('Bash(make deploy-preview)');
   settings.permissions.deny = settings.permissions.deny.filter((rule) => rule !== 'Bash(gh api *)');
@@ -286,6 +298,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   delete config.standard;
   delete config.codegraph_update_command;
   delete config.git_host_url;
+  for (const key of ['watch_interval_seconds', 'auto_retro', 'retro_budget_usd', 'notify_command']) delete config[key];
   config.budgets_usd.small = 9;
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   writeFileSync(join(root, 'factory/integrations/board_sync.sh'), '#!/bin/sh\ncurl https://jira.example.com\n');
@@ -322,12 +335,47 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   assert.equal(upgraded.budgets_usd.small, 9, 'an existing value stays');
   assert.equal(upgraded.git_host_url, '', 'a 1.1 project gets the git_host_url key');
   assert.equal(upgraded.git_host, 'github', 'and keeps its git_host');
+  assert.deepEqual(
+    [upgraded.watch_interval_seconds, upgraded.auto_retro, upgraded.retro_budget_usd, upgraded.notify_command],
+    [300, true, 1, ''],
+    'a 1.2 project gets the unattended mode keys with their defaults',
+  );
+  assert.equal(r.verbs['factory/launchd/factory-watch.plist'], 'created', 'and the launchd template');
+  assert.equal(r.verbs['factory/monitor.mjs'], 'created', 'a 1.3 project gets the monitor');
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
   for (const [rel, content] of Object.entries(untouched)) assert.equal(read(root, rel), content, `${rel} changed`);
 
   const again = run(root, { facts: null, args: ['--mode', 'upgrade'] });
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(new Set(Object.values(again.verbs)), new Set(['kept']));
+});
+
+test('--mode upgrade appends the runtime lines an older .gitignore lacks and adds the 1.3 config keys', () => {
+  const root = repo();
+  init(root);
+  const config = readJson(root, 'factory/config.json');
+  delete config.daily_budget_usd;
+  delete config.telemetry;
+  config.notify_command = 'printf kept';
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
+  // A 1.2 project: no watch lock, no session records. factory/logs/ is ignored, so the event log needs no own line.
+  const old = 'node_modules/\n# factory\nfactory/tickets/T-*.md\nfactory/logs/\nfactory/.retro.lock\n';
+  writeFileSync(join(root, '.gitignore'), old);
+  const r = run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.verbs['.gitignore'], 'updated');
+  assert.equal(read(root, '.gitignore'), `${old}\nfactory/.watch.lock\nfactory/.sessions/\n`);
+  const upgraded = readJson(root, 'factory/config.json');
+  assert.equal(upgraded.daily_budget_usd, 25);
+  assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
+  assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
+  assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
+  assert.equal(run(root, { facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
+
+  // Without factory/logs/ in .gitignore, the event log gets its own line.
+  writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
+  run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(read(root, '.gitignore'), 'node_modules/\n\n# factory\nfactory/.retro.lock\nfactory/.watch.lock\nfactory/.sessions/\nfactory/logs/events.jsonl\n');
 });
 
 test('init records a self-hosted git host and its base URL', () => {

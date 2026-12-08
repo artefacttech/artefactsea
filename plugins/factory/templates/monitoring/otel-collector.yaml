@@ -1,0 +1,29 @@
+# OpenTelemetry collector for factory sessions. It takes OTLP over gRPC (4317) and HTTP (4318), serves the metrics
+# for Prometheus on 8889, and prints a short line per batch of events. Point a log backend at it to keep the events.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]

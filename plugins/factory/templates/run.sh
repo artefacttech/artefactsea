@@ -2,11 +2,16 @@
 # factory/run.sh from the factory plugin {{VERSION}}. /factory:init copies it from the plugin's templates/run.sh.
 # Do not edit it in a project: /factory:init --upgrade replaces it. FACTORY_BUILD.md B8 is its specification.
 #
-# Usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck
+# Usage: factory/run.sh sequential [--local] | parallel [--local] | watch [--local] | retro <id> | status | events | top | follow <id> | monitor | board | report | cleanup | memcheck | pr <verb>
+#        factory/run.sh watch [--interval <seconds>] [--local] [--once] | watch --print-launchd
+#        factory/run.sh retro <ticket id>
+#        factory/run.sh events [--ticket <id>] [--since <ISO time>] [--json]
 #        factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file>
-#        factory/run.sh pr view <branch or PR URL> | pr comments <branch or PR URL> | pr repo
+#        factory/run.sh pr view <branch or PR URL> | pr checks <branch or PR URL> | pr comments <branch or PR URL> | pr repo
 #
 # The pr verbs are the only way agents and skills reach the git host. No verb merges, closes, approves or deletes.
+# Exit codes of the pr verbs: 0 done, 1 no pull request, 2 a usage, configuration or host error such as a network failure.
+# watch and retro are for a person. They refuse to run inside a factory session.
 #
 # Environment for plugin owners and tests: FACTORY_CLAUDE (claude binary), FACTORY_PLUGIN_DIR (load the plugin
 # from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch),
@@ -23,11 +28,15 @@ command -v node >/dev/null 2>&1 || {
   echo "factory/run.sh needs Node.js 18 or later." >&2
   exit 1
 }
+# top, follow and monitor show the agents at work. factory/monitor.mjs holds them: they need the terminal on stdin.
+case "$1" in
+  top | follow | monitor) exec node "$(dirname "$0")/monitor.mjs" "$@" ;;
+esac
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 
 const HOME = process.env.FACTORY_HOME;
@@ -35,6 +44,10 @@ const F = join(HOME, 'factory');
 const TICKETS = join(F, 'tickets');
 const ARCHIVE = join(F, 'archive');
 const LOGS = join(F, 'logs');
+// One JSON file per running session (<ticket id>.json or retro-<id>.json) and the watcher's state. Sessions cannot write here.
+const SESSIONS = join(F, '.sessions');
+const STATE_FILE = join(SESSIONS, 'watch-state.json');
+const EVENTS = join(LOGS, 'events.jsonl');
 // One folder per project: projects that share a parent folder would otherwise collide on ticket ids.
 const WORKTREES = resolve(HOME, '..', 'factory-worktrees', basename(HOME));
 const CLAUDE = process.env.FACTORY_CLAUDE || 'claude';
@@ -42,26 +55,72 @@ const WATCH_MS = Number(process.env.FACTORY_WATCH_SECONDS || 120) * 1000;
 const DONE = new Set(['merged', 'done']);
 const LIVE = new Set(['running', 'qc-gate']);
 // The QC gate stops a ticket after this many failed rounds (loop_count). The guard hook enforces it inside a session.
+// A PR feedback round counts as a failed round too.
 const GATE_ROUNDS = 3;
+// Board columns. A pr-open ticket waits in "Awaiting CI" while its checks run, so "Awaiting Merge" holds only green PRs.
 const COLUMNS = [
-  ['To Do', ['ready']],
-  ['In Progress', ['running']],
-  ['In Review (QC)', ['qc-gate']],
-  ['Awaiting Merge', ['pr-open', 'stale']],
-  ['Blocked', ['needs-human']],
-  ['Done', ['merged', 'done']],
+  ['To Do', (t) => t.status === 'ready'],
+  ['In Progress', (t) => t.status === 'running'],
+  ['In Review (QC)', (t) => t.status === 'qc-gate'],
+  ['Awaiting CI', (t) => t.status === 'pr-open' && t.ci === 'pending'],
+  ['Awaiting Merge', (t) => (t.status === 'pr-open' && t.ci !== 'pending') || t.status === 'stale'],
+  ['Blocked', (t) => t.status === 'needs-human'],
+  ['Done', (t) => DONE.has(t.status)],
 ];
 const LINE_ORDER = { bug: 0, small: 1, feature: 2 };
+// One watcher per checkout and one retro at a time. Each lock file holds the owner's pid and process start time,
+// so a dead owner's lock is taken over even when the system gave its pid to another process.
+const WATCH_LOCK = join(F, '.watch.lock');
+const RETRO_LOCK = join(F, '.retro.lock');
+// Tracked files that run.sh and the usage hook change during runs. The checkout sync handles them; any other change stops it.
+const RUNTIME_FILES = ['factory/BOARD.md', 'factory/usage.csv'];
+// After this many failed host checks in a row the watcher notifies once. Its host checks back off up to 30 minutes.
+const HOST_DOWN_AFTER = 3;
+const HOST_BACKOFF_CAP_MS = 30 * 60 * 1000;
+const isUrl = (value) => /^https?:\/\//.test(value || '');
 
-const config = JSON.parse(readFileSync(join(F, 'config.json'), 'utf8'));
-const SLOTS = Number(config.slots?.count ?? 3);
+const readConfig = () => JSON.parse(readFileSync(join(F, 'config.json'), 'utf8'));
+let config;
+let SLOTS;
 // The OS sandbox around Bash in ticket sessions. On unless config.json sets "sandbox": false.
-const SANDBOX = config.sandbox !== false;
+let SANDBOX;
+function applyConfig(next) {
+  config = next;
+  SLOTS = Number(config.slots?.count ?? 3);
+  SANDBOX = config.sandbox !== false;
+}
+applyConfig(readConfig());
 mkdirSync(LOGS, { recursive: true });
 
 const stamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-const say = (message) => console.log(`[factory ${stamp()}] ${message}`);
+// watch sets this, so every event also lands in factory/logs/watch.log. One line per event.
+let eventLog = null;
+function say(message) {
+  const line = `[factory ${stamp()}] ${String(message).replace(/\s*\n\s*/g, ' | ')}`;
+  console.log(line);
+  if (eventLog) appendFileSync(eventLog, `${line}\n`);
+}
+// Logs a message under a key only when it differs from the last one, so a waiting watcher does not repeat itself each tick.
+const lastNote = new Map();
+function note(key, message) {
+  if (lastNote.get(key) === message) return;
+  lastNote.set(key, message);
+  if (message) say(message);
+}
 const tail = (r, n = 20) => `${r.out}\n${r.err}`.trim().split('\n').slice(-n).join('\n');
+
+// The structured event log, factory/logs/events.jsonl: one JSON object per line with the keys time, event, ticket,
+// status, cost_usd and detail. `run.sh events` reads it. message is the watch.log line, '' for none.
+function event(name, { ticket = '', status = '', cost_usd = null, detail = '', message = null } = {}) {
+  const cost = cost_usd === null || cost_usd === undefined || cost_usd === '' || !Number.isFinite(Number(cost_usd)) ? null : Number(Number(cost_usd).toFixed(4));
+  const entry = { time: stamp(), event: name, ticket: ticket ?? '', status: status ?? '', cost_usd: cost, detail: String(detail ?? '') };
+  try {
+    appendFileSync(EVENTS, `${JSON.stringify(entry)}\n`);
+  } catch (error) {
+    console.error(`factory/run.sh: could not write ${EVENTS}: ${error.message}`);
+  }
+  if (message !== '') say(message ?? `${name}${ticket ? ` ${ticket}` : ''}: ${entry.detail}`);
+}
 
 function sh(command, args, options = {}) {
   const r = spawnSync(command, args, { cwd: HOME, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options });
@@ -132,6 +191,7 @@ function update(ticket, fields, notes = {}) {
   let text = readFileSync(ticket.file, 'utf8');
   for (const [key, value] of Object.entries(fields)) text = setField(text, key, value);
   if (notes.needsHuman) text = setSection(text, 'Needs human', notes.needsHuman);
+  if (notes.feedback) text = setSection(text, 'PR feedback', notes.feedback, true);
   if (notes.workLog) text = setSection(text, 'Work log', notes.workLog, true);
   writeAtomic(ticket.file, text);
   if ('status' in fields) {
@@ -140,9 +200,44 @@ function update(ticket, fields, notes = {}) {
   }
 }
 
-function needsHuman(ticket, reason) {
-  update(ticket, { status: 'needs-human' }, { needsHuman: `${reason} (run.sh, ${stamp()})` });
-  say(`${ticket.id} needs a human: ${reason.split('\n')[0]}`);
+// Every needs-human reason has the form "Question: ... Recommended: ... Other options: ..." on one line, so a person
+// sees what to decide and a notification carries all of it. details (command output) goes into the ticket only.
+function attention({ question, recommended, options, details = '' }) {
+  if (!question || !recommended || !options) throw new Error('a needs-human reason needs a question, a recommended action and other options');
+  const line = `Question: ${question} Recommended: ${recommended} Other options: ${options}`.replace(/\s*\n\s*/g, ' ');
+  return { line, text: details ? `${line}\n\n${details}` : line };
+}
+
+function needsHuman(ticket, reason, fields = {}) {
+  const { line, text } = attention(reason);
+  update(ticket, { status: 'needs-human', ...fields }, { needsHuman: `${text}\n(run.sh, ${stamp()})` });
+  const now = parseTicket(ticket.file);
+  event('needs-human', { ticket: ticket.id, status: 'needs-human', cost_usd: now.cost_usd, detail: line, message: `${ticket.id} needs a human: ${line}` });
+  notify('needs-human', { id: ticket.id, status: 'needs-human', reason: line, url: isUrl(now.pr) ? now.pr : '' });
+}
+
+// The first line of a ticket section, without the template's <placeholder> text.
+function sectionLine(text, name) {
+  const match = new RegExp(`\\n## ${name}\\n([\\s\\S]*?)(?=\\n## |$)`).exec(text);
+  return (match?.[1] ?? '').split('\n').map((line) => line.trim()).find((line) => line && !/^<.*>$/.test(line)) ?? '';
+}
+
+// config.json notify_command runs through /bin/sh with the event in its environment. The values are never put into
+// the command text, so a reason or a URL cannot inject a command. A failure is logged and never stops the factory.
+function notify(kind, { id = '', status = '', reason = '', url = '' } = {}) {
+  const command = String(config.notify_command ?? '').trim();
+  if (!command) return;
+  const r = spawnSync('/bin/sh', ['-c', command], {
+    cwd: HOME,
+    encoding: 'utf8',
+    timeout: 30000,
+    env: { ...process.env, FACTORY_EVENT: kind, FACTORY_TICKET_ID: id, FACTORY_STATUS: status, FACTORY_REASON: String(reason).slice(0, 4000), FACTORY_URL: url },
+  });
+  if (r.status !== 0) {
+    const why = r.error ? r.error.code ?? r.error.message : `exit ${r.status ?? r.signal}`;
+    const detail = `notify_command failed for ${kind} ${id}: ${why} ${`${r.stderr ?? ''}`.trim().split('\n').slice(-2).join(' ')}`.trim();
+    event('notify-failed', { ticket: id, status, detail, message: detail });
+  }
 }
 
 function timestamps(ticket) {
@@ -199,7 +294,10 @@ function startable(ticket, all, runningIds) {
 }
 
 // ---------- Git host adapter: the pr verbs ----------
-// One result shape for every host: a PR is { url, state, number } with state OPEN, MERGED or CLOSED.
+// One result shape for every host: a PR is { url, state, number, mergeable } with state OPEN, MERGED or CLOSED and
+// mergeable true, false (a conflict) or null (unknown, or not open). Checks are rows { name, url, outcome } with
+// outcome pass, fail, pending or skip; checkState() turns them into { state, failed }. A comment is
+// { id, author, path, line, body, resolved }. A host failure throws HostError. No PR is null, never an error.
 // github and gitlab go through gh and glab, azure through az with the azure-devops extension. bitbucket and gitea
 // go through their REST APIs with the credential git push uses, from `git credential fill`.
 
@@ -386,36 +484,82 @@ function cliJson(command, args, env, options) {
 
 const lastUrl = (text) => (String(text).match(/https?:\/\/\S+/g) ?? []).at(-1) ?? null;
 
+// The CI state of a PR head from its check rows: FAILURE when one failed, PENDING when one still runs, SUCCESS when
+// checks exist and none failed or runs (skipped ones included), NONE when the head has no checks.
+function checkState(rows) {
+  const failed = rows.filter((r) => r.outcome === 'fail').map((r) => ({ name: String(r.name || 'unnamed check'), url: String(r.url || '') }));
+  const state = !rows.length ? 'NONE' : failed.length ? 'FAILURE' : rows.some((r) => r.outcome === 'pending') ? 'PENDING' : 'SUCCESS';
+  return { state, failed };
+}
+
+// gh pr checks exits 8 while checks are pending and 1 when one failed, with the JSON on stdout either way.
+function ghChecks(args, env) {
+  const r = spawnSync('gh', args, { cwd: HOME, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...env } });
+  if (r.error?.code === 'ENOENT') throw new HostError('gh is not installed. git_host github needs it.');
+  try {
+    const rows = JSON.parse(r.stdout ?? '');
+    if (Array.isArray(rows)) return rows;
+  } catch {}
+  const why = `${r.stderr ?? ''}\n${r.stdout ?? ''}`.trim();
+  if (/no checks reported/i.test(why)) return [];
+  throw new HostError(`gh pr checks failed: ${why.split('\n').slice(-5).join('\n')}`);
+}
+
+const GH_BUCKETS = { pass: 'pass', fail: 'fail', cancel: 'fail', pending: 'pending', skipping: 'skip' };
+const GH_REVIEW_THREADS =
+  'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { isResolved comments(first: 100) { nodes { fullDatabaseId } } } } } } }';
+
 function github(repo) {
   const env = { GH_HOST: repo.host, GH_PROMPT_DISABLED: '1' };
   const R = `--repo=${repo.host}/${repo.owner}/${repo.repo}`;
-  const norm = (p) => ({ url: p.url, state: String(p.state).toUpperCase(), number: Number(p.number) });
+  const FIELDS = '--json=url,state,number,mergeable';
+  const norm = (p) => {
+    const state = String(p.state).toUpperCase();
+    return { url: p.url, state, number: Number(p.number), mergeable: state === 'OPEN' ? { MERGEABLE: true, CONFLICTING: false }[p.mergeable] ?? null : null };
+  };
   const get = (n) => {
-    const p = cliJson('gh', ['pr', 'view', String(n), R, '--json=url,state,number'], env, { missingIsNull: true });
+    const p = cliJson('gh', ['pr', 'view', String(n), R, FIELDS], env, { missingIsNull: true });
     return p && norm(p);
   };
   return {
     create: ({ base, head, title, bodyFile }) => lastUrl(cli('gh', ['pr', 'create', R, `--base=${base}`, `--head=${head}`, `--title=${title}`, `--body-file=${bodyFile}`], env)),
     get,
-    byBranch: (branch) => cliJson('gh', ['pr', 'list', R, `--head=${branch}`, '--state=all', '--json=url,state,number', '--limit=100'], env).map(norm),
+    byBranch: (branch) => cliJson('gh', ['pr', 'list', R, `--head=${branch}`, '--state=all', FIELDS, '--limit=100'], env).map(norm),
+    checks: (pr) => ghChecks(['pr', 'checks', String(pr.number), R, '--json=name,bucket,link'], env).map((c) => ({ name: c.name, url: c.link, outcome: GH_BUCKETS[c.bucket] ?? 'pending' })),
     comments: (n) => {
       const p = cliJson('gh', ['pr', 'view', String(n), R, '--json=comments,reviews'], env);
       const inline = cliJson('gh', ['api', `--hostname=${repo.host}`, `repos/${repo.owner}/${repo.repo}/pulls/${n}/comments?per_page=100`], env);
+      // Review threads carry the resolved flag only in GraphQL. Inline comments match them by fullDatabaseId, a BigInt
+      // that GraphQL sends as a string.
+      const threads = cliJson('gh', ['api', 'graphql', `--hostname=${repo.host}`, '-F', `owner=${repo.owner}`, '-F', `name=${repo.repo}`, '-F', `number=${n}`, '-f', `query=${GH_REVIEW_THREADS}`], env);
+      const resolved = new Set(
+        (threads?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).filter((t) => t.isResolved).flatMap((t) => (t.comments?.nodes ?? []).map((c) => String(c.fullDatabaseId))),
+      );
       return [
-        ...(p.reviews ?? []).map((r) => ({ author: r.author?.login, body: r.body })),
-        ...inline.map((c) => ({ author: c.user?.login, path: c.path, line: c.line ?? c.original_line, body: c.body })),
-        ...(p.comments ?? []).map((c) => ({ author: c.author?.login, body: c.body })),
+        ...(p.reviews ?? []).map((r) => ({ id: r.id, author: r.author?.login, body: r.body, resolved: false })),
+        ...inline.map((c) => ({ id: c.id, author: c.user?.login, path: c.path, line: c.line ?? c.original_line, body: c.body, resolved: resolved.has(String(c.id)) })),
+        ...(p.comments ?? []).map((c) => ({ id: c.id, author: c.author?.login, body: c.body, resolved: false })),
       ];
     },
   };
 }
+
+// Pipeline states: https://docs.gitlab.com/api/pipelines/. canceled counts as failed: it never turns green on its own.
+const GITLAB_PIPELINE = { success: 'pass', failed: 'fail', canceling: 'fail', canceled: 'fail', skipped: 'skip' };
+// detailed_merge_status values that mean GitLab has not finished its mergeability check.
+const GITLAB_CHECKING = new Set(['unchecked', 'checking', 'preparing', 'approvals_syncing']);
 
 function gitlab(repo) {
   const env = { GITLAB_HOST: repo.host };
   const project = `projects/${encodeURIComponent(repo.path)}`;
   const api = (path, options) => cliJson('glab', ['api', `--hostname=${repo.host}`, path], env, options);
   const STATES = { opened: 'OPEN', locked: 'OPEN', merged: 'MERGED', closed: 'CLOSED' };
-  const norm = (m) => ({ url: m.web_url, state: STATES[m.state] ?? 'CLOSED', number: Number(m.iid) });
+  const mergeable = (m) => {
+    if (STATES[m.state] !== 'OPEN' || GITLAB_CHECKING.has(m.detailed_merge_status)) return null;
+    if (m.has_conflicts === true || m.detailed_merge_status === 'conflict') return false;
+    return m.has_conflicts === false ? true : null;
+  };
+  const norm = (m) => ({ url: m.web_url, state: STATES[m.state] ?? 'CLOSED', number: Number(m.iid), mergeable: mergeable(m) });
   return {
     create: ({ base, head, title, body }) => {
       cli('glab', ['mr', 'create', `--repo=${repo.path}`, `--source-branch=${head}`, `--target-branch=${base}`, `--title=${title}`, `--description=${body}`, '--yes', '--no-editor'], env);
@@ -426,11 +570,27 @@ function gitlab(repo) {
       return m && norm(m);
     },
     byBranch: (branch) => api(`${project}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=all&per_page=100`).map(norm),
+    // The merge request's head pipeline. A failed pipeline names its failed jobs, except those allowed to fail.
+    checks: (pr) => {
+      const pipeline = api(`${project}/merge_requests/${pr.number}`).head_pipeline;
+      if (!pipeline) return [];
+      const outcome = GITLAB_PIPELINE[pipeline.status] ?? 'pending';
+      if (outcome !== 'fail') return [{ name: `pipeline ${pipeline.id}`, url: pipeline.web_url, outcome }];
+      const jobs = api(`${project}/pipelines/${pipeline.id}/jobs?scope[]=failed&scope[]=canceled&per_page=100`).filter((j) => !j.allow_failure);
+      return jobs.length ? jobs.map((j) => ({ name: j.name, url: j.web_url, outcome: 'fail' })) : [{ name: `pipeline ${pipeline.id}`, url: pipeline.web_url, outcome: 'fail' }];
+    },
     comments: (n) =>
       api(`${project}/merge_requests/${n}/discussions?per_page=100`)
         .flatMap((d) => d.notes ?? [])
         .filter((note) => !note.system)
-        .map((note) => ({ author: note.author?.username, path: note.position?.new_path ?? note.position?.old_path, line: note.position?.new_line ?? note.position?.old_line, body: note.body })),
+        .map((note) => ({
+          id: note.id,
+          author: note.author?.username,
+          path: note.position?.new_path ?? note.position?.old_path,
+          line: note.position?.new_line ?? note.position?.old_line,
+          body: note.body,
+          resolved: Boolean(note.resolvable && note.resolved),
+        })),
   };
 }
 
@@ -442,13 +602,40 @@ function azureDescription(body) {
   return text.split('\n').map((line) => (/^-\S*$/.test(line) && line !== '-' ? `\\${line}` : line));
 }
 
+// The policy types that are CI: build validation and status checks from outside services. Reviewer, comment and
+// work item policies are left out: they wait for people, not for CI. The Build id is in the policy configuration
+// examples of the REST documentation. The Status id comes from Microsoft's terraform-provider-azuredevops, so the
+// display name "Status" is matched too.
+const AZURE_CI_POLICIES = new Map([
+  ['0609b952-1397-4640-95ec-e00a01b2c241', 'Build'],
+  ['cbdc66da-9728-4af8-aada-9a5a32e4a226', 'Status'],
+]);
+const AZURE_EVALUATION = { approved: 'pass', rejected: 'fail', broken: 'fail', running: 'pending', queued: 'pending', notApplicable: 'skip' };
+const AZURE_RESOLVED = new Set(['fixed', 'wontFix', 'closed', 'byDesign']);
+
 function azure(repo) {
   const common = [`--org=${repo.org}`, '--detect=false', '--only-show-errors', '--output=json'];
   const scope = [`--project=${repo.project}`, `--repository=${repo.repo}`];
   const STATES = { active: 'OPEN', completed: 'MERGED', abandoned: 'CLOSED' };
   const webOf = (p) => p.repository?.webUrl || `${repo.org}/${encodeURIComponent(repo.project)}/_git/${encodeURIComponent(repo.repo)}`;
-  const norm = (p) => ({ url: `${webOf(p)}/pullrequest/${p.pullRequestId}`, state: STATES[p.status] ?? 'CLOSED', number: Number(p.pullRequestId) });
+  const norm = (p) => ({
+    url: `${webOf(p)}/pullrequest/${p.pullRequestId}`,
+    state: STATES[p.status] ?? 'CLOSED',
+    number: Number(p.pullRequestId),
+    mergeable: p.status === 'active' ? { succeeded: true, conflicts: false }[p.mergeStatus] ?? null : null,
+  });
+  const isCi = (e) => AZURE_CI_POLICIES.has(e.configuration?.type?.id) || [...AZURE_CI_POLICIES.values()].includes(e.configuration?.type?.displayName);
+  const nameOf = (e) => {
+    const s = e.configuration?.settings ?? {};
+    return s.displayName || s.defaultDisplayName || (s.statusName ? [s.statusGenre, s.statusName].filter(Boolean).join('/') : '') || e.configuration?.type?.displayName || 'policy';
+  };
   return {
+    checks: (pr) =>
+      (cliJson('az', ['repos', 'pr', 'policy', 'list', `--id=${pr.number}`, ...common]) ?? []).filter(isCi).map((e) => ({
+        name: nameOf(e),
+        url: e.context?.buildId ? `${repo.org}/${encodeURIComponent(repo.project)}/_build/results?buildId=${e.context.buildId}` : pr.url,
+        outcome: AZURE_EVALUATION[e.status] ?? 'pending',
+      })),
     create: ({ base, head, title, body }) =>
       norm(cliJson('az', ['repos', 'pr', 'create', ...scope, `--source-branch=${head}`, `--target-branch=${base}`, `--title=${title}`, '--description', ...azureDescription(body), ...common])).url,
     get: (n) => {
@@ -465,7 +652,14 @@ function azure(repo) {
         .flatMap((t) =>
           (t.comments ?? [])
             .filter((c) => c.commentType === 'text' && !c.isDeleted)
-            .map((c) => ({ author: c.author?.displayName ?? c.author?.uniqueName, path: t.threadContext?.filePath?.replace(/^\//, ''), line: t.threadContext?.rightFileStart?.line ?? t.threadContext?.leftFileStart?.line, body: c.content })),
+            .map((c) => ({
+              id: `${t.id}/${c.id}`,
+              author: c.author?.displayName ?? c.author?.uniqueName,
+              path: t.threadContext?.filePath?.replace(/^\//, ''),
+              line: t.threadContext?.rightFileStart?.line ?? t.threadContext?.leftFileStart?.line,
+              body: c.content,
+              resolved: AZURE_RESOLVED.has(t.status),
+            })),
         ),
   };
 }
@@ -526,10 +720,14 @@ function restClient(credentialUrl, apiOrigin, { bearerRetry = false } = {}) {
 
 const enc = encodeURIComponent;
 
+// Commit build status states of Bitbucket Cloud and Data Center. STOPPED counts as failed: it never turns green on its own.
+const BITBUCKET_BUILD = { SUCCESSFUL: 'pass', FAILED: 'fail', STOPPED: 'fail', CANCELLED: 'fail', INPROGRESS: 'pending', UNKNOWN: 'pending' };
+
 function bitbucketCloud(repo) {
   const request = restClient(repo.web, new URL(repo.api).origin, { bearerRetry: true });
   const path = `${repo.api}/repositories/${enc(repo.workspace)}/${enc(repo.repo)}`;
-  const norm = (p) => ({ url: p.links?.html?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id) });
+  // The pull request resource has no mergeability field. The mergeability checks below give it for an open PR.
+  const norm = (p) => ({ url: p.links?.html?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id), mergeable: null });
   const pages = async (url) => {
     const out = [];
     for (let next = url, n = 0; next && n < MAX_PAGES; n++) {
@@ -560,10 +758,23 @@ function bitbucketCloud(repo) {
       }
       return all.filter((p) => p.source?.branch?.name === branch).map(norm);
     },
+    // The git_mergeability_check of the PR: reason clean or conflicts. A missing reason (status UNKNOWN) or a
+    // workspace without the endpoint gives null.
+    mergeable: async (pr) => {
+      const checks = await request('GET', `${path}/pullrequests/${pr.number}/mergeability/checks`);
+      const reason = (checks?.values ?? []).find((c) => c.type === 'git_mergeability_check')?.reason;
+      return reason === 'conflicts' ? false : reason === 'clean' ? true : null;
+    },
+    // The build statuses of the PR's head commit.
+    checks: async (pr) => {
+      const sha = (await request('GET', `${path}/pullrequests/${pr.number}`))?.source?.commit?.hash;
+      if (!sha) return [];
+      return (await pages(`${path}/commit/${enc(sha)}/statuses?pagelen=100`)).map((s) => ({ name: s.name || s.key, url: s.url, outcome: BITBUCKET_BUILD[s.state] ?? 'pending' }));
+    },
     comments: async (n) =>
       (await pages(`${path}/pullrequests/${n}/comments?pagelen=50`))
         .filter((c) => !c.deleted)
-        .map((c) => ({ author: c.user?.display_name ?? c.user?.nickname, path: c.inline?.path, line: c.inline?.to ?? c.inline?.from, body: c.content?.raw })),
+        .map((c) => ({ id: c.id, author: c.user?.display_name ?? c.user?.nickname, path: c.inline?.path, line: c.inline?.to ?? c.inline?.from, body: c.content?.raw, resolved: Boolean(c.resolution) })),
   };
 }
 
@@ -571,7 +782,8 @@ function bitbucketDataCenter(repo) {
   const request = restClient(repo.web, new URL(repo.web).origin, { bearerRetry: true });
   const path = `${repo.web}/rest/api/1.0/projects/${enc(repo.project)}/repos/${enc(repo.repo)}`;
   const ref = (branch) => ({ id: `refs/heads/${branch}`, repository: { slug: repo.repo, project: { key: repo.project } } });
-  const norm = (p) => ({ url: p.links?.self?.[0]?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id) });
+  // The mergeability comes from a second call, the merge check of an open pull request. See mergeable below.
+  const norm = (p) => ({ url: p.links?.self?.[0]?.href, state: { OPEN: 'OPEN', MERGED: 'MERGED' }[p.state] ?? 'CLOSED', number: Number(p.id), mergeable: null });
   const pages = async (url) => {
     const out = [];
     let start = 0;
@@ -592,25 +804,44 @@ function bitbucketDataCenter(repo) {
     },
     byBranch: async (branch) =>
       (await pages(`${path}/pull-requests?at=${enc(`refs/heads/${branch}`)}&direction=OUTGOING&state=ALL`)).filter((p) => p.fromRef?.id === `refs/heads/${branch}`).map(norm),
+    mergeable: async (pr) => {
+      const m = await request('GET', `${path}/pull-requests/${pr.number}/merge`);
+      if (!m) return null;
+      if (m.conflicted === true || m.outcome === 'CONFLICTED') return false;
+      return m.outcome === 'CLEAN' ? true : null;
+    },
+    // The build statuses of the PR's latest source commit. The build-status API is the one that lists every status of a
+    // commit: the newer .../commits/{id}/builds returns one status for a given key.
+    checks: async (pr) => {
+      const sha = (await request('GET', `${path}/pull-requests/${pr.number}`))?.fromRef?.latestCommit;
+      if (!sha) return [];
+      return (await pages(`${repo.web}/rest/build-status/latest/commits/${enc(sha)}`)).map((s) => ({ name: s.name || s.key, url: s.url, outcome: BITBUCKET_BUILD[s.state] ?? 'pending' }));
+    },
     comments: async (n) => {
       const seen = new Set();
       const out = [];
-      const walk = (c, anchor) => {
+      const walk = (c, anchor, threadResolved) => {
         if (!c || seen.has(c.id)) return;
         seen.add(c.id);
-        out.push({ author: c.author?.displayName ?? c.author?.name, path: anchor?.path, line: anchor?.line, body: c.text });
-        for (const reply of c.comments ?? []) walk(reply, anchor);
+        const resolved = threadResolved || c.threadResolved === true || c.state === 'RESOLVED';
+        out.push({ id: c.id, author: c.author?.displayName ?? c.author?.name, path: anchor?.path, line: anchor?.line, body: c.text, resolved });
+        for (const reply of c.comments ?? []) walk(reply, anchor, resolved);
       };
-      for (const a of await pages(`${path}/pull-requests/${n}/activities`)) if (a.action === 'COMMENTED') walk(a.comment, a.commentAnchor);
+      for (const a of await pages(`${path}/pull-requests/${n}/activities`)) if (a.action === 'COMMENTED') walk(a.comment, a.commentAnchor, false);
       return out;
     },
   };
 }
 
+const GITEA_STATUS = { success: 'pass', warning: 'pass', skipped: 'skip', pending: 'pending', error: 'fail', failure: 'fail' };
+
 function gitea(repo) {
   const request = restClient(repo.web, new URL(repo.web).origin);
   const path = `${repo.web}/api/v1/repos/${enc(repo.owner)}/${enc(repo.repo)}`;
-  const norm = (p) => ({ url: p.html_url, state: p.merged ? 'MERGED' : p.state === 'open' ? 'OPEN' : 'CLOSED', number: Number(p.number) });
+  const norm = (p) => {
+    const state = p.merged ? 'MERGED' : p.state === 'open' ? 'OPEN' : 'CLOSED';
+    return { url: p.html_url, state, number: Number(p.number), mergeable: state === 'OPEN' && typeof p.mergeable === 'boolean' ? p.mergeable : null };
+  };
   // The server caps the page size, so only an empty page ends the list.
   const pages = async (url) => {
     const out = [];
@@ -628,16 +859,23 @@ function gitea(repo) {
       return p && norm(p);
     },
     byBranch: async (branch) => (await pages(`${path}/pulls?state=all`)).filter((p) => p.head?.ref === branch).map(norm),
+    // The combined status of the PR's head commit: the latest status per context.
+    checks: async (pr) => {
+      const sha = (await request('GET', `${path}/pulls/${pr.number}`))?.head?.sha;
+      if (!sha) return [];
+      const combined = await request('GET', `${path}/commits/${enc(sha)}/status`);
+      return (combined?.statuses ?? []).map((s) => ({ name: s.context, url: s.target_url, outcome: GITEA_STATUS[s.status ?? s.state] ?? 'pending' }));
+    },
     comments: async (n) => {
       const out = [];
       for (const review of await pages(`${path}/pulls/${n}/reviews`)) {
-        out.push({ author: review.user?.login, body: review.body });
+        out.push({ id: `review-${review.id}`, author: review.user?.login, body: review.body, resolved: false });
         for (const c of (await request('GET', `${path}/pulls/${n}/reviews/${review.id}/comments`)) ?? []) {
-          out.push({ author: c.user?.login, path: c.path, line: c.position || c.original_position, body: c.body });
+          out.push({ id: c.id, author: c.user?.login, path: c.path, line: c.position || c.original_position, body: c.body, resolved: Boolean(c.resolver) });
         }
       }
       for (const c of (await request('GET', `${path}/issues/${n}/comments`)) ?? []) {
-        out.push({ author: c.user?.login, body: c.body });
+        out.push({ id: c.id, author: c.user?.login, body: c.body, resolved: false });
       }
       return out;
     },
@@ -653,6 +891,13 @@ async function findPr(host, repo, arg) {
   const t = target(arg, repo);
   if (t.number) return host.get(t.number);
   return pick(await host.byBranch(t.branch));
+}
+
+// findPr plus the mergeability of an open PR on hosts that report it in a second call.
+async function viewPr(host, repo, arg) {
+  const found = await findPr(host, repo, arg);
+  if (found?.state === 'OPEN' && host.mergeable) found.mergeable = await host.mergeable(found);
+  return found;
 }
 
 function prOptions(args) {
@@ -694,20 +939,22 @@ function printComments(comments) {
 }
 
 async function pr([verb, ...args]) {
-  const usage = 'usage: factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file> | pr view <branch or URL> | pr comments <branch or URL> | pr repo';
+  const usage =
+    'usage: factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file> | pr view <branch or URL> | pr checks <branch or URL> | pr comments <branch or URL> | pr repo';
   try {
     if (verb === 'create') return await prCreate(args);
     if (verb === 'repo' && !args.length) return console.log(JSON.stringify(hostRepo(), null, 2));
-    if ((verb === 'view' || verb === 'comments') && args.length === 1 && args[0]) {
+    if (['view', 'checks', 'comments'].includes(verb) && args.length === 1 && args[0]) {
       const repo = hostRepo();
       const host = adapter(repo);
-      const found = await findPr(host, repo, args[0]);
+      const found = verb === 'view' ? await viewPr(host, repo, args[0]) : await findPr(host, repo, args[0]);
       if (!found) {
-        if (verb === 'comments') console.error(`factory/run.sh pr: no pull request for ${args[0]}.`);
+        if (verb !== 'view') console.error(`factory/run.sh pr: no pull request for ${args[0]}.`);
         process.exitCode = 1;
         return;
       }
-      if (verb === 'view') return console.log(JSON.stringify(found));
+      if (verb === 'view') return console.log(JSON.stringify({ url: found.url, state: found.state, number: found.number, mergeable: found.mergeable ?? null }));
+      if (verb === 'checks') return console.log(JSON.stringify(checkState(await host.checks(found))));
       return printComments(await host.comments(found.number));
     }
     console.error(usage);
@@ -720,48 +967,150 @@ async function pr([verb, ...args]) {
   }
 }
 
-// The merge check reads the state through the same adapter. A failed check counts as not merged.
-async function prState(url, host, repo) {
+// B8 step 5: detect merged PRs, then mark every other open PR stale. A host failure throws HostError after the
+// merges found so far have been recorded and their stale marks set: a failed lookup never counts as "not merged".
+async function syncMerges() {
+  const merged = [];
+  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && isUrl(t.pr));
+  if (!waiting.length) return merged;
+  const repo = hostRepo();
+  const host = adapter(repo);
+  let failure = null;
+  for (const t of waiting) {
+    let found;
+    try {
+      found = await findPr(host, repo, t.pr);
+    } catch (error) {
+      if (!(error instanceof HostError)) throw error;
+      failure = error;
+      break;
+    }
+    if (found?.state === 'MERGED') {
+      update(t, { status: 'merged' });
+      merged.push(t.id);
+      event('merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: t.pr, message: `${t.id} is merged` });
+    }
+  }
+  if (merged.length) {
+    git(['fetch', 'origin', '--quiet']);
+    for (const t of tickets()) {
+      if (!t.archived && t.status === 'pr-open' && isUrl(t.pr)) {
+        // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
+        const extra = Number(config.stale_rework_usd ?? 1.5);
+        const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
+        update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
+        event('stale', { ticket: t.id, status: 'stale', detail: `after ${merged.join(', ')} merged`, message: `${t.id} is stale after ${merged.join(', ')} merged` });
+      }
+    }
+  }
+  if (failure) throw failure;
+  return merged;
+}
+
+// The merge check of sequential, parallel and status. A host failure skips it with the reason in the log.
+async function mergeCheck() {
   try {
-    return (await findPr(host, repo, url))?.state.toLowerCase() ?? '';
-  } catch {
-    return '';
+    return await syncMerges();
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    event('host-failure', { detail: error.message, message: `merge check skipped: ${error.message}` });
+    return [];
   }
 }
 
-// B8 step 5: detect merged PRs, then mark every other open PR stale.
-async function syncMerges() {
-  const merged = [];
-  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && /^https?:\/\//.test(t.pr || ''));
-  if (!waiting.length) return merged;
-  let repo;
-  let host;
-  try {
-    repo = hostRepo();
-    host = adapter(repo);
-  } catch (error) {
-    say(`merge check skipped: ${error.message}`);
-    return merged;
+// ---------- PR feedback: failing checks, unresolved review comments and conflicts go back to the ticket ----------
+
+const fingerprint = (key) => createHash('sha256').update(key).digest('hex').slice(0, 12);
+// The ci field from a check state. NONE must hold for two ticks before it counts as "no CI", because a host can take a
+// moment to register the checks of a new push. watch-state.json keeps the tickets whose checks were NONE last tick.
+function ciOf(ticket, state) {
+  const seen = new Set(loadState().no_checks ?? []);
+  const keep = (next) => {
+    if (next.has(ticket.id) !== seen.has(ticket.id)) saveState({ no_checks: [...next] });
+  };
+  if (state !== 'NONE') {
+    const next = new Set(seen);
+    next.delete(ticket.id);
+    keep(next);
+    return { PENDING: 'pending', SUCCESS: 'green', FAILURE: 'red' }[state] ?? 'pending';
   }
-  for (const t of waiting) {
-    if ((await prState(t.pr, host, repo)) === 'merged') {
-      update(t, { status: 'merged' });
-      merged.push(t.id);
-      say(`${t.id} is merged`);
+  if (ticket.ci === 'none' || seen.has(ticket.id)) return 'none';
+  keep(new Set([...seen, ticket.id]));
+  return 'pending';
+}
+
+// True when the ticket branch lacks commits of the base, so a conflict the host reports can be real. A branch that
+// already contains the base has nothing to rebase, whatever the host says while it recomputes mergeability.
+function behindBase(ticket) {
+  const branch = `refs/heads/factory/${ticket.id}`;
+  if (!git(['rev-parse', '--verify', '--quiet', branch]).ok) return false;
+  return !git(['merge-base', '--is-ancestor', baseRef(), branch]).ok;
+}
+
+function commentLine(c) {
+  const where = c.path ? ` ${c.path}${c.line ? `:${c.line}` : ''}` : '';
+  const [first, ...rest] = String(c.body).trim().split('\n');
+  return [`- Comment [${c.author || 'unknown'}]${where}: ${first}`, ...rest.map((line) => `  ${line}`)].join('\n');
+}
+
+const feedbackRounds = (text) => (text.match(/^### Feedback round \d+/gm) ?? []).length;
+
+// One pr-open ticket: reads its checks, comments and mergeability, writes a new feedback round when something new
+// arrived, and otherwise keeps the ci field current and sends pr-ready once the checks are green.
+async function ticketFeedback(t, host, repo) {
+  const pr = await viewPr(host, repo, t.pr);
+  if (!pr || pr.state !== 'OPEN') return;
+  const checks = checkState(await host.checks(pr));
+  const comments = (await host.comments(pr.number)).filter((c) => !c.resolved && String(c.body ?? '').trim());
+  const conflict = pr.mergeable === false && behindBase(t);
+  const ci = ciOf(t, checks.state);
+  const items = [];
+  if (checks.state === 'FAILURE') {
+    for (const f of checks.failed) items.push({ kind: 'check', key: `check ${f.name} ${f.url}`, line: `- CI: ${f.name} failed. Log: ${f.url || 'no link'}` });
+  }
+  for (const c of comments) items.push({ kind: 'comment', key: `comment ${c.id ?? ''} ${c.author ?? ''} ${c.path ?? ''} ${c.body}`, line: commentLine(c) });
+  if (conflict) {
+    const base = git(['rev-parse', baseRef()]).out;
+    items.push({ kind: 'conflict', key: `conflict ${base}`, line: `- Conflict: the host reports a merge conflict with ${baseBranch()}. run.sh rebases factory/${t.id} onto ${baseRef()} before the session.` });
+  }
+  const seen = new Set(list(t.feedback_fp));
+  const fresh = items.map((i) => ({ ...i, fp: fingerprint(i.key) })).filter((i) => !seen.has(i.fp));
+  if (!fresh.length) {
+    if (ci !== t.ci) update(t, { ci });
+    if (['green', 'none'].includes(ci) && !['green', 'none'].includes(t.ci) && pr.mergeable !== false) {
+      event('pr-ready', { ticket: t.id, status: 'pr-open', cost_usd: t.cost_usd, detail: `checks ${ci}: ${t.pr}` });
+      notify('pr-ready', { id: t.id, status: 'pr-open', url: t.pr });
     }
+    return;
   }
-  if (!merged.length) return merged;
-  git(['fetch', 'origin', '--quiet']);
+  if (capReached()) return;
+  const round = feedbackRounds(t.text) + 1;
+  const loops = (Number(t.loop_count) || 0) + 1;
+  const count = (kind) => fresh.filter((i) => i.kind === kind).length;
+  const summary = [`${count('check')} failed checks`, `${count('comment')} comments`, ...(count('conflict') ? ['a conflict'] : [])].join(', ');
+  const next = conflict ? 'stale' : 'ready';
+  const block = `### Feedback round ${round}, ${stamp()}\n${fresh.map((i) => i.line).join('\n')}`;
+  const fields = { ci, loop_count: loops, feedback_fp: [...seen, ...fresh.map((i) => i.fp)] };
+  update(t, loops < GATE_ROUNDS ? { ...fields, status: next } : fields, {
+    feedback: block,
+    workLog: `- run.sh ${stamp()}: PR feedback round ${round}: ${summary}. loop_count ${loops}.${loops < GATE_ROUNDS ? ` Status ${next}.` : ''}`,
+  });
+  event('pr-feedback', { ticket: t.id, status: loops < GATE_ROUNDS ? next : 'needs-human', cost_usd: t.cost_usd, detail: `round ${round}: ${summary}` });
+  if (loops >= GATE_ROUNDS) {
+    needsHuman(parseTicket(t.file), {
+      question: `PR feedback round ${round} on ${t.pr} (${summary}) is failed round ${loops}, and the limit is ${GATE_ROUNDS}. Should the factory keep working on this PR?`,
+      recommended: `Read the round under "PR feedback", fix the cause or answer the reviewers on the PR yourself, then set loop_count to 0 and status to ready.`,
+      options: 'Close the PR and set the ticket done, or split the remaining work into a new ticket.',
+    });
+  }
+}
+
+// Every pr-open ticket with a PR on the host. A host failure throws HostError and ends the round for this tick.
+async function prFeedback(host, repo) {
   for (const t of tickets()) {
-    if (!t.archived && t.status === 'pr-open' && /^https?:\/\//.test(t.pr || '')) {
-      // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
-      const extra = Number(config.stale_rework_usd ?? 1.5);
-      const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
-      update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
-      say(`${t.id} is stale after ${merged.join(', ')} merged`);
-    }
+    if (t.archived || t.status !== 'pr-open' || !isUrl(t.pr)) continue;
+    await ticketFeedback(t, host, repo);
   }
-  return merged;
 }
 
 const fillSlot = (text, slot, port) => String(text).replaceAll('{slot}', slot).replaceAll('{port}', port);
@@ -776,7 +1125,15 @@ function prepare(ticket, slot, local) {
     mkdirSync(WORKTREES, { recursive: true });
     const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
     const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
-    if (!r.ok) return needsHuman(ticket, `worktree set-up failed: ${tail(r, 5)}`), null;
+    if (!r.ok) {
+      needsHuman(ticket, {
+        question: `git could not create the worktree ${dir} for ${branch}. What blocks it?`,
+        recommended: `Read the git error below, remove a leftover folder or branch lock, then set status to ready.`,
+        options: `Run factory/run.sh cleanup when an old ticket holds the folder, or delete the branch ${branch} when it should start fresh.`,
+        details: tail(r, 5),
+      });
+      return null;
+    }
   }
   if (!fresh && ticket.status === 'stale' && !rebaseStale(ticket, dir)) return null;
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
@@ -784,11 +1141,27 @@ function prepare(ticket, slot, local) {
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (fresh && config.commands?.install) {
     const r = shell(config.commands.install, dir);
-    if (!r.ok) return needsHuman(ticket, `install failed in ${dir}:\n${tail(r)}`), null;
+    if (!r.ok) {
+      needsHuman(ticket, {
+        question: `The install command failed in the fresh worktree ${dir}. Is the dependency setup broken on the base branch or on this machine?`,
+        recommended: `Run \`${config.commands.install}\` in ${dir}, fix the cause, then set status to ready.`,
+        options: 'Fix commands.install in factory/config.json, or delete the worktree so the next start installs from scratch.',
+        details: tail(r),
+      });
+      return null;
+    }
   }
   if (fresh && config.slot_setup_command) {
     const r = shell(fillSlot(config.slot_setup_command, slot, port), dir);
-    if (!r.ok) return needsHuman(ticket, `slot set-up failed for slot ${slot}:\n${tail(r)}`), null;
+    if (!r.ok) {
+      needsHuman(ticket, {
+        question: `slot_setup_command failed for slot ${slot}. Is the slot's database or service available?`,
+        recommended: 'Run the command by hand in the worktree, fix the cause, then set status to ready.',
+        options: 'Fix slot_setup_command in factory/config.json, or lower slots.count when this machine cannot host that many slots.',
+        details: tail(r),
+      });
+      return null;
+    }
   }
   if (config.codegraph) {
     const command = fresh ? config.codegraph_index_command : config.codegraph_update_command;
@@ -796,7 +1169,15 @@ function prepare(ticket, slot, local) {
   }
   if (fresh && config.commands?.test) {
     const r = shell(config.commands.test, dir);
-    if (!r.ok) return needsHuman(ticket, `red baseline: the test command fails on a fresh worktree of ${baseRef()}.\n${tail(r)}`), null;
+    if (!r.ok) {
+      needsHuman(ticket, {
+        question: `red baseline: the test command fails on a fresh worktree of ${baseRef()}, before any ticket change. Who fixes the base branch?`,
+        recommended: `Fix the failing tests on ${baseBranch()}, delete the worktree ${dir}, then set status to ready.`,
+        options: 'Write a bug ticket for the failure and make this ticket depend on it, or fix commands.test in factory/config.json when the command itself is wrong.',
+        details: tail(r),
+      });
+      return null;
+    }
   }
   update(ticket, { branch, worktree: dir, port, database: `slot-${slot}`, local_mode: local });
   return dir;
@@ -818,18 +1199,28 @@ function rebaseStale(ticket, dir) {
     return true;
   }
   git(['rebase', '--abort'], dir);
-  needsHuman(ticket, `the rebase of a stale ticket onto ${ref} failed in ${dir}:\n${tail(r, 5)}`);
+  needsHuman(ticket, {
+    question: `The rebase of the stale branch factory/${ticket.id} onto ${ref} failed without a conflict. What state is the worktree ${dir} in?`,
+    recommended: `Read the git error below, rebase the branch by hand in ${dir}, then set status to stale.`,
+    options: 'Close the PR and set status to ready to rebuild the ticket from the base, or set it done when the change is no longer needed.',
+    details: tail(r, 5),
+  });
   return false;
 }
 
 const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 
-// Permission rules and the Bash sandbox that apply only to this ticket session. B4 and plan item 1.
+// Commands only a person runs. Project rules that allow them stay out of every session.
+const PERSON_ONLY = /run\.sh (watch|retro)\b/;
+
+// Permission rules and the Bash sandbox that apply only to this session. B4 and plan item 1.
+// A retro session (retroOf set) gets the same rules plus the "retro" block: its worktree may hold memory and archive writes.
 // Returns the settings file and whether the session runs sandboxed.
-function sessionSettings(ticket, dir, local) {
+function sessionSettings(ticket, dir, local, retroOf = null) {
   const template = JSON.parse(readFileSync(join(F, 'session-settings.json'), 'utf8'));
   const temp = realPath(tmpdir());
-  const fill = (rule) => rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{TMPDIR}}', temp);
+  const fill = (rule) =>
+    rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{RETRO_TICKET}}', retroOf ?? '').replaceAll('{{TMPDIR}}', temp);
   const fillAll = (value) => {
     if (typeof value === 'string') return fill(value);
     if (Array.isArray(value)) return value.map(fillAll);
@@ -837,10 +1228,15 @@ function sessionSettings(ticket, dir, local) {
     return value;
   };
   const allow = template.permissions.allow.map(fill);
+  if (retroOf) allow.push(...(template.retro?.allow ?? []).map(fill));
   if (process.env.FACTORY_PLUGIN_DIR) allow.push(`Read(/${resolve(process.env.FACTORY_PLUGIN_DIR)}/**)`);
   const deny = [];
+  const worktreeWrites = new Set(retroOf ? template.retro?.worktree_writes ?? [] : []);
   for (const rule of template.permissions.deny) {
-    for (const root of new Set([dir, HOME])) deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
+    for (const root of new Set([dir, HOME])) {
+      if (root === dir && worktreeWrites.has(rule)) continue;
+      deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
+    }
   }
   if (local) deny.push(...(template.local_mode?.deny ?? []).map(fill));
   // Headless sessions ignore a project's allow rules until someone accepts the folder's trust prompt.
@@ -848,7 +1244,7 @@ function sessionSettings(ticket, dir, local) {
   const projectFile = join(dir, '.claude', 'settings.json');
   if (existsSync(projectFile)) {
     const project = JSON.parse(readFileSync(projectFile, 'utf8')).permissions ?? {};
-    allow.push(...(project.allow ?? []));
+    allow.push(...(project.allow ?? []).filter((rule) => !PERSON_ONLY.test(rule)));
     deny.push(...(project.deny ?? []));
   }
   // The sandbox limits what Bash commands and the scripts they start can write and reach, which permission
@@ -874,15 +1270,176 @@ function sessionSettings(ticket, dir, local) {
 }
 
 const active = new Map();
+// watch starts sessions in their own process group, so a Ctrl-C in its terminal reaches only run.sh, which then waits for them.
+let detachSessions = false;
 
-// B8 step 3: one headless session per ticket.
-function launch(ticket, dir, local) {
+// ---------- Process identity, session records, the watcher state and the daily spending cap ----------
+
+function processExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// The start time of a process as ps prints it, or null. Together with the pid it names one process: when the system
+// gives a dead process's pid to another process, the start time differs.
+function startTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
+  const out = (r.stdout ?? '').trim().replace(/\s+/g, ' ');
+  return r.status === 0 && out ? out : null;
+}
+
+let myIdentity = null;
+const me = () => (myIdentity ??= { pid: process.pid, start: startTime(process.pid) });
+
+// True when the process { pid, start } runs. Without a start time, as in a lock an older run.sh wrote, the pid decides.
+function isRunning(identity) {
+  const pid = Number(identity?.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || !processExists(pid)) return false;
+  if (!identity.start) return true;
+  const now = startTime(pid);
+  return now === null || now === identity.start;
+}
+
+// factory/.sessions/<id>.json: one record per session that run.sh started, removed after run.sh handled its end.
+// { id, kind, ticket, session_id, pid, start, log, offset, started_at, status_before, pr_before, slot, limit,
+//   limited_by_day, owner }. owner is the run.sh that follows the session.
+const SESSION_NAME = /^(retro-)?T-\d+\.json$/;
+const sessionFile = (id) => join(SESSIONS, `${id}.json`);
+
+function writeSession(record) {
+  mkdirSync(SESSIONS, { recursive: true });
+  writeAtomic(sessionFile(record.id), `${JSON.stringify(record, null, 2)}\n`);
+}
+
+function readJsonFile(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function sessionRecords() {
+  if (!existsSync(SESSIONS)) return [];
+  return readdirSync(SESSIONS)
+    .filter((name) => SESSION_NAME.test(name))
+    .map((name) => readJsonFile(join(SESSIONS, name)))
+    .filter((record) => record?.id);
+}
+
+const removeSession = (id) => rmSync(sessionFile(id), { force: true });
+
+// The watcher's state for `run.sh status`: last tick, host failures, the day of the last cap notification.
+const loadState = () => readJsonFile(STATE_FILE) ?? {};
+function saveState(patch) {
+  mkdirSync(SESSIONS, { recursive: true });
+  writeAtomic(STATE_FILE, `${JSON.stringify({ ...loadState(), ...patch }, null, 2)}\n`);
+}
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+// daily_budget_usd in factory/config.json, default 25. 0 or less turns the cap off.
+function dailyCap() {
+  const cap = Number(config.daily_budget_usd ?? 25);
+  return cap > 0 ? cap : Infinity;
+}
+
+// Today's spend, the UTC day, from factory/usage.csv: the cost of every run whose last activity is today.
+function spentToday() {
+  const day = today();
+  return readCsv(join(F, 'usage.csv'))
+    .filter((r) => String(r.finished || r.started || '').slice(0, 10) === day)
+    .reduce((sum, r) => sum + (Number(r.cost_usd) || 0), 0);
+}
+
+// True when today's spend is at or over the cap. Nothing starts then: no ticket, retro or feedback round.
+// It logs the stop and notifies once per UTC day.
+function capReached() {
+  const cap = dailyCap();
+  if (!Number.isFinite(cap)) return false;
+  const spent = spentToday();
+  // A session that stopped at the day's limit ends the day too, so no run of ever smaller sessions follows it.
+  if (spent < cap && loadState().cap_hit !== today()) {
+    note('cap', '');
+    return false;
+  }
+  const day = today();
+  const why = spent >= cap ? `today's spend ${spent.toFixed(2)} USD is at or over daily_budget_usd ${cap.toFixed(2)} USD` : `a session stopped at the day's limit, with ${spent.toFixed(2)} of ${cap.toFixed(2)} USD counted in usage.csv`;
+  const detail = `${why}. No ticket, retro or feedback round starts before 00:00 UTC`;
+  note('cap', `daily spending cap reached: ${detail}`);
+  if (loadState().cap_notified !== day) {
+    saveState({ cap_notified: day });
+    event('budget-cap', { cost_usd: spent, detail, message: '' });
+    const reason = attention({
+      question: `The factory spent ${spent.toFixed(2)} USD today (UTC), at or over daily_budget_usd ${cap.toFixed(2)} USD. Should it spend more today?`,
+      recommended: 'Let it wait. Work starts again after 00:00 UTC.',
+      options: 'Raise daily_budget_usd in factory/config.json. The watcher reads it on its next tick.',
+    });
+    notify('budget-cap', { reason: reason.line });
+  }
+  return true;
+}
+
+// A session's --max-budget-usd: the smaller of what the ticket or retro has left and what the day has left.
+// byDay says the day's cap is the smaller one, so a stop at the limit is the daily cap and not the ticket budget.
+function sessionLimit(left) {
+  const day = dailyCap() - spentToday();
+  const limit = Math.min(left, day);
+  return { limit: Number.isFinite(limit) ? Math.max(limit, 0.01) : 0, byDay: day < left };
+}
+
+// The documented Claude Code OpenTelemetry variables for one session, from the telemetry block of config.json, or
+// nothing when telemetry is off. Auth headers come only from the environment variable telemetry.headers_env names.
+function telemetryEnv(id, kind, line) {
+  const t = config.telemetry;
+  if (!t || t.enabled !== true) return {};
+  for (const key of Object.keys(t).filter((k) => /header/i.test(k) && k !== 'headers_env')) {
+    note(`telemetry-${key}`, `telemetry.${key} in factory/config.json is ignored: config.json is committed. Put the headers in an environment variable and name it in telemetry.headers_env`);
+  }
+  if (!t.otlp_endpoint) {
+    note('telemetry', 'telemetry.enabled is true but telemetry.otlp_endpoint is empty: sessions run without telemetry');
+    return {};
+  }
+  // OTEL_RESOURCE_ATTRIBUTES takes key=value pairs separated by commas. Values are percent-encoded.
+  const value = (v) => encodeURIComponent(String(v || 'unknown'));
+  const attributes = `factory.project=${value(basename(HOME))},factory.ticket=${value(id)},factory.line=${value(line)},factory.kind=${kind}`;
+  const env = {
+    CLAUDE_CODE_ENABLE_TELEMETRY: '1',
+    OTEL_METRICS_EXPORTER: t.metrics === false ? 'none' : 'otlp',
+    OTEL_LOGS_EXPORTER: t.logs === false ? 'none' : 'otlp',
+    OTEL_EXPORTER_OTLP_PROTOCOL: String(t.protocol || 'grpc'),
+    OTEL_EXPORTER_OTLP_ENDPOINT: String(t.otlp_endpoint),
+    OTEL_RESOURCE_ATTRIBUTES: [process.env.OTEL_RESOURCE_ATTRIBUTES, attributes].filter(Boolean).join(','),
+  };
+  if (t.metrics !== false && t.metrics_temporality) env.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = String(t.metrics_temporality);
+  if (t.traces === true) {
+    env.CLAUDE_CODE_ENHANCED_TELEMETRY_BETA = '1';
+    env.OTEL_TRACES_EXPORTER = 'otlp';
+  }
+  if (t.log_tool_details === true) env.OTEL_LOG_TOOL_DETAILS = '1';
+  if (t.headers_env) {
+    const headers = process.env[t.headers_env];
+    if (headers) env.OTEL_EXPORTER_OTLP_HEADERS = headers;
+    else note('telemetry-headers', `telemetry.headers_env names ${t.headers_env}, which is not set: sessions export without auth headers`);
+  }
+  return env;
+}
+
+// B8 step 3: one headless session per ticket. A retro session (retroOf set) runs /factory:retro for that ticket
+// with FACTORY_TICKET=retro-<id>, FACTORY_RETRO=1 and the budget retro_budget_usd. It writes the session record.
+function launch(ticket, dir, local, { retroOf = null, slot = null } = {}) {
   const sessionId = randomUUID();
-  const budget = Number(ticket.budget_usd) || 0;
-  const remaining = Math.max(budget - (Number(ticket.cost_usd) || 0), 0.05);
-  const settings = sessionSettings(ticket, dir, local);
+  const budget = retroOf ? Number(config.retro_budget_usd ?? 1) || 0 : Number(ticket.budget_usd) || 0;
+  const left = budget <= 0 ? Infinity : retroOf ? budget : Math.max(budget - (Number(ticket.cost_usd) || 0), 0.05);
+  const { limit, byDay } = sessionLimit(left);
+  const settings = sessionSettings(ticket, dir, local, retroOf);
   const args = [
-    '-p', `/factory:ticket ${ticket.id}`,
+    '-p', retroOf ? `/factory:retro ${retroOf}` : `/factory:ticket ${ticket.id}`,
     '--output-format', 'stream-json', '--verbose',
     '--setting-sources', 'project,local',
     '--settings', settings.file,
@@ -894,10 +1451,13 @@ function launch(ticket, dir, local) {
     '--model', config.main_model || 'claude-sonnet-5-5',
   ];
   if (config.codegraph && existsSync(join(dir, '.mcp.json'))) args.push('--mcp-config', join(dir, '.mcp.json'));
-  if (budget > 0) args.push('--max-budget-usd', remaining.toFixed(2));
+  if (limit > 0) args.push('--max-budget-usd', limit.toFixed(2));
   if (process.env.FACTORY_PLUGIN_DIR) args.push('--plugin-dir', process.env.FACTORY_PLUGIN_DIR);
+  const kind = retroOf ? 'retro' : 'ticket';
+  const line = retroOf ? tickets().find((t) => t.id === retroOf)?.line : ticket.line;
   const env = {
     ...process.env,
+    ...telemetryEnv(retroOf ?? ticket.id, kind, line),
     FACTORY_TICKET: ticket.id,
     FACTORY_HOME: HOME,
     FACTORY_SESSION_ID: sessionId,
@@ -905,6 +1465,7 @@ function launch(ticket, dir, local) {
     FACTORY_BASE_BRANCH: baseBranch(),
     FACTORY_BASE_REF: baseRef(),
     FACTORY_LOCAL: local ? '1' : '0',
+    FACTORY_RETRO: retroOf ? '1' : '0',
     GIT_EDITOR: 'true',
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
@@ -913,31 +1474,70 @@ function launch(ticket, dir, local) {
   const logFile = join(LOGS, `${ticket.id}.log`);
   const offset = existsSync(logFile) ? statSync(logFile).size : 0;
   const fd = openSync(logFile, 'a');
-  const child = spawn(CLAUDE, args, { cwd: dir, env, stdio: ['ignore', fd, fd] });
+  const child = spawn(CLAUDE, args, { cwd: dir, env, stdio: ['ignore', fd, fd], detached: detachSessions });
   closeSync(fd);
-  const run = { child, sessionId, logFile, offset, started: Date.now(), paused: false, budget: budget > 0 ? remaining : 0 };
-  run.done = new Promise((done) => child.on('exit', (code) => done(code ?? 1)));
+  const record = {
+    id: ticket.id,
+    kind,
+    ticket: retroOf ?? ticket.id,
+    session_id: sessionId,
+    pid: child.pid ?? 0,
+    start: startTime(child.pid),
+    log: logFile,
+    offset,
+    started_at: stamp(),
+    status_before: ticket.status ?? '',
+    pr_before: ticket.pr ?? '',
+    slot,
+    limit,
+    limited_by_day: byDay,
+    owner: me(),
+  };
+  writeSession(record);
+  const cap = limit > 0 ? `, at most ${limit.toFixed(2)} USD${byDay ? ' (daily cap)' : ''}` : '';
+  event(retroOf ? 'retro-start' : 'session-start', { ticket: ticket.id, status: ticket.status ?? '', detail: `pid ${record.pid}, session ${sessionId}${cap}`, message: '' });
+  const run = { child, record, started: Date.now(), paused: false };
+  run.done = new Promise((done) => {
+    child.on('exit', (code) => done(code ?? 1));
+    child.on('error', () => done(127));
+  });
   return run;
 }
 
-// Keeps the documented session totals next to usage.csv, for the report cross-check.
-function saveResult(ticket, run) {
-  const text = readFileSync(run.logFile, 'utf8').slice(run.offset);
-  const result = text
+// The session's part of its log, from the offset where it started.
+function sessionLog(record) {
+  try {
+    return readFileSync(record.log).subarray(Number(record.offset) || 0).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+function jsonLines(text) {
+  return text
     .split('\n')
-    .reverse()
+    .filter((line) => line.trim())
     .map((line) => {
       try {
         return JSON.parse(line);
       } catch {
         return null;
       }
-    })
-    .find((event) => event?.type === 'result');
+    });
+}
+
+// True when the session's log ends with the result line that claude -p writes last.
+const endsWithResult = (record) => jsonLines(sessionLog(record)).at(-1)?.type === 'result';
+
+// Keeps the documented session totals next to usage.csv, for the report cross-check.
+function saveResult(record) {
+  const result = jsonLines(sessionLog(record))
+    .reverse()
+    .find((entry) => entry?.type === 'result');
   if (!result) return null;
   const summary = {
-    ticket_id: ticket.id,
-    session_id: result.session_id ?? run.sessionId,
+    ticket_id: record.id,
+    session_id: result.session_id ?? record.session_id,
     subtype: result.subtype,
     is_error: result.is_error,
     total_cost_usd: result.total_cost_usd,
@@ -945,46 +1545,97 @@ function saveResult(ticket, run) {
     num_turns: result.num_turns,
     model_usage: result.modelUsage,
   };
-  writeFileSync(join(LOGS, `${ticket.id}.results.jsonl`), JSON.stringify(summary) + '\n', { flag: 'a' });
+  writeFileSync(join(LOGS, `${record.id}.results.jsonl`), JSON.stringify(summary) + '\n', { flag: 'a' });
   return summary;
 }
 
+const budgetReason = (detail) => ({
+  question: `budget reached: ${detail}. Should the ticket get more budget?`,
+  recommended: 'Raise budget_usd in the ticket, then set status to ready. The next session resumes from the first unfinished step.',
+  options: 'Split the remaining work into a new ticket, or close the PR and set the ticket done.',
+});
+
+const gateReason = (t, restart = false) => ({
+  question: `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${t.loop_count}). Can the coder fix the open findings at all?`,
+  recommended: `Read the last round under "Gate results" and "PR feedback", fix the cause or narrow the acceptance criteria, then set loop_count to 0 and status to ready${restart ? ' to try again' : ''}.`,
+  options: 'Split the ticket into smaller ones, or close it.',
+});
+
 async function runTicket(ticket, slot, local) {
-  const before = ticket.status;
   const budget = Number(ticket.budget_usd) || 0;
   if (budget > 0 && (Number(ticket.cost_usd) || 0) >= budget) {
-    needsHuman(ticket, `budget reached: cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}. Raise budget_usd and set status to ready to continue.`);
+    needsHuman(ticket, budgetReason(`cost_usd ${ticket.cost_usd} is at or over budget_usd ${ticket.budget_usd}`));
     return board();
   }
   if ((Number(ticket.loop_count) || 0) >= GATE_ROUNDS) {
-    needsHuman(ticket, `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${ticket.loop_count}). Fix the cause, then set loop_count to 0 and status to ready to try again.`);
+    needsHuman(ticket, gateReason(ticket, true));
     return board();
   }
+  if (capReached()) return board();
   const dir = prepare(ticket, slot, local);
   if (!dir) return board();
   say(`${ticket.id} (${ticket.line}) starts in slot ${slot}: ${dir}`);
-  const run = launch(parseTicket(ticket.file), dir, local);
+  const run = launch(parseTicket(ticket.file), dir, local, { slot });
   active.set(ticket.id, run);
   board();
   const code = await run.done;
   active.delete(ticket.id);
-  const result = saveResult(ticket, run);
-  const after = parseTicket(ticket.file);
-  say(`${ticket.id} session ended: exit ${code}, status ${after.status}, cost ${result?.total_cost_usd ?? '?'} USD`);
-  if (!run.paused && (Number(after.loop_count) || 0) >= GATE_ROUNDS && !['needs-human', 'pr-open', ...DONE].includes(after.status)) {
-    needsHuman(after, `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${after.loop_count}).`);
-    return board();
-  }
-  if (!run.paused && (LIVE.has(after.status) || (after.status === before && ['ready', 'stale'].includes(after.status)))) {
-    const spent = Number(result?.total_cost_usd) || 0;
-    if (result?.subtype === 'error_max_budget_usd' || (run.budget && spent >= 0.9 * run.budget)) {
-      needsHuman(after, `budget reached: the session spent ${spent.toFixed(4)} USD of the ${run.budget.toFixed(2)} USD left. Raise budget_usd and set status to ready to continue.`);
-    } else {
-      const why = result?.subtype && result.subtype !== 'success' ? ` (${result.subtype})` : '';
-      needsHuman(after, `the session ended with status ${after.status} and exit code ${code}${why}. Read factory/logs/${ticket.id}.log.`);
-    }
-  }
+  endTicketSession(run.record, { code, paused: run.paused });
   board();
+}
+
+// The end of a ticket session, seen live or found later by reconcile. Removes the session record.
+function endTicketSession(record, { code = null, paused = false } = {}) {
+  try {
+    finishTicket(record, { code, result: saveResult(record), paused });
+  } finally {
+    removeSession(record.id);
+  }
+}
+
+// Notifications, the gate limit, the daily cap and a ticket left mid-line. The session or the usage hook may have set
+// needs-human, or the session opened a PR. run.sh's own needsHuman notifies itself.
+function finishTicket(record, { code, result, paused }) {
+  const file = join(TICKETS, `${record.ticket}.md`);
+  if (!existsSync(file)) return;
+  const after = parseTicket(file);
+  const cost = result?.total_cost_usd;
+  const how = `exit ${code ?? 'unknown'}${result?.subtype && result.subtype !== 'success' ? ` (${result.subtype})` : ''}`;
+  event('session-end', { ticket: after.id, status: after.status, cost_usd: cost, detail: how, message: `${after.id} session ended: ${how}, status ${after.status}, cost ${cost ?? '?'} USD` });
+  if (after.status === 'needs-human' && record.status_before !== 'needs-human') {
+    const reason = sectionLine(after.text, 'Needs human');
+    event('needs-human', { ticket: after.id, status: after.status, cost_usd: after.cost_usd, detail: reason, message: '' });
+    notify('needs-human', { id: after.id, status: after.status, reason, url: isUrl(after.pr) ? after.pr : '' });
+  } else if (after.status === 'pr-open' && isUrl(after.pr) && after.pr !== record.pr_before) {
+    event('pr-opened', { ticket: after.id, status: after.status, cost_usd: after.cost_usd, detail: after.pr, message: '' });
+    notify('pr-opened', { id: after.id, status: after.status, url: after.pr });
+  }
+  if (paused) return;
+  if ((Number(after.loop_count) || 0) >= GATE_ROUNDS && !['needs-human', 'pr-open', ...DONE].includes(after.status)) {
+    needsHuman(after, gateReason(after));
+    return;
+  }
+  const midLine = LIVE.has(after.status) || (after.status === record.status_before && ['ready', 'stale'].includes(after.status));
+  if (!midLine) return;
+  const spent = Number(cost) || 0;
+  const limit = Number(record.limit) || 0;
+  const atLimit = result?.subtype === 'error_max_budget_usd' || (limit > 0 && spent >= 0.9 * limit);
+  if (atLimit && record.limited_by_day) {
+    const back = record.status_before === 'stale' ? 'stale' : 'ready';
+    saveState({ cap_hit: today() });
+    update(after, { status: back }, { workLog: `- run.sh ${stamp()}: the session stopped at the daily spending cap after ${spent.toFixed(4)} USD. Status ${back}: the next session resumes after 00:00 UTC.` });
+    event('budget-cap', { ticket: after.id, status: back, cost_usd: spent, detail: 'the session stopped at the daily spending cap', message: `${after.id} stopped at the daily spending cap, status ${back}` });
+    return;
+  }
+  if (atLimit) {
+    needsHuman(after, budgetReason(`the session spent ${spent.toFixed(4)} USD of the ${limit.toFixed(2)} USD left`));
+    return;
+  }
+  needsHuman(after, {
+    question: `the session ended with status ${after.status} and ${how} before the ticket reached a PR. What stopped it?`,
+    recommended: `Read factory/logs/${after.id}.log, fix the cause, then set status to ready. The next session resumes from the first unfinished step.`,
+    options: 'Raise budget_usd when the log shows a budget stop, or close the ticket.',
+  });
 }
 
 function changedFiles(id) {
@@ -998,7 +1649,7 @@ function changedFiles(id) {
   return files;
 }
 
-// B8 step 4: pause the later of two running tickets that touch the same file.
+// B8 step 4: pause the later of two running tickets that touch the same file. An adopted session has no child here.
 function checkOverlap() {
   const running = [...active.entries()].filter(([, run]) => run.child).sort((a, b) => a[1].started - b[1].started);
   for (let i = 0; i < running.length; i++) {
@@ -1015,7 +1666,7 @@ function checkOverlap() {
       update(t, { status: 'ready', depends_on: [...new Set([...list(t.depends_on), earlier])] }, {
         workLog: `- run.sh ${stamp()}: paused, overlaps ${earlier} on ${shared.join(', ')}. Resumes after ${earlier} merges.`,
       });
-      say(`${later} paused: overlaps ${earlier} on ${shared.join(', ')}`);
+      event('paused', { ticket: later, status: 'ready', detail: `overlaps ${earlier} on ${shared.join(', ')}`, message: `${later} paused: overlaps ${earlier} on ${shared.join(', ')}` });
     }
   }
 }
@@ -1024,10 +1675,10 @@ async function sequential(local) {
   // A sandboxed session cannot write BOARD.md in the main checkout, so run.sh refreshes it while the session runs.
   const timer = setInterval(board, WATCH_MS);
   for (;;) {
-    await syncMerges();
+    await mergeCheck();
     const all = tickets();
     const next = all.find((t) => startable(t, all, []));
-    if (!next) break;
+    if (!next || capReached()) break;
     await runTicket(next, 1, local);
   }
   clearInterval(timer);
@@ -1035,26 +1686,54 @@ async function sequential(local) {
   say('no startable ticket left');
 }
 
-async function parallel(local) {
-  const slots = new Set();
+// The parallel scheduler, shared by parallel and watch. fill() starts every startable ticket that fits a free slot
+// and returns at once: it never waits for a running session. ended() runs after each session. adopt() gives a slot to
+// a session that a stopped run.sh started, until its process ends.
+function scheduler(local, ended = () => {}) {
+  const slots = new Map();
   const runs = new Set();
+  const track = (id, slot, work) => {
+    slots.set(slot, id);
+    const run = work.finally(() => {
+      slots.delete(slot);
+      active.delete(id);
+      runs.delete(run);
+      ended();
+    });
+    runs.add(run);
+  };
+  const freeSlot = () => [...Array(SLOTS).keys()].map((n) => n + 1).find((n) => !slots.has(n));
   const fill = () => {
     const all = tickets();
+    const waiting = all.some((t) => !active.has(t.id) && startable(t, all, [...active.keys()]));
+    if (slots.size >= SLOTS || !waiting || capReached()) return;
     for (const t of all) {
       if (slots.size >= SLOTS) break;
       if (active.has(t.id) || !startable(t, all, [...active.keys()])) continue;
-      const slot = [...Array(SLOTS).keys()].map((n) => n + 1).find((n) => !slots.has(n));
-      slots.add(slot);
+      const slot = freeSlot();
+      if (!slot) break;
       active.set(t.id, { started: Date.now(), paused: false });
-      const run = runTicket(t, slot, local).finally(() => {
-        slots.delete(slot);
-        active.delete(t.id);
-        runs.delete(run);
+      const work = runTicket(t, slot, local).catch((error) => {
+        // An error in run.sh itself stops this ticket, never the other running tickets.
+        say(`${t.id}: run.sh error: ${error.message}`);
+        try {
+          needsHuman(parseTicket(t.file), {
+            question: `run.sh failed while it ran ${t.id}: ${error.message}. Is a file broken, or is this a bug in run.sh?`,
+            recommended: 'Read factory/logs/watch.log and the ticket file, fix the cause, then set status to ready.',
+            options: 'Report the error and the log lines to the plugin owners, or close the ticket.',
+          });
+        } catch {}
       });
-      runs.add(run);
+      track(t.id, slot, work);
     }
   };
-  await syncMerges();
+  const adopt = (id, slot, work) => track(id, slot && !slots.has(slot) ? slot : `adopted-${id}`, work);
+  return { fill, runs, adopt };
+}
+
+async function parallel(local) {
+  const { fill, runs } = scheduler(local);
+  await mergeCheck();
   fill();
   // The merge check awaits the git host, so a slow host must not start a second round on top of the first.
   let checking = false;
@@ -1063,7 +1742,7 @@ async function parallel(local) {
     checking = true;
     try {
       checkOverlap();
-      await syncMerges();
+      await mergeCheck();
       fill();
       board();
     } finally {
@@ -1079,34 +1758,88 @@ async function parallel(local) {
   say('no startable ticket left');
 }
 
-function board() {
-  const all = tickets();
-  const count = (statuses) => all.filter((t) => statuses.includes(t.status)).length;
-  const lines = ['# Factory board', '', `Generated ${stamp()} by factory/run.sh. ${COLUMNS.map(([name, s]) => `${name}: ${count(s)}`).join('. ')}.`, ''];
-  for (const [name, statuses] of COLUMNS) {
-    const column = all.filter((t) => statuses.includes(t.status));
+// file and done serve the retro: it writes the board into the retro worktree with its ticket already done.
+function board({ file = join(F, 'BOARD.md'), done = null } = {}) {
+  const all = tickets().map((t) => (t.id === done ? { ...t, status: 'done' } : t));
+  const count = (inColumn) => all.filter(inColumn).length;
+  const lines = ['# Factory board', '', `Generated ${stamp()} by factory/run.sh. ${COLUMNS.map(([name, inColumn]) => `${name}: ${count(inColumn)}`).join('. ')}.`, ''];
+  for (const [name, inColumn] of COLUMNS) {
+    const column = all.filter(inColumn);
     if (name === 'Awaiting Merge') column.sort((a, b) => (LINE_ORDER[a.line] ?? 9) - (LINE_ORDER[b.line] ?? 9) || a.id.localeCompare(b.id));
     lines.push(`## ${name} (${column.length})`, '');
     if (!column.length) {
       lines.push('None.', '');
       continue;
     }
-    lines.push('| id | line | title | step | loops | cost USD | PR |', '|---|---|---|---|---|---|---|');
+    lines.push('| id | line | title | step | loops | cost USD | CI | PR |', '|---|---|---|---|---|---|---|---|');
     for (const t of column) {
       const id = `[[${t.id}]]${t.status === 'stale' ? ' stale' : ''}`;
-      lines.push(`| ${id} | ${cell(t.line)} | ${cell(t.title)} | ${cell(currentStep(t))} | ${t.loop_count || 0} | ${(Number(t.cost_usd) || 0).toFixed(2)} | ${prLink(t)} |`);
+      lines.push(`| ${id} | ${cell(t.line)} | ${cell(t.title)} | ${cell(currentStep(t))} | ${t.loop_count || 0} | ${(Number(t.cost_usd) || 0).toFixed(2)} | ${cell(t.ci)} | ${prLink(t)} |`);
     }
     lines.push('');
   }
-  writeAtomic(join(F, 'BOARD.md'), lines.join('\n'));
+  writeAtomic(file, lines.join('\n'));
+}
+
+const ago = (time) => {
+  const seconds = Math.round((Date.now() - Date.parse(time)) / 1000);
+  if (!Number.isFinite(seconds)) return '';
+  return seconds < 120 ? `${seconds} s ago` : seconds < 7200 ? `${Math.round(seconds / 60)} min ago` : `${Math.round(seconds / 3600)} h ago`;
+};
+
+// The health block at the top of `run.sh status`: the watcher, its last tick, the git host, today's spend, the slots
+// and the sessions run.sh follows.
+function health() {
+  const lock = readLock(WATCH_LOCK);
+  const state = loadState();
+  const watcher = !lock ? 'not running' : isRunning(lock) ? `running, pid ${lock.pid}` : `not running (factory/.watch.lock names pid ${lock.pid}, which no longer runs)`;
+  const records = sessionRecords();
+  const live = records.filter((r) => isRunning(r));
+  const cap = dailyCap();
+  const spent = spentToday();
+  const host = state.host ?? {};
+  const rows = [
+    ['watcher', watcher],
+    ['last tick', state.last_tick ? `${state.last_tick} (${ago(state.last_tick)})` : 'none yet'],
+    ['host failures', `${host.failures ?? 0} in a row${host.failures ? `, last: ${host.last_error ?? 'unknown'}` : ''}${host.next_at ? `, next try ${host.next_at}` : ''}`],
+    ['spend today', `${spent.toFixed(2)} of ${Number.isFinite(cap) ? cap.toFixed(2) : 'no cap,'} USD (UTC ${today()})${spent >= cap ? ', cap reached' : ''}`],
+    ['slots in use', `${live.filter((r) => r.kind === 'ticket').length} of ${SLOTS}`],
+    ['sessions', records.length ? `${records.length} tracked: ${records.map((r) => `${r.id} pid ${r.pid} ${isRunning(r) ? 'running' : 'ended'}`).join(', ')}` : '0 tracked'],
+  ];
+  const width = Math.max(...rows.map(([key]) => key.length));
+  console.log('Health');
+  for (const [key, value] of rows) console.log(`  ${`${key}:`.padEnd(width + 2)}${value}`);
+  console.log('');
 }
 
 async function status() {
-  await syncMerges();
+  health();
+  await mergeCheck();
   const rows = tickets()
     .filter((t) => !t.archived)
-    .map((t) => [t.id, t.line, t.status, currentStep(t), t.loop_count || 0, elapsed(t), (Number(t.cost_usd) || 0).toFixed(2), t.pr || '']);
-  printTable(['id', 'line', 'status', 'step', 'loops', 'elapsed', 'cost USD', 'PR'], rows);
+    .map((t) => [t.id, t.line, t.status, currentStep(t), t.loop_count || 0, elapsed(t), (Number(t.cost_usd) || 0).toFixed(2), t.ci || '', t.pr || '']);
+  printTable(['id', 'line', 'status', 'step', 'loops', 'elapsed', 'cost USD', 'CI', 'PR'], rows);
+}
+
+// run.sh events: the event log, filtered by ticket and time. One line per event, or the JSON lines with --json.
+function events(args) {
+  const usage = 'usage: factory/run.sh events [--ticket <id>] [--since <ISO time>] [--json]';
+  const options = { ticket: null, since: null, json: false };
+  for (let i = 0; i < args.length; i++) {
+    const m = /^--(ticket|since)(?:=(.*))?$/.exec(args[i]);
+    if (args[i] === '--json') options.json = true;
+    else if (m) options[m[1]] = m[2] ?? args[++i] ?? '';
+    else return console.error(usage), (process.exitCode = 2);
+  }
+  const since = options.since === null ? null : Date.parse(options.since);
+  if (options.ticket === '' || Number.isNaN(since)) return console.error(usage), (process.exitCode = 2);
+  const entries = existsSync(EVENTS) ? jsonLines(readFileSync(EVENTS, 'utf8')).filter(Boolean) : [];
+  const shown = entries.filter((e) => (!options.ticket || e.ticket === options.ticket) && (since === null || Date.parse(e.time) >= since));
+  for (const e of shown) {
+    if (options.json) console.log(JSON.stringify(e));
+    else console.log([e.time, e.event, e.ticket || '-', e.status || '-', e.cost_usd === null || e.cost_usd === undefined ? '-' : `${Number(e.cost_usd).toFixed(4)} USD`, e.detail].join('  ').trimEnd());
+  }
+  if (!shown.length && !options.json) console.log('(no events)');
 }
 
 function printTable(header, rows) {
@@ -1146,7 +1879,7 @@ function report() {
   };
   show('Per ticket', group((r) => r.ticket_id));
   show('Per agent', group((r) => r.agent));
-  show('Per line', group((r) => lineOf.get(r.ticket_id) ?? 'unknown'));
+  show('Per line', group((r) => lineOf.get(r.ticket_id) ?? (String(r.ticket_id).startsWith('retro-') ? 'retro' : 'unknown')));
   show('Top 3 most expensive agent runs', group((r) => `${r.ticket_id} ${r.agent} ${r.agent_id}`).slice(0, 3));
 
   const sessions = [];
@@ -1248,17 +1981,763 @@ function memcheck() {
   console.log(`memcheck: ${notes.length} notes, ${files.length} files, all links resolve`);
 }
 
+// ---------- Unattended mode: locks, the checkout sync, the retro and the watch loop ----------
+
+// A lock file holds JSON { owner, pid, start }: the owner's process id and process start time. A lock without a pid,
+// such as the one /factory:retro writes, is never taken over. An older lock holds "[owner] <pid>" as text.
+function readLock(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === 'object') return { owner: String(value.owner ?? ''), pid: Number(value.pid) || 0, start: value.start ?? null };
+  } catch {}
+  const words = text.split(/\s+/);
+  const pid = Number(words.at(-1));
+  return { owner: words[0], pid: Number.isInteger(pid) && pid > 0 ? pid : 0, start: null };
+}
+
+const lockHeld = (held) => Boolean(held && (!held.pid || isRunning(held)));
+
+function takeLock(file, owner, what) {
+  const text = `${JSON.stringify({ owner, ...me() })}\n`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, text, { flag: 'wx' });
+      return { ok: true };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const held = readLock(file);
+    if (lockHeld(held)) return { ok: false, held };
+    const detail = `took over the stale ${what} lock of pid ${held?.pid ?? 'unknown'}${held?.start ? ` started ${held.start}` : ''}: that run.sh no longer runs`;
+    event('lock-takeover', { ticket: what === 'retro' ? held?.owner ?? '' : '', detail, message: detail });
+    rmSync(file, { force: true });
+  }
+  return { ok: false, held: readLock(file) };
+}
+
+// Writes the lock for this process, over a lock whose owner no longer runs. reconcile uses it to adopt a retro.
+function claimLock(file, owner) {
+  writeAtomic(file, `${JSON.stringify({ owner, ...me() })}\n`);
+}
+
+function releaseLock(file) {
+  if (readLock(file)?.pid === process.pid) rmSync(file, { force: true });
+}
+
+// The usage hook's lock (hooks/usage.mjs), so no hook writes usage.csv while the sync replaces it.
+function withUsageLock(work) {
+  const lock = join(F, '.usage.lock');
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60000) rmSync(lock, { recursive: true, force: true });
+      } catch {}
+      if (Date.now() > deadline) return null;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+// Tracked files with staged or unstaged changes in the main checkout. Raw output: the status column starts with a space.
+function changedTrackedFiles() {
+  const r = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=no'], { cwd: HOME, encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  const entries = r.stdout.split('\0');
+  const files = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].length < 4) continue;
+    files.push(entries[i].slice(3));
+    if (/^[RC]/.test(entries[i])) files.push(entries[++i]);
+  }
+  return [...new Set(files)];
+}
+
+// Adds the saved local rows back into the usage.csv the fast-forward brought, under that file's header.
+// A run's identity is ticket, session, agent id and model. The usage hook rewrites a run's rows in place,
+// so the local row is the newer one and replaces the incoming row with the same identity. Returns the rows added.
+function mergeUsage(file, savedText) {
+  const parse = (text) => {
+    const lines = text.split('\n').filter((line) => line.trim());
+    return { header: lines[0] ?? '', rows: lines.slice(1) };
+  };
+  const incoming = existsSync(file) ? parse(readFileSync(file, 'utf8')) : { header: '', rows: [] };
+  const saved = parse(savedText);
+  const header = incoming.header || saved.header;
+  const keys = header.split(',');
+  const savedKeys = saved.header.split(',');
+  const reorder = (line) => {
+    const values = line.split(',');
+    const row = Object.fromEntries(savedKeys.map((key, i) => [key, values[i] ?? '']));
+    return keys.map((key) => row[key] ?? '').join(',');
+  };
+  const idColumns = ['ticket_id', 'session_id', 'agent_id', 'model'].map((key) => keys.indexOf(key));
+  const identity = (line) => (idColumns.every((i) => i >= 0) ? idColumns.map((i) => line.split(',')[i]).join('\t') : line);
+  const rows = [...incoming.rows];
+  const at = new Map(rows.map((line, i) => [identity(line), i]));
+  let added = 0;
+  for (const line of saved.rows.map(reorder)) {
+    const i = at.get(identity(line));
+    if (i !== undefined) {
+      rows[i] = line;
+      continue;
+    }
+    at.set(identity(line), rows.length);
+    rows.push(line);
+    added += 1;
+  }
+  writeAtomic(file, `${[header, ...rows].join('\n')}\n`);
+  return added;
+}
+
+// Brings the main checkout to origin/<default> after a merge, so its memory, archive and run.sh stay current.
+// Only a fast-forward of the default branch, and only when BOARD.md and usage.csv are the only changed tracked files.
+// It never stashes, resets or forces: any other change skips the sync with the reason in the log.
+function syncCheckout() {
+  const branch = baseBranch();
+  const target = `origin/${branch}`;
+  const skip = (why) => note('sync', `checkout sync skipped: ${why}`);
+  const fetched = git(['fetch', 'origin', branch, '--quiet']);
+  if (!fetched.ok) return skip(`git fetch origin ${branch} failed: ${tail(fetched, 1)}`);
+  const current = git(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  if (!current.ok || current.out !== branch) return skip(`the main checkout is on ${current.ok ? current.out : 'a detached HEAD'}, not ${branch}`);
+  const head = git(['rev-parse', 'HEAD']).out;
+  const theirs = git(['rev-parse', '--verify', '--quiet', target]);
+  if (!theirs.ok) return skip(`${target} does not exist`);
+  if (theirs.out === head) return note('sync', '');
+  if (!git(['merge-base', '--is-ancestor', 'HEAD', target]).ok) return skip(`${target} is not a fast-forward of the local ${branch}. Merge it by hand`);
+  const changed = changedTrackedFiles();
+  if (!changed) return skip('git status failed');
+  const others = changed.filter((file) => !RUNTIME_FILES.includes(file));
+  if (others.length) return skip(`local changes to the tracked files ${others.join(', ')}. Commit or discard them`);
+  const usageFile = join(F, 'usage.csv');
+  const result = withUsageLock(() => {
+    const saved = existsSync(usageFile) ? readFileSync(usageFile, 'utf8') : null;
+    const runtime = changed.filter((file) => RUNTIME_FILES.includes(file));
+    const restored = runtime.length ? git(['checkout', 'HEAD', '--', ...runtime]) : { ok: true };
+    const ff = restored.ok ? git(['merge', '--ff-only', '--quiet', target]) : restored;
+    if (!ff.ok) {
+      if (saved !== null) writeAtomic(usageFile, saved);
+      return { ok: false, why: tail(ff, 2) };
+    }
+    return { ok: true, added: saved === null ? 0 : mergeUsage(usageFile, saved) };
+  });
+  board();
+  if (!result) return skip('factory/.usage.lock stayed locked for 15 seconds');
+  if (!result.ok) return note('sync', `checkout sync failed and kept the local files: ${result.why}`);
+  note('sync', '');
+  say(`checkout synced: ${branch} fast-forwarded to ${theirs.out.slice(0, 7)}, ${result.added} local usage rows added back`);
+  const moved = git(['diff', '--name-only', head, theirs.out]).out.split('\n');
+  const reload = ['factory/run.sh', 'factory/config.json'].filter((file) => moved.includes(file));
+  if (reload.length) say(`${reload.join(' and ')} changed: restart the watcher to use the new version`);
+}
+
+let retroRun = null;
+
+// The retro worktree R: branch factory/retro-<id> from the base, a slot env file, the install command, and the
+// runtime files the retro commits: usage.csv and a board that shows the ticket done.
+function prepareRetro(id) {
+  const dir = join(WORKTREES, `retro-${id}`);
+  const branch = `factory/retro-${id}`;
+  git(['fetch', 'origin', baseBranch(), '--quiet']);
+  // A folder left by a killed retro goes first. The branch stays, so its commits are kept.
+  if (existsSync(dir)) git(['worktree', 'remove', '--force', dir]);
+  git(['worktree', 'prune']);
+  if (existsSync(dir)) return { error: `the leftover folder ${dir} could not be removed` };
+  mkdirSync(WORKTREES, { recursive: true });
+  const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
+  if (!r.ok) return { error: `worktree set-up failed: ${tail(r, 3)}` };
+  // The retro runs tests next to running tickets, so it takes the slot after the last ticket slot.
+  const slot = SLOTS + 1;
+  const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
+  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
+  if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
+  if (config.commands?.install) {
+    const install = shell(config.commands.install, dir);
+    if (!install.ok) return { dir, error: `install failed in ${dir}: ${tail(install, 3)}` };
+  }
+  if (config.slot_setup_command) {
+    const setup = shell(fillSlot(config.slot_setup_command, slot, port), dir);
+    if (!setup.ok) return { dir, error: `slot set-up failed for the retro slot ${slot}: ${tail(setup, 3)}` };
+  }
+  mkdirSync(join(dir, 'factory'), { recursive: true });
+  if (existsSync(join(F, 'usage.csv'))) copyFileSync(join(F, 'usage.csv'), join(dir, 'factory/usage.csv'));
+  board({ file: join(dir, 'factory/BOARD.md'), done: id });
+  return { dir, slot, port };
+}
+
+// Removes the retro worktree R and tears down its slot. The branch stays, so its commits are kept.
+function removeRetroTree(id, slot = null) {
+  const dir = join(WORKTREES, `retro-${id}`);
+  if (!existsSync(dir)) return;
+  if (slot && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, slot, Number(config.slots?.base_port ?? 3101) + Number(slot) - 1), dir);
+  const r = git(['worktree', 'remove', '--force', dir]);
+  say(r.ok ? `retro ${id}: removed ${dir}` : `retro ${id}: could not remove ${dir}: ${r.err}`);
+}
+
+// run.sh retro <id>: the mechanical half of /factory:retro. run.sh holds the lock, creates and removes R, installs,
+// and sets the ticket done once the retro PR exists. The session (FACTORY_RETRO=1) learns, archives in R, commits,
+// pushes and opens the PR. Returns done, failed, lost (no result line: the watcher starts it once more) or skipped.
+async function runRetro(id) {
+  const ticket = tickets().find((t) => t.id === id);
+  const branch = `factory/retro-${id}`;
+  if (!ticket) return say(`retro ${id}: factory/tickets/${id}.md does not exist`), 'skipped';
+  if (ticket.archived) return say(`retro ${id}: the archive holds the ticket, so its retro is done`), 'done';
+  if (ticket.status !== 'merged') return say(`retro ${id}: status is ${ticket.status}. A retro starts after the merge, at status merged`), 'skipped';
+  if (!isUrl(ticket.pr)) return say(`retro ${id} needs a person: a local-mode ticket has no PR. Run /factory:retro ${id} in claude`), 'skipped';
+  let existing;
+  try {
+    const repo = hostRepo();
+    existing = await findPr(adapter(repo), repo, branch);
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    return say(`retro ${id} did not start: ${error.message}`), 'skipped';
+  }
+  if (existing?.state === 'CLOSED') {
+    say(`retro ${id} needs a person: the retro PR ${existing.url} was closed without a merge. Set status done, or delete ${branch} and run factory/run.sh retro ${id} again`);
+    return 'failed';
+  }
+  if (existing) {
+    update(ticket, { status: 'done' });
+    say(`${id} already has the retro PR ${existing.url}: status done`);
+    return 'done';
+  }
+  if (capReached()) return say(`retro ${id} waits for the daily spending cap`), 'skipped';
+  const lock = takeLock(RETRO_LOCK, id, 'retro');
+  if (!lock.ok) return say(`retro ${id} waits: factory/.retro.lock is held by ${lock.held?.owner ?? 'another retro'}`), 'skipped';
+  let prepared = {};
+  let record = null;
+  try {
+    prepared = prepareRetro(id);
+    if (prepared.error) {
+      const reason = attention({
+        question: `The retro of ${id} could not prepare its worktree: ${prepared.error}. What blocks it?`,
+        recommended: `Fix the cause, then run factory/run.sh retro ${id}.`,
+        options: `Run /factory:retro ${id} in claude, or set the ticket done to skip the retro.`,
+      });
+      event('retro-failed', { ticket: id, status: ticket.status, detail: reason.line, message: `retro ${id} stopped: ${prepared.error}` });
+      notify('retro-failed', { id, status: ticket.status, reason: reason.line });
+      return 'failed';
+    }
+    say(`retro ${id} starts: ${prepared.dir}`);
+    retroRun = launch({ id: `retro-${id}` }, prepared.dir, false, { retroOf: id, slot: prepared.slot });
+    record = retroRun.record;
+    const code = await retroRun.done;
+    retroRun = null;
+    return await retroOutcome(record, code);
+  } finally {
+    retroRun = null;
+    if (prepared.dir) removeRetroTree(id, prepared.slot);
+    if (record) removeSession(record.id);
+    releaseLock(RETRO_LOCK);
+    board();
+  }
+}
+
+// After a retro session, live or found by reconcile: done when the retro PR exists. A session that ended without its
+// result line is lost: the first loss leaves the ticket merged for one more retro, the second needs a person.
+async function retroOutcome(record, code) {
+  const id = record.ticket;
+  const ticket = tickets().find((t) => t.id === id && !t.archived);
+  const result = saveResult(record);
+  const how = `exit ${code ?? 'unknown'}`;
+  event('retro-end', { ticket: id, status: ticket?.status ?? '', cost_usd: result?.total_cost_usd, detail: how, message: `retro ${id} session ended: ${how}, cost ${result?.total_cost_usd ?? '?'} USD` });
+  let pr = null;
+  let checkFailed = '';
+  try {
+    const repo = hostRepo();
+    pr = await findPr(adapter(repo), repo, `factory/retro-${id}`);
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    checkFailed = ` The retro PR check failed: ${error.message}.`;
+    say(`retro ${id}: the retro PR check failed: ${error.message}`);
+  }
+  if (pr && pr.state !== 'CLOSED' && ticket) {
+    update(ticket, { status: 'done' });
+    event('retro-pr-opened', { ticket: id, status: 'done', cost_usd: result?.total_cost_usd, detail: pr.url, message: `${id} retro PR ${pr.url}: status done` });
+    notify('retro-pr-opened', { id, status: 'done', url: pr.url });
+    return 'done';
+  }
+  let reason;
+  if (!endsWithResult(record) && ticket) {
+    const at = stamp();
+    const losses = (Number(ticket.retro_lost) || 0) + 1;
+    if (losses < 2) {
+      update(ticket, { retro_lost: losses }, { workLog: `- run.sh ${at}: retro session lost at ${at}, restarted.` });
+      event('retro-lost', { ticket: id, status: 'merged', detail: 'the retro session stopped without a result line. The next tick starts it once more', message: `retro ${id}: session lost at ${at}, restarted on the next tick` });
+      return 'lost';
+    }
+    update(ticket, { retro_lost: losses });
+    reason = attention({
+      question: `The retro session of ${id} stopped without a result for the second time, last at ${at}. What ends it?`,
+      recommended: `Read factory/logs/retro-${id}.log, fix the cause, set retro_lost to 0 in the ticket, then run factory/run.sh retro ${id}.`,
+      options: `Run /factory:retro ${id} in claude, or set the ticket done to skip the retro.`,
+    });
+  } else {
+    reason = attention({
+      question: `the retro session ended without a PR (${how}). ${id} stays merged.${checkFailed} Why did it open no PR?`,
+      recommended: `Read factory/logs/retro-${id}.log, fix the cause, then run factory/run.sh retro ${id}.`,
+      options: `Run /factory:retro ${id} in claude, or set the ticket done to skip the retro.`,
+    });
+  }
+  event('retro-failed', { ticket: id, status: 'merged', cost_usd: result?.total_cost_usd, detail: reason.line, message: `retro ${id}: ${reason.line}` });
+  notify('retro-failed', { id, status: 'merged', reason: reason.line });
+  return 'failed';
+}
+
+// A retro whose run.sh stopped: the outcome, then the worktree, the record and the lock go.
+async function endOrphanRetro(record) {
+  try {
+    return await retroOutcome(record, null);
+  } finally {
+    removeRetroTree(record.ticket, record.slot);
+    removeSession(record.id);
+    const held = readLock(RETRO_LOCK);
+    if (held && (held.pid === process.pid || !lockHeld(held))) rmSync(RETRO_LOCK, { force: true });
+    board();
+  }
+}
+
+// An open retro or seed PR changes factory/memory/, so the next retro waits for its merge. The branches come from the remote.
+async function openMemoryPr(host, repo) {
+  const r = git(['ls-remote', '--heads', 'origin']);
+  if (!r.ok) throw new HostError(`git ls-remote origin failed: ${tail(r, 1)}`);
+  const branches = r.out
+    .split('\n')
+    .map((line) => line.split('\t')[1]?.replace(/^refs\/heads\//, ''))
+    .filter((branch) => branch && /^factory\/(retro|seed)-/.test(branch));
+  for (const branch of branches) {
+    const pr = await findPr(host, repo, branch);
+    if (pr?.state === 'OPEN') return { ...pr, branch };
+  }
+  return null;
+}
+
+// The merged ticket the watcher retros next, or null. tried holds the tickets this watcher already started a retro for:
+// a retro that ends without a PR is not repeated until a person looks at it. A host failure throws HostError.
+async function nextRetro(tried) {
+  const waiting = tickets().filter((t) => !t.archived && t.status === 'merged' && isUrl(t.pr) && !tried.has(t.id) && (Number(t.retro_lost) || 0) < 2);
+  if (!waiting.length) return note('retro', ''), null;
+  const held = existsSync(RETRO_LOCK) ? readLock(RETRO_LOCK) : null;
+  if (lockHeld(held)) return note('retro', `auto retro waits: factory/.retro.lock is held by ${held.owner}`), null;
+  const repo = hostRepo();
+  const open = await openMemoryPr(adapter(repo), repo);
+  if (open) return note('retro', `auto retro for ${waiting[0].id} waits: ${open.branch} has the open PR ${open.url}`), null;
+  note('retro', '');
+  return waiting[0].id;
+}
+
+// Waits until a process no longer runs.
+function waitForExit(identity, ms = 1000) {
+  return new Promise((done) => {
+    const timer = setInterval(() => {
+      if (isRunning(identity)) return;
+      clearInterval(timer);
+      done();
+    }, ms);
+  });
+}
+
+// A lost ticket session: no process and no result line. The first loss sends the ticket back with one automatic
+// restart, the second needs a person. lost_sessions counts the losses.
+function sessionLost(ticket, record) {
+  const at = stamp();
+  const losses = (Number(ticket.lost_sessions) || 0) + 1;
+  event('session-lost', { ticket: ticket.id, status: ticket.status, cost_usd: ticket.cost_usd, detail: `no running process and no result line in factory/logs/${ticket.id}.log, loss ${losses}`, message: `${ticket.id} session lost at ${at}: no running process and no result line` });
+  if (losses >= 2) {
+    needsHuman(
+      ticket,
+      {
+        question: `The session of ${ticket.id} stopped without a result for the second time, last at ${at}. What ends the sessions on this machine?`,
+        recommended: `Read the end of factory/logs/${ticket.id}.log and factory/logs/watch.log for a crash, a kill or a full disk, fix the cause, then set lost_sessions to 0 and status to ready.`,
+        options: 'Set status to ready without the reset to allow one more try, or close the ticket.',
+      },
+      { lost_sessions: losses },
+    );
+    return;
+  }
+  // A stale ticket goes back to stale, so run.sh rebases it again. A ticket without a record but with a PR goes to
+  // stale too: that reruns the gate and pushes, which fits every ticket that already has a PR.
+  const back = record ? (record.status_before === 'stale' ? 'stale' : 'ready') : isUrl(ticket.pr) ? 'stale' : 'ready';
+  update(ticket, { status: back, lost_sessions: losses }, { workLog: `- run.sh ${at}: session lost at ${at}, restarted.` });
+  event('session-restarted', { ticket: ticket.id, status: back, detail: `status ${back}, the one automatic restart`, message: `${ticket.id} goes back to ${back} for its one automatic restart` });
+}
+
+const isMine = (owner) => owner?.pid === process.pid && (!owner.start || owner.start === me().start);
+
+// Crash recovery, at watcher start and every tick. It compares the tickets in running or qc-gate and the session
+// records with the processes that run:
+// - a record whose run.sh still runs is left to that run.sh;
+// - a session whose run.sh stopped is adopted while its process runs, and finished when it ends;
+// - a session that ended with its result line gets the normal end-of-session handling;
+// - a lost session (no process, no result line) gets one automatic restart, then needs-human;
+// - a retro lock whose owner no longer runs is released and its worktree removed.
+async function reconcile(sched, { adoptRetro, retroEnded }) {
+  const records = sessionRecords();
+  const tracked = new Set(records.map((r) => r.ticket));
+  for (const record of records) {
+    if (isMine(record.owner) || isRunning(record.owner)) continue;
+    if (record.kind === 'retro') {
+      if (isRunning(record)) adoptRetro(record);
+      else retroEnded(record.ticket, await endOrphanRetro(record));
+      continue;
+    }
+    const ticket = tickets().find((t) => t.id === record.ticket);
+    if (!ticket || ticket.archived) {
+      removeSession(record.id);
+      continue;
+    }
+    if (isRunning(record)) {
+      adoptTicket(sched, record);
+      continue;
+    }
+    if (endsWithResult(record) || !LIVE.has(ticket.status)) {
+      endTicketSession(record);
+    } else {
+      removeSession(record.id);
+      sessionLost(ticket, record);
+    }
+  }
+  for (const t of tickets()) {
+    if (t.archived || !LIVE.has(t.status) || active.has(t.id) || tracked.has(t.id)) continue;
+    // No record: a run.sh older than the records, or a record lost with the disk. The log decides.
+    const record = { id: t.id, kind: 'ticket', ticket: t.id, log: join(LOGS, `${t.id}.log`), offset: 0, status_before: '', pr_before: '' };
+    if (endsWithResult(record)) finishTicket(record, { code: null, result: saveResult(record), paused: false });
+    else sessionLost(t, null);
+  }
+  const held = readLock(RETRO_LOCK);
+  if (held?.pid && !isRunning(held) && /^T-\d+$/.test(held.owner) && !tracked.has(held.owner)) {
+    removeRetroTree(held.owner);
+    rmSync(RETRO_LOCK, { force: true });
+    event('retro-lock-released', { ticket: held.owner, detail: `factory/.retro.lock of pid ${held.pid} released: that run.sh no longer runs` });
+  }
+}
+
+// A ticket session whose run.sh stopped while it still runs. The watcher follows it until its process ends, then
+// handles its end as its own. It keeps its slot meanwhile.
+function adoptTicket(sched, record) {
+  record.owner = me();
+  writeSession(record);
+  event('session-adopted', { ticket: record.ticket, detail: `pid ${record.pid} of a stopped run.sh`, message: `${record.ticket}: adopted the running session pid ${record.pid} of a stopped run.sh` });
+  active.set(record.ticket, { adopted: true, record, started: Date.parse(record.started_at) || Date.now(), paused: false });
+  const work = waitForExit(record).then(() => {
+    const ticket = tickets().find((t) => t.id === record.ticket);
+    if (!ticket || endsWithResult(record) || !LIVE.has(ticket.status)) return endTicketSession(record);
+    removeSession(record.id);
+    sessionLost(ticket, record);
+  });
+  sched.adopt(record.ticket, record.slot, work);
+}
+
+// Ends every running session: tickets go to needs-human, a retro keeps its branch. Then run.sh exits.
+function interrupt(what, code) {
+  for (const [id, run] of active) {
+    if (!run.record) continue;
+    run.paused = true;
+    if (run.child) run.child.kill('SIGTERM');
+    else if (isRunning(run.record)) process.kill(run.record.pid, 'SIGTERM');
+    removeSession(run.record.id);
+    const ticket = tickets().find((t) => t.id === id);
+    if (!ticket) continue;
+    needsHuman(ticket, {
+      question: `${what} while the session ran, so ${id} stopped mid-line. Should it run again?`,
+      recommended: 'Set status to ready. The next session resumes from the first unfinished step.',
+      options: `Read factory/logs/${id}.log first, or close the ticket.`,
+    });
+  }
+  if (retroRun?.child) {
+    retroRun.child.kill('SIGTERM');
+    removeSession(retroRun.record.id);
+  }
+  releaseLock(RETRO_LOCK);
+  releaseLock(WATCH_LOCK);
+  process.exit(code);
+}
+
+function watchOptions(args) {
+  const options = { local: false, once: false, print: false, interval: null };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--local') options.local = true;
+    else if (arg === '--once') options.once = true;
+    else if (arg === '--print-launchd') options.print = true;
+    else if (arg === '--interval' || arg.startsWith('--interval=')) {
+      const value = Number(arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++i]);
+      if (!(value > 0)) return null;
+      options.interval = value;
+    } else return null;
+  }
+  return options;
+}
+
+// Re-reads factory/config.json at each tick. An unreadable file keeps the last good copy, with the reason in the log.
+function reloadConfig() {
+  try {
+    applyConfig(readConfig());
+    note('config', '');
+  } catch (error) {
+    note('config', `factory/config.json could not be read, the watcher keeps the last good copy: ${error.message}`);
+  }
+}
+
+// The unattended loop. Each tick: config re-read, reconcile, the host work (merge check, checkout sync, PR feedback,
+// one retro), free slots filled, board. Then it sleeps. The host work backs off while the host fails.
+async function watch({ local, once, interval }) {
+  if (process.env.FACTORY_TICKET) {
+    console.error('factory/run.sh watch is for a person. It does not run inside a factory session.');
+    process.exit(2);
+  }
+  eventLog = join(LOGS, 'watch.log');
+  const lock = takeLock(WATCH_LOCK, 'watch', 'watch');
+  if (!lock.ok) {
+    console.error(`factory/run.sh watch: another watcher runs in this checkout, pid ${lock.held?.pid || 'unknown'} in factory/.watch.lock.`);
+    process.exit(1);
+  }
+  process.on('exit', () => releaseLock(WATCH_LOCK));
+  detachSessions = true;
+  const secondsNow = () => interval ?? (Number(config.watch_interval_seconds) > 0 ? Number(config.watch_interval_seconds) : 300);
+  const autoRetroNow = () => config.auto_retro !== false && !local;
+  event('watch-start', {
+    detail: `pid ${process.pid}`,
+    message: `watch started: pid ${process.pid}, every ${secondsNow()} s, ${SLOTS} slots${local ? ', local mode' : ''}${autoRetroNow() ? ', auto retro on' : ', auto retro off'}${once ? ', one tick' : ''}`,
+  });
+
+  let stopping = false;
+  let pending = false;
+  let wakeNap = null;
+  const wake = () => {
+    pending = true;
+    wakeNap?.();
+  };
+  const nap = (ms) =>
+    new Promise((done) => {
+      const finish = () => {
+        clearTimeout(timer);
+        wakeNap = null;
+        pending = false;
+        done();
+      };
+      const timer = setTimeout(finish, ms);
+      wakeNap = finish;
+      if (pending) finish();
+    });
+  const sched = scheduler(local, wake);
+  const { fill, runs } = sched;
+  const tried = new Set();
+  let retro = null;
+  let signals = 0;
+  const stop = (signal) => {
+    signals += 1;
+    if (signals > 1) {
+      say(`${signal} again: ending the running sessions`);
+      interrupt('run.sh watch was stopped', signal === 'SIGINT' ? 130 : 143);
+    }
+    stopping = true;
+    say(`${signal}: no new work starts. Waiting for ${runs.size + (retro ? 1 : 0)} running sessions. Send ${signal} again to end them`);
+    wake();
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+
+  // A retro outcome: lost means one more try on a later tick, anything else is not repeated by this watcher.
+  const retroEnded = (id, outcome) => (outcome === 'lost' ? tried.delete(id) : tried.add(id));
+  const startRetro = (id) => {
+    tried.add(id);
+    retro = runRetro(id)
+      .then((outcome) => retroEnded(id, outcome))
+      .catch((error) => say(`retro ${id}: run.sh error: ${error.message}`))
+      .finally(() => {
+        retro = null;
+        wake();
+      });
+  };
+  const adoptRetro = (record) => {
+    if (retro) return;
+    claimLock(RETRO_LOCK, record.ticket);
+    record.owner = me();
+    writeSession(record);
+    event('session-adopted', { ticket: record.ticket, detail: `retro pid ${record.pid} of a stopped run.sh`, message: `retro ${record.ticket}: adopted the running session pid ${record.pid} of a stopped run.sh` });
+    tried.add(record.ticket);
+    retro = waitForExit(record)
+      .then(() => endOrphanRetro(record))
+      .then((outcome) => retroEnded(record.ticket, outcome))
+      .catch((error) => say(`retro ${record.ticket}: run.sh error: ${error.message}`))
+      .finally(() => {
+        retro = null;
+        wake();
+      });
+  };
+
+  // The git host's health. A failed host check doubles the wait before the next one, up to 30 minutes, while local
+  // work goes on. The third failure in a row notifies once, and so does the first success after it.
+  const saved = loadState().host ?? {};
+  const host = { failures: Number(saved.failures) || 0, down: saved.down === true, nextAt: 0, lastError: saved.last_error ?? '' };
+  const saveHost = () =>
+    saveState({ host: { failures: host.failures, down: host.down, last_error: host.lastError, next_at: host.nextAt > Date.now() ? new Date(host.nextAt).toISOString() : null } });
+  const hostWork = async () => {
+    if (Date.now() < host.nextAt) {
+      note('host', `host checks wait until ${new Date(host.nextAt).toISOString()} after ${host.failures} failures in a row`);
+      return;
+    }
+    note('host', '');
+    try {
+      await syncMerges();
+      syncCheckout();
+      if (!stopping) {
+        const repo = hostRepo();
+        await prFeedback(adapter(repo), repo);
+      }
+      if (autoRetroNow() && !retro && !stopping) {
+        const id = await nextRetro(tried);
+        if (id && !stopping) startRetro(id);
+      }
+      if (host.failures) {
+        const detail = `the git host answers again after ${host.failures} failed checks in a row`;
+        event(host.down ? 'host-up' : 'host-recovered', { detail, message: detail });
+        if (host.down) notify('host-up', { reason: detail });
+      }
+      Object.assign(host, { failures: 0, down: false, nextAt: 0, lastError: '' });
+    } catch (error) {
+      if (!(error instanceof HostError)) throw error;
+      host.failures += 1;
+      host.lastError = error.message.split('\n')[0];
+      const delay = Math.min(secondsNow() * 1000 * 2 ** host.failures, HOST_BACKOFF_CAP_MS);
+      host.nextAt = Date.now() + delay;
+      const pause = Number((delay / 1000).toFixed(1));
+      event('host-failure', { detail: `${host.lastError} (${host.failures} in a row). Host checks pause for ${pause} s, local work goes on`, message: `host check failed ${host.failures} in a row: ${host.lastError}. Next try in ${pause} s` });
+      if (host.failures >= HOST_DOWN_AFTER && !host.down) {
+        host.down = true;
+        const reason = attention({
+          question: `The git host failed ${host.failures} checks in a row: ${host.lastError}. Is it down, or did a login expire?`,
+          recommended: 'Run factory/run.sh pr view on an open PR to see the error, then fix the login or wait for the host.',
+          options: 'Leave it: the watcher keeps trying, at most every 30 minutes, and notifies when the host answers again.',
+        });
+        event('host-down', { detail: reason.line, message: '' });
+        notify('host-down', { reason: reason.line });
+      }
+    } finally {
+      saveHost();
+    }
+  };
+
+  const tick = async () => {
+    reloadConfig();
+    await reconcile(sched, { adoptRetro, retroEnded });
+    if (!stopping) await hostWork();
+    if (!stopping) fill();
+    board();
+    saveState({ last_tick: stamp() });
+  };
+  // A failed tick is logged and the loop goes on: the next tick reads the state again.
+  const safeTick = async () => {
+    try {
+      await tick();
+    } catch (error) {
+      event('tick-failed', { detail: error.message, message: `tick failed: ${error.message}` });
+    }
+  };
+  // A sandboxed session cannot write BOARD.md, and two running tickets may start to change the same file.
+  const timer = setInterval(() => {
+    checkOverlap();
+    board();
+  }, WATCH_MS);
+  try {
+    while (!stopping) {
+      await safeTick();
+      if (once) break;
+      await nap(secondsNow() * 1000);
+    }
+    const busy = runs.size + (retro ? 1 : 0);
+    if (busy) say(`waiting for ${busy} running session${busy === 1 ? '' : 's'}`);
+    while (runs.size || retro) await Promise.allSettled([...runs, retro].filter(Boolean));
+  } finally {
+    clearInterval(timer);
+    board();
+    event('watch-stop', { detail: `pid ${process.pid}`, message: 'watch stopped' });
+    releaseLock(WATCH_LOCK);
+  }
+}
+
+const HOST_CLI = { github: 'gh', gitlab: 'glab', azure: 'az' };
+
+function which(name) {
+  if (name.includes('/')) return existsSync(name) ? resolve(name) : null;
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    try {
+      const info = statSync(join(dir, name));
+      if (info.isFile() && info.mode & 0o111) return join(dir, name);
+    } catch {}
+  }
+  return null;
+}
+
+const xml = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+// Prints the launchd agent for this checkout on stdout and the launchctl commands on stderr. It writes nothing:
+// the person saves the plist in ~/Library/LaunchAgents and loads it.
+function printLaunchd({ local, interval }) {
+  const plugin = process.env.FACTORY_PLUGIN_DIR ? join(resolve(process.env.FACTORY_PLUGIN_DIR), 'templates/launchd/factory-watch.plist') : null;
+  const template = [join(F, 'launchd/factory-watch.plist'), plugin].find((file) => file && existsSync(file));
+  if (!template) {
+    console.error('factory/launchd/factory-watch.plist is missing. Run /factory:init --upgrade.');
+    process.exit(2);
+  }
+  const label = `com.factory.watch.${basename(HOME).toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}`;
+  const tools = [CLAUDE, 'git', 'node', HOST_CLI[config.git_host]].filter(Boolean);
+  const found = tools.map((tool) => [tool, which(tool)]);
+  const dirs = found.filter(([, path]) => path).map(([, path]) => dirname(path));
+  const path = [...new Set([...dirs, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(':');
+  const flags = [...(local ? ['--local'] : []), ...(interval ? ['--interval', String(interval)] : [])];
+  const program = [join(HOME, 'factory/run.sh'), 'watch', ...flags];
+  const values = { LABEL: label, CHECKOUT: HOME, PATH: path, LOGS };
+  const text = readFileSync(template, 'utf8').replace(/\{\{([A-Z_]+)\}\}/g, (match, key) => {
+    if (key === 'PROGRAM_ARGUMENTS') return program.map((arg) => `<string>${xml(arg)}</string>`).join('\n\t\t');
+    return key in values ? xml(values[key]) : match;
+  });
+  process.stdout.write(text);
+  const saved = `~/Library/LaunchAgents/${label}.plist`;
+  const missing = found.filter(([, p]) => !p).map(([tool]) => tool);
+  console.error(
+    [
+      'Save the plist and load it:',
+      `  ${join(HOME, 'factory/run.sh')} watch --print-launchd${flags.length ? ` ${flags.join(' ')}` : ''} > ${saved}`,
+      `  launchctl bootstrap gui/$(id -u) ${saved}`,
+      'Stop and unload it:',
+      `  launchctl bootout gui/$(id -u)/${label}`,
+      ...(missing.length ? [`Not found on PATH: ${missing.join(', ')}. Add their folders to PATH in the plist.`] : []),
+    ].join('\n'),
+  );
+}
+
 const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
 const local = rest.includes('--local');
-process.on('SIGINT', () => {
-  for (const [id, run] of active) {
-    if (!run.child) continue;
-    run.paused = true;
-    run.child.kill('SIGTERM');
-    needsHuman(tickets().find((t) => t.id === id), 'run.sh was interrupted while the session ran');
+if (command !== 'watch') process.on('SIGINT', () => interrupt('run.sh was interrupted', 130));
+
+// A watcher starts tickets on its own. A second scheduler next to it would start the same ready ticket twice.
+if (command === 'sequential' || command === 'parallel') {
+  const watcher = readLock(WATCH_LOCK);
+  if (watcher?.pid && isRunning(watcher)) {
+    console.error(`factory/run.sh ${command}: a watcher (pid ${watcher.pid}) runs tickets in this checkout. Let it work, or stop it first.`);
+    process.exit(1);
   }
-  process.exit(130);
-});
+}
 
 switch (command) {
   case 'sequential':
@@ -1266,6 +2745,33 @@ switch (command) {
     break;
   case 'parallel':
     await parallel(local);
+    break;
+  case 'watch': {
+    const options = watchOptions(rest);
+    if (!options) {
+      console.error('usage: factory/run.sh watch [--interval <seconds>] [--local] [--once] | watch --print-launchd [--interval <seconds>] [--local]');
+      process.exit(2);
+    }
+    if (options.print) printLaunchd(options);
+    else await watch(options);
+    break;
+  }
+  case 'retro': {
+    if (process.env.FACTORY_TICKET) {
+      console.error('factory/run.sh retro is for a person. It does not run inside a factory session.');
+      process.exit(2);
+    }
+    const id = rest.find((arg) => !arg.startsWith('--'));
+    if (!/^T-\d+$/.test(id ?? '') || rest.length !== 1) {
+      console.error('usage: factory/run.sh retro <ticket id, for example T-001>');
+      process.exit(2);
+    }
+    await mergeCheck();
+    process.exitCode = (await runRetro(id)) === 'done' ? 0 : 1;
+    break;
+  }
+  case 'events':
+    events(process.argv.slice(3));
     break;
   case 'status':
     await status();
@@ -1287,7 +2793,7 @@ switch (command) {
     memcheck();
     break;
   default:
-    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck | pr');
+    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | top | follow <id> | monitor | board | report | cleanup | memcheck | pr');
     process.exit(2);
 }
 FACTORY_JS

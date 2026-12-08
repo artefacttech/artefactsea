@@ -17,7 +17,7 @@ user-invocable: false
 
 ## 1. Mark released promotions
 
-Update earlier general lessons before you add new ones. For each memory line that contains `promotion proposed on promote/<project>-<id>`:
+Update earlier general lessons before you add new ones. Skip this section in a retro that `run.sh` started (`FACTORY_RETRO` is `1`): the guard blocks `gh` there. For each memory line that contains `promotion proposed on promote/<project>-<id>`:
 
 1. Run `gh pr list --repo artefacttech/artefactsea --head promote/<project>-<id> --state all --json number,state`. This reads the marketplace repository on GitHub, not the project, so it does not go through `factory/run.sh pr`. When `gh` is missing or not signed in to GitHub, skip this section and leave the lines as they are.
 2. When the PR is merged, search `${CLAUDE_PLUGIN_ROOT}/CHANGELOG.md` for `#<number>`. When a version heading X lists it, replace `promotion proposed on promote/<project>-<id>` with `promoted in factory X`.
