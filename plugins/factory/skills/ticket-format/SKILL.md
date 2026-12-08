@@ -1,0 +1,99 @@
+---
+name: ticket-format
+description: Defines the factory ticket file. Covers its fields, the status values and who sets each one, the gate verdict format, timestamps, and the rule that only usage.sh writes usage. Use whenever you read or write a file in factory/tickets/.
+user-invocable: false
+---
+
+# Ticket format
+
+A ticket is one markdown file with YAML frontmatter. The empty template is `factory/tickets/_TEMPLATE.md` in the project. `/factory:init` copies it from the plugin's `templates/ticket.md`.
+
+## Location
+
+- Ticket files live in the main checkout at `$FACTORY_HOME/factory/tickets/<id>.md`.
+- A session in a worktree reaches its ticket through the absolute path in `FACTORY_HOME`.
+- Ids are `T-` plus three digits: `T-001`, `T-002`. The next id is one above the highest id in `factory/tickets/` and `factory/archive/`.
+- `/factory:retro` moves a finished ticket to `factory/archive/<id>.md`.
+- In Bash commands, write literal paths and values. Permission rules match the literal command text, so a command that contains `$FACTORY_HOME` or any other variable is denied. Run `printenv | grep ^FACTORY_` to read the values.
+
+## Writers
+
+Each session writes only its own ticket file. Inside a ticket session, the main session and the coder write. The architect, planner and gate agents are read-only. They return text, and the main session writes it into the ticket.
+
+| Field or section | Written by |
+|---|---|
+| `id`, `title`, `line`, `depends_on`, `exclusive`, `files_expected`, `budget_usd`, `created` | `/factory:new` |
+| Request, Acceptance criteria, Knowledge used | `/factory:new` |
+| `branch`, `worktree`, `port`, `database`, `local_mode` | `factory/run.sh` |
+| `session_id` | `/factory:ticket`, from `FACTORY_SESSION_ID` |
+| Architecture note | Main session, from the architect's reply |
+| Plan | Main session, from the planner's reply |
+| Work log, `files_changed` | coder |
+| Gate results, `loop_count` | Main session, from the gate agents' replies |
+| `pr` | `/factory:ticket` |
+| Timestamps | `usage.sh` for agent steps; the main session for `rebase` and `pr` |
+| Needs human | Whoever sets status `needs-human` |
+| Usage table, `tokens_total`, `cost_usd` | `usage.sh` only |
+
+Never edit the Usage table, `tokens_total` or `cost_usd`. The `usage.sh` hook owns them.
+
+## Frontmatter rules
+
+- Keep the YAML valid. Write lists in flow style: `depends_on: [T-001, T-003]`.
+- `line` is one of `feature`, `small`, `bug`.
+- `files_expected` and `files_changed` hold repository-relative paths.
+- `created` is a UTC timestamp.
+
+## Status values
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `ready` | Waiting for the dispatcher | `/factory:new`. The user may return a `needs-human` ticket to `ready` after fixing the cause |
+| `running` | A production line step is working | `/factory:ticket` at start and when the coder resumes after a failed gate |
+| `qc-gate` | The QC gate is checking | `/factory:ticket` |
+| `pr-open` | The PR is open, or written to `factory/logs/<id>-pr.md` in local mode | `/factory:ticket`, and `factory/run.sh` after a stale ticket passes again |
+| `stale` | Another PR merged since this PR opened | `factory/run.sh` after each merge |
+| `needs-human` | The factory stopped and needs a person | `/factory:ticket`, `usage.sh` on budget, `factory/run.sh` on a red baseline |
+| `merged` | The user merged the PR | `factory/run.sh` |
+| `done` | The retro finished and the ticket is archived | `/factory:retro` |
+
+Before every step, read `status`. Stop when it is `needs-human`.
+
+When you set `needs-human`, write the reason under "Needs human". Name the step, the last error and what a person must decide.
+
+## Gate verdicts
+
+Each gate round adds one block under "Gate results":
+
+```markdown
+### Round 1
+- reviewer: PASS | FAIL
+- security: PASS | FAIL
+- qa: PASS | FAIL
+- po: ACCEPT | REJECT
+Findings:
+- [reviewer] major src/routes.js:31, the handler ignores the date filter, apply the filter before the query
+```
+
+- A finding is one line: `[agent] severity file:line, issue, suggested fix`.
+- Severity is `blocker`, `major` or `minor`.
+- A verdict is FAIL when at least one of the agent's findings is `blocker` or `major`. Only `minor` findings give PASS.
+- po runs only after reviewer, security and qa pass. po gives ACCEPT only when every acceptance criterion is met.
+- A gate agent returns its verdict and findings in exactly this format. The main session copies them into the ticket unchanged.
+- With no findings, an agent writes the line `Findings: none`.
+- qa and po add a `Criteria:` list after their verdict line: one line per criterion with its test or its evidence. The main session copies it with the rest of the reply.
+
+## Timestamps
+
+- The Timestamps table has one row per step: `| coder | 2026-12-08T10:02:11Z | 2026-12-08T10:09:40Z |`.
+- The usage hook writes the agent rows: the start when an agent launches, the end when it returns. Agents and the main session never write agent rows.
+- The main session writes rows only for its own steps, `rebase` and `pr`, with times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
+- The row without an end time is the current step. `factory/run.sh status` and the board read it from there.
+- Step names: `architect`, `planner`, `coder`, `reviewer`, `security`, `qa`, `po`, `rebase`, `pr`. Gate rounds follow each other in the table.
+
+## Knowledge used
+
+- One line per item.
+- A memory note: `[[note]]` and the rule copied from it.
+- An ADR or document: its repository path and a one-line summary.
+- The architect, planner, coder and gate agents read memory only through this section.

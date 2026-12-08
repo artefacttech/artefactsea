@@ -1,0 +1,243 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+
+const plugin = join(import.meta.dirname, '..');
+const guard = join(plugin, 'hooks/guard.sh');
+const usage = join(plugin, 'hooks/usage.sh');
+
+function factory({ testCommand = 'true', budget = '3.00' } = {}) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'factory-test-')));
+  const home = join(base, 'main');
+  const worktree = join(base, 'worktree');
+  for (const dir of ['factory/tickets', 'factory/logs', 'factory/memory', 'src']) mkdirSync(join(home, dir), { recursive: true });
+  for (const dir of ['factory/memory', 'src']) mkdirSync(join(worktree, dir), { recursive: true });
+  const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
+  config.commands.test = testCommand;
+  writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config));
+  copyFileSync(join(plugin, 'templates/prices.json'), join(home, 'factory/prices.json'));
+  const ticket = readFileSync(join(plugin, 'templates/ticket.md'), 'utf8')
+    .replace('id: T-000', 'id: T-001')
+    .replace(/^status:.*$/m, 'status: running')
+    .replace(/^budget_usd:.*$/m, `budget_usd: ${budget}`);
+  writeFileSync(join(home, 'factory/tickets/T-001.md'), ticket);
+  return { base, home, worktree };
+}
+
+function hook(script, mode, payload, f, env = {}) {
+  return spawnSync(script, [mode], {
+    input: JSON.stringify({ cwd: f.worktree, session_id: 'session-1', ...payload }),
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      FACTORY_TICKET: 'T-001',
+      FACTORY_HOME: f.home,
+      CLAUDE_PROJECT_DIR: f.worktree,
+      ...env,
+    },
+  });
+}
+
+const edit = (f, path, env) => hook(guard, 'scope', { tool_name: 'Edit', tool_input: { file_path: path } }, f, env);
+const bash = (f, command, agent = 'factory:coder') => hook(guard, 'bash', { tool_name: 'Bash', tool_input: { command }, agent_type: agent }, f);
+
+test('the guard does nothing outside a ticket session', () => {
+  const f = factory();
+  assert.equal(edit(f, '/etc/hosts', { FACTORY_TICKET: '' }).status, 0);
+});
+
+test('scope guard allows the worktree, the own ticket and the own logs', () => {
+  const f = factory();
+  for (const path of [join(f.worktree, 'src/a.js'), 'src/new/dir/b.js', join(f.home, 'factory/tickets/T-001.md'), join(f.home, 'factory/logs/T-001-pr.md'), join(f.home, 'factory/logs/T-001.log')]) {
+    assert.equal(edit(f, path).status, 0, path);
+  }
+});
+
+test('scope guard blocks other places, other tickets and factory state', () => {
+  const f = factory();
+  const blocked = [
+    join(f.base, 'elsewhere.txt'),
+    join(f.home, 'src/a.js'),
+    join(f.home, 'factory/tickets/T-002.md'),
+    join(f.home, 'factory/logs/T-0010.log'),
+    join(f.home, 'factory/usage.csv'),
+    join(f.worktree, 'factory/memory/currency.md'),
+  ];
+  for (const path of blocked) {
+    const result = edit(f, path);
+    assert.equal(result.status, 2, path);
+    assert.match(result.stderr, /factory guard \(T-001\)/);
+  }
+});
+
+test('scope guard follows a symlink that points out of the worktree', () => {
+  const f = factory();
+  mkdirSync(join(f.base, 'outside'));
+  symlinkSync(join(f.base, 'outside'), join(f.worktree, 'link'));
+  assert.equal(edit(f, join(f.worktree, 'link/x.txt')).status, 2);
+});
+
+test('bash guard allows work inside the worktree', () => {
+  const f = factory();
+  for (const command of ['echo hi > notes.txt', 'npm test 2>&1 | tail -5', 'echo hi > /dev/null', 'mkdir -p src/lib && touch src/lib/x.js', 'git push -u origin factory/T-001']) {
+    assert.equal(bash(f, command).status, 0, command);
+  }
+});
+
+test('bash guard blocks writes and directory changes that leave the worktree', () => {
+  const f = factory();
+  const blocked = [
+    `echo hi > ${f.base}/out.txt`,
+    'cp src/a.js "$FACTORY_HOME/factory/memory/x.md"',
+    `sed -i '' s/a/b/ ${f.home}/factory/config.json`,
+    `cd ${f.home} && rm -rf src`,
+    `git -C ${f.home} status`,
+    `mv src ${f.base}/stolen`,
+  ];
+  for (const command of blocked) assert.equal(bash(f, command).status, 2, command);
+});
+
+test('qa may run only the test command and read-only commands', () => {
+  const f = factory({ testCommand: 'npm test' });
+  for (const command of ['npm test', 'npm test 2>&1', 'npm test -- --test-name-pattern=api', 'PORT=3102 npm test', 'git diff main...HEAD', 'grep -rn amount src']) {
+    assert.equal(bash(f, command, 'factory:qa').status, 0, command);
+  }
+  for (const command of ['npm install left-pad', 'rm -rf src', 'npm test > out.txt', 'echo $(whoami)', 'find . -delete', 'git commit -m x', 'node -e 1']) {
+    assert.equal(bash(f, command, 'factory:qa').status, 2, command);
+  }
+});
+
+test('commit guard blocks a commit while tests fail', () => {
+  const f = factory({ testCommand: 'echo "1 failing" && exit 1' });
+  const result = bash(f, 'git add -A && git commit -m "feat: add date filter"');
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /failed, so the commit is blocked/);
+  assert.match(result.stderr, /1 failing/);
+});
+
+test('commit guard allows a commit when tests pass', () => {
+  const f = factory({ testCommand: 'true' });
+  assert.equal(bash(f, 'git add -A && git commit -m "feat: add date filter"').status, 0);
+});
+
+test('commit guard lets a test(red) commit through while tests fail', () => {
+  const f = factory({ testCommand: 'exit 1' });
+  assert.equal(bash(f, 'git commit -m "test(red): reproduce the rounding bug"').status, 0);
+  assert.equal(bash(f, `git commit -m "$(cat <<'EOF'\ntest(red): reproduce the rounding bug\n\nBody.\nEOF\n)"`).status, 0);
+  assert.equal(bash(f, 'git commit -am "fix: round half up"').status, 2);
+});
+
+function transcript(f, name, lines) {
+  const file = join(f.base, name);
+  writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  return file;
+}
+
+const assistant = (id, model, usage, timestamp, extra = {}) => ({ type: 'assistant', timestamp, message: { id, model, usage }, ...extra });
+
+test('usage counts each message once, prices it and updates the ticket', () => {
+  const f = factory();
+  const first = {
+    input_tokens: 10,
+    output_tokens: 100,
+    cache_read_input_tokens: 1000,
+    cache_creation_input_tokens: 2000,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 2000 },
+  };
+  const second = { input_tokens: 5, output_tokens: 50, cache_read_input_tokens: 3000, cache_creation_input_tokens: 0 };
+  const file = transcript(f, 'agent.jsonl', [
+    { type: 'user', timestamp: '2026-12-08T10:00:00Z', message: { content: 'secret prompt text' } },
+    assistant('msg_1', 'claude-sonnet-5-5', first, '2026-12-08T10:00:05Z'),
+    assistant('msg_1', 'claude-sonnet-5-5', first, '2026-12-08T10:00:06Z'),
+    assistant('msg_1', 'claude-sonnet-5-5', first, '2026-12-08T10:00:07Z'),
+    assistant('msg_2', 'claude-sonnet-5-5', second, '2026-12-08T10:01:00Z'),
+  ]);
+  const payload = { agent_type: 'factory:reviewer', agent_id: 'a1', agent_transcript_path: file };
+  for (let run = 0; run < 2; run++) assert.equal(hook(usage, 'subagent', payload, f).status, 0);
+
+  const csvText = readFileSync(join(f.home, 'factory/usage.csv'), 'utf8');
+  const [header, ...rows] = csvText.trim().split('\n');
+  assert.equal(rows.length, 1, 'a rerun replaces the row instead of adding one');
+  const row = Object.fromEntries(header.split(',').map((key, i) => [key, rows[0].split(',')[i]]));
+  assert.deepEqual(
+    [row.ticket_id, row.agent, row.agent_id, row.model, row.input, row.output, row.cache_read, row.cache_create, row.cache_create_1h],
+    ['T-001', 'reviewer', 'a1', 'claude-sonnet-5-5', '15', '150', '4000', '2000', '2000'],
+  );
+  assert.equal(row.cost_usd, '0.009930', '15*2 + 150*10 + 4000*0.1 + 2000*4 micro-dollars');
+  assert.equal(row.started, '2026-12-08T10:00:00Z');
+  assert.equal(row.finished, '2026-12-08T10:01:00Z');
+  assert.doesNotMatch(csvText, /secret/);
+
+  const ticket = readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8');
+  assert.match(ticket, /^tokens_total: 6165$/m);
+  assert.match(ticket, /^cost_usd: 0\.0099$/m);
+  assert.match(ticket, /^\| reviewer \| claude-sonnet-5-5 \| 15 \| 150 \| 4000 \| 2000 \| 0\.0099 \|$/m);
+  assert.match(ticket, /^status: running$/m);
+});
+
+const timestampRows = (f) =>
+  readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8')
+    .split('## Timestamps')[1]
+    .split('\n## ')[0]
+    .split('\n')
+    .filter((line) => /^\| [a-z]/.test(line) && !line.startsWith('| step'))
+    .map((line) => line.split('|').map((cell) => cell.trim()).slice(1, 4));
+
+test('usage opens a Timestamps row when an agent starts and closes it when that agent stops', () => {
+  const f = factory();
+  for (const agent of ['reviewer', 'security', 'qa']) {
+    assert.equal(hook(usage, 'subagent-start', { agent_type: `factory:${agent}`, agent_id: agent }, f).status, 0);
+  }
+  assert.equal(hook(usage, 'subagent-start', { agent_type: '', agent_id: 'helper' }, f).status, 0);
+  const file = transcript(f, 'qa.jsonl', [assistant('q1', 'claude-sonnet-5-5', { input_tokens: 1, output_tokens: 1 }, '2026-12-08T10:00:00Z')]);
+  assert.equal(hook(usage, 'subagent', { agent_type: 'factory:qa', agent_id: 'qa', agent_transcript_path: file }, f).status, 0);
+  let rows = timestampRows(f);
+  assert.deepEqual(rows.map((r) => r[0]), ['reviewer', 'security', 'qa'], 'one row per factory agent, none for the helper');
+  assert.deepEqual(rows.map((r) => Boolean(r[2])), [false, false, true], 'only the qa row is closed');
+  assert.match(rows[2][1], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  assert.equal(hook(usage, 'subagent-start', { agent_type: 'factory:qa', agent_id: 'qa2' }, f).status, 0);
+  assert.equal(hook(usage, 'subagent', { agent_type: 'factory:qa', agent_id: 'qa2', agent_transcript_path: file }, f).status, 0);
+  rows = timestampRows(f);
+  assert.equal(rows.length, 4, 'a second round adds a new row');
+  assert.ok(rows.every((r, i) => (i < 2 ? !r[2] : Boolean(r[2]))), 'the second qa stop closes the newer qa row');
+});
+
+test('usage ignores agents that are not factory agents', () => {
+  const f = factory();
+  const file = transcript(f, 'helper.jsonl', [assistant('m', 'claude-haiku-5-5', { input_tokens: 1, output_tokens: 1 }, '2026-12-08T10:00:00Z')]);
+  assert.equal(hook(usage, 'subagent', { agent_type: '', agent_id: 'x', agent_transcript_path: file }, f).status, 0);
+  assert.equal(existsSync(join(f.home, 'factory/usage.csv')), false);
+});
+
+test('usage at the end of the main session counts a subagent that never reported, once', () => {
+  const f = factory();
+  const main = transcript(f, 'session-1.jsonl', [assistant('m1', 'claude-sonnet-5-5', { input_tokens: 10, output_tokens: 10 }, '2026-12-08T10:00:00Z')]);
+  const subagents = join(f.base, 'session-1', 'subagents');
+  mkdirSync(subagents, { recursive: true });
+  writeFileSync(join(subagents, 'agent-killed.jsonl'), JSON.stringify(assistant('k1', 'claude-opus-5-5', { input_tokens: 100, output_tokens: 1000 }, '2026-12-08T10:01:00Z')) + '\n');
+  writeFileSync(join(subagents, 'agent-killed.meta.json'), JSON.stringify({ agentType: 'factory:coder' }));
+  writeFileSync(join(subagents, 'agent-helper.jsonl'), JSON.stringify(assistant('h1', 'claude-haiku-5-5', { input_tokens: 5, output_tokens: 5 }, '2026-12-08T10:02:00Z')) + '\n');
+  writeFileSync(join(subagents, 'agent-helper.meta.json'), JSON.stringify({ agentType: 'claude-code-guide' }));
+  for (let run = 0; run < 2; run++) assert.equal(hook(usage, 'main', { transcript_path: main }, f).status, 0);
+  const rows = readFileSync(join(f.home, 'factory/usage.csv'), 'utf8').trim().split('\n').slice(1);
+  assert.deepEqual(rows.map((r) => r.split(',')[2]).sort(), ['coder', 'main'], 'the killed coder is counted once and the non-factory helper is not');
+});
+
+test('usage stops the ticket when its cost passes the budget', () => {
+  const f = factory({ budget: '0.001' });
+  const file = transcript(f, 'main.jsonl', [
+    assistant('m1', 'claude-opus-5-5', { input_tokens: 100, output_tokens: 1000 }, '2026-12-08T10:00:00Z'),
+    assistant('side', 'claude-opus-5-5', { input_tokens: 1e6, output_tokens: 1e6 }, '2026-12-08T10:00:01Z', { isSidechain: true }),
+  ]);
+  const result = hook(usage, 'main', { transcript_path: file }, f);
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { continue: false, stopReason: 'factory ticket T-001 reached its budget' });
+  const ticket = readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8');
+  assert.match(ticket, /^status: needs-human$/m);
+  assert.match(ticket, /^cost_usd: 0\.0204$/m, 'the sidechain line is not counted for the main session');
+  assert.match(ticket, /## Needs human\nbudget reached: cost_usd 0\.0204 passed budget_usd 0\.001/);
+});

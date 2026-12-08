@@ -1,0 +1,28 @@
+{
+  "git_host": "{{GIT_HOST}}",
+  "default_branch": "{{DEFAULT_BRANCH}}",
+  "commands": {
+    "install": "{{INSTALL_COMMAND}}",
+    "test": "{{TEST_COMMAND}}",
+    "lint": "{{LINT_COMMAND}}",
+    "build": "{{BUILD_COMMAND}}"
+  },
+  "test_timeout_seconds": 600,
+  "budgets_usd": {
+    "feature": 3.0,
+    "small": 1.0,
+    "bug": 1.5
+  },
+  "slots": {
+    "count": 3,
+    "base_port": 3101
+  },
+  "env_file": ".env",
+  "slot_env": ["PORT={port}"],
+  "slot_setup_command": "",
+  "slot_teardown_command": "",
+  "main_model": "claude-sonnet-5-5",
+  "codegraph": false,
+  "codegraph_index_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 init --yes",
+  "codegraph_update_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 sync --quiet"
+}
