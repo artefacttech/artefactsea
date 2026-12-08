@@ -22,13 +22,14 @@ The full text is `${CLAUDE_PLUGIN_ROOT}/standards/code-standard.md`. This page l
 - Each module has `application/` (one use case per file, plus a `ports` file) and `infrastructure/`. `domain/` and `interface/<protocol>/` are optional.
 - Dependencies point inward. `domain` imports only `domain` and the standard library. `application` imports `domain` and its own ports.
 - Domain and application code import no cloud SDK, web framework, database driver, HTTP client or query engine.
-- Another module is reached only through its public entry (`index.ts`, `__init__.py`).
+- Another module is reached only through its public entry (`index.ts`, `index.js`, `__init__.py`).
 - Only `entrypoints/<deployable>/` import `shared/adapters/*`. `main` starts the process. `composition` reads config and picks adapters.
 - `generated/` comes from `contracts/` through `make gen`. Never edit it by hand. Commit it.
 
 ## Names (section 4)
 
 - TypeScript files kebab-case: `approve-decision.ts`, `.test.ts`, `.int.test.ts`. UI components PascalCase `.tsx` in a `components/` folder.
+- JavaScript files kebab-case too: `approve-decision.js`, `.test.js`, `.int.test.js`. The same rule covers `.mjs` and `.cjs`. ES modules on Node 24.
 - Python and Go files snake_case. Java files PascalCase.
 - A file is named after the one thing it exports.
 - Use cases and commands verb first: `ApproveDecision`, `approve_decision`.

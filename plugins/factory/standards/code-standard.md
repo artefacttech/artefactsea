@@ -55,7 +55,7 @@ The default is a monorepo: one repository per product holds every package, the f
 
 - `product` is `<prod>`: lowercase, matching `^[a-z][a-z0-9]{1,15}$`.
 - `layout` is `monorepo` or `single-service`. In `single-service`, `contracts_version` holds an exact pinned version (`^\d+\.\d+\.\d+$`) and `path` is `.` (section 11). In `monorepo`, `contracts_version` stays empty.
-- `language` is `typescript`, `python`, `java` or `go`.
+- `language` is `typescript`, `javascript`, `python`, `java` or `go`.
 - `kind` is `service`, `job` or `stub`. The name follows section 4.
 - `entrypoints` lists repository-relative paths to each start file.
 
@@ -99,10 +99,10 @@ The dependency rule is required. The folders are not all required. Each module h
   tests/                   unit/ and integration/, or next to the code where the language does that
 ```
 
-- TypeScript, Java and Go use the tree above under `<package>/src/`.
+- TypeScript, JavaScript, Java and Go use the tree above under `<package>/src/`.
 - Python puts the tree under one import root, `<package>/src/<prod>_<package>/`: `modules/<feature>/`, `shared/`, `entrypoints/<deployable_snake>/`, `generated/`. `<deployable_snake>` is the deployable's name with `-` replaced by `_`. Every folder has `__init__.py`.
-- The ports file is a file in `application/` whose base name starts with `ports`: `ports.ts`, `ports.py`, `ports.go`. Java keeps one interface per file in `application/ports/` (section 10).
-- Tests: TypeScript next to the code or in `<package>/tests/{unit,integration}/`. Python in `<package>/tests/{unit,integration}/`.
+- The ports file is a file in `application/` whose base name starts with `ports`: `ports.ts`, `ports.js`, `ports.py`, `ports.go`. Java keeps one interface per file in `application/ports/` (section 10).
+- Tests: TypeScript and JavaScript next to the code or in `<package>/tests/{unit,integration}/`. Python in `<package>/tests/{unit,integration}/`.
 
 Boundary rules:
 - `domain` imports only `domain` and the standard library.
@@ -137,8 +137,8 @@ Files and folders:
 
 | What | Rule | Examples |
 |---|---|---|
-| Source files | the language's own style, written in its profile (section 10) and checked by the regexes in section 9; a file is named after the one thing it exports | `approve-decision.ts`, `approve_decision.py`, `ApproveDecision.java`, `approve_decision.go` |
-| Test files | the language's test convention; integration tests carry a marker the runner can filter | `.test.ts` and `.int.test.ts`; `test_<module>.py` with marker `integration`; `*Test.java` and `*IT.java`; `_test.go` with build tag `integration` |
+| Source files | the language's own style, written in its profile (section 10) and checked by the regexes in section 9; a file is named after the one thing it exports | `approve-decision.ts`, `approve-decision.js`, `approve_decision.py`, `ApproveDecision.java`, `approve_decision.go` |
+| Test files | the language's test convention; integration tests carry a marker the runner can filter | `.test.ts` and `.int.test.ts`; `.test.js` and `.int.test.js`; `test_<module>.py` with marker `integration`; `*Test.java` and `*IT.java`; `_test.go` with build tag `integration` |
 | UI components | PascalCase, one per file, in a `components/` folder | `DecisionTable.tsx` |
 | Folders | lowercase; kebab-case, or snake_case where the language needs importable names | `modules/data-requests/`, `modules/data_requests/` |
 | Docs | kebab-case `.md`; `docs/conventions/denylist.txt` is the one other file allowed | `mapping-versions.md` |
@@ -343,7 +343,7 @@ Mechanical checks, in the order they run:
 | `profiles` | each language in `services.json` has its profile doc and its boundary linter config (section 10) |
 | `file-names` | the regexes below |
 | `import-rings` | runs `commands.boundaries`; fails on a non-zero exit |
-| `environment` | each variable read in a config module starts with `<PROD>_` or `OTEL_` and appears in `docs/conventions/naming.md`. Config modules are files under `shared/config` or named `config.ts`, `config.py`, `settings.py` |
+| `environment` | each variable read in a config module starts with `<PROD>_` or `OTEL_` and appears in `docs/conventions/naming.md`. Config modules are files under `shared/config` or named `config.ts`, `config.js`, `config.mjs`, `config.cjs`, `config.py`, `settings.py` |
 | `branch` | the current branch matches the branch regex or a `branch_exempt` glob |
 | `commits` | every commit title in `<base>..HEAD` follows the commit rule; skipped without `--base` |
 | `generated` | runs `commands.gen`, then `git diff --exit-code -- '*/generated/*'` |
@@ -353,19 +353,30 @@ Mechanical checks, in the order they run:
 | `migrations-order` | every migration added since `<base>` sorts after the newest migration at `<base>`; skipped without `--base` |
 | `contracts-pin` | single-service only: `contracts_version` is an exact version |
 
+The `profiles` check finds each profile this way:
+
+| Language | Profile doc | Boundary linter config counts when |
+|---|---|---|
+| `typescript` | `docs/conventions/typescript.md` | `<package>/eslint.config.{js,mjs,cjs,ts}` exists and contains `boundaries` |
+| `javascript` | `docs/conventions/javascript.md` | `<package>/eslint.config.{js,mjs,cjs}` exists and contains `boundaries` |
+| `python` | `docs/conventions/python.md` | `<package>/.importlinter` exists, or `<package>/pyproject.toml` contains `[tool.importlinter]` |
+| `java` (draft) | `docs/conventions/java.md` | a file under `<package>/src/test/` contains `ArchRule` |
+| `go` (draft) | `docs/conventions/go.md` | `<package>/.go-arch-lint.yml` exists, or `<package>/.golangci.yml` contains `depguard` |
+
 Each violation is `{ "check", "path", "message", "key" }`. `key` is `check:path:message` and stays stable between runs. The markdown report has one line per check, `- <id>: PASS | FAIL | SKIP (<reason>)`, then the violations as `  - <path>: <message>`.
 
 Regexes:
 
 ```
-typescript     ^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.tsx?$        files under <package>/src/, generated/ skipped
-ts component   ^[A-Z][A-Za-z0-9]*\.tsx$                               files under a components/ folder
-python         ^[a-z0-9_]+\.py$                                       files under <package>/src/ and <package>/tests/
+typescript     ^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.tsx?$           files under <package>/src/, generated/ skipped
+ts component   ^[A-Z][A-Za-z0-9]*\.tsx$                                  files under a components/ folder
+javascript     ^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.(js|mjs|cjs)$   files under <package>/src/, generated/ and node_modules/ skipped
+python         ^[a-z0-9_]+\.py$                                          files under <package>/src/ and <package>/tests/
 java           ^[A-Z][A-Za-z0-9]*\.java$
 go             ^[a-z0-9_]+\.go$
-adr            ^\d{4}-[a-z0-9-]+\.md$                                 docs/adr/, except README.md
-doc            ^[a-z0-9]+(-[a-z0-9]+)*\.md$                           other files under docs/, except conventions/denylist.txt
-migration      ^\d{14}_[a-z0-9_]+(\.(up|down))?\.sql$                 db/migrations/
+adr            ^\d{4}-[a-z0-9-]+\.md$                                    docs/adr/, except README.md
+doc            ^[a-z0-9]+(-[a-z0-9]+)*\.md$                              other files under docs/, except conventions/denylist.txt
+migration      ^\d{14}_[a-z0-9_]+(\.(up|down))?\.sql$                    db/migrations/
 branch         ^(feat|fix|refactor|perf|test|docs|build|ci|chore|revert)/[a-z0-9]+(-[a-z0-9]+)*$
 commit title   ^(feat|fix|refactor|perf|test|docs|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: (?![A-Z]).*[^.]$
                and at most 72 characters in all
@@ -386,26 +397,28 @@ Judgement checks, for the reviewer agent (the `standard-review` skill):
 
 ## 10. Language profiles
 
-Each language gets one page, `docs/conventions/<language>.md`, with the rows below. A new language gets its profile before its first code. TypeScript and Python are full profiles. Java and Go are drafts: they define rules and a scaffold, and their check results are warnings that never fail a gate.
+Each language gets one page, `docs/conventions/<language>.md`, with the rows below. A new language gets its profile before its first code. TypeScript, JavaScript and Python are full profiles. Java and Go are drafts: they define rules and a scaffold, and their check results are warnings that never fail a gate.
 
-| Item | TypeScript | Python | Java (draft) | Go (draft) |
-|---|---|---|---|---|
-| Source root | `<package>/src/` | `<package>/src/<prod>_<package>/` | `<package>/src/` | `<package>/src/` |
-| File names | kebab-case, `^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.tsx?$`; components PascalCase | snake_case, `^[a-z0-9_]+\.py$` | PascalCase per class, `^[A-Z][A-Za-z0-9]*\.java$` | lowercase snake_case, `^[a-z0-9_]+\.go$` |
-| Public entry of a module | `index.ts` | `__init__.py` | the package's public classes; the rest package-private | the package's exported names; `internal/` for the rest |
-| Ports | interfaces in `application/ports.ts` | `typing.Protocol` classes in `application/ports.py` | interfaces in `application/ports/`, one per file | interfaces in `application/ports.go` |
-| Boundary linter | eslint-plugin-boundaries in `<package>/eslint.config.{js,mjs,cjs,ts}` | import-linter layers and independence contracts in `<package>/.importlinter` or `[tool.importlinter]` in `pyproject.toml` | ArchUnit `ArchRule` tests under `<package>/src/test/` | `internal/` packages plus golangci-lint `depguard` in `<package>/.golangci.yml`, or go-arch-lint in `<package>/.go-arch-lint.yml` |
-| Lint and format | typescript-eslint strict type-checked, Prettier | ruff (lint and format) | Checkstyle or Spotless | gofmt, golangci-lint |
-| Type check | `tsc --noEmit` with `strict` | mypy or pyright in strict mode | the compiler | the compiler and `go vet` |
-| Validation at boundaries | Zod | pydantic or jsonschema | Jakarta Bean Validation | a JSON Schema validator |
-| Tests | Vitest | pytest | JUnit 5 | `go test` |
-| Integration marker | `.int.test.ts` | `@pytest.mark.integration` | `*IT.java` | build tag `integration` |
-| Context propagation | `AsyncLocalStorage` | `contextvars` | the framework's request scope | `context.Context` |
-| Money | a decimal library (decimal.js or big.js), never `number` | `decimal.Decimal` | `BigDecimal` | a decimal package (shopspring/decimal) |
-| Lockfile and frozen install | `package-lock.json` with `npm ci`, or `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` | `uv.lock` with `uv sync --locked`, or `poetry.lock` with `poetry check --lock` | Gradle dependency locking (`gradle.lockfile`) | `go.sum` with `go mod verify` |
-| Toolchain version file | `.nvmrc` | `.python-version` | `.java-version` or the build file | `go.mod` |
+| Item | TypeScript | JavaScript | Python | Java (draft) | Go (draft) |
+|---|---|---|---|---|---|
+| Source root | `<package>/src/` | `<package>/src/` | `<package>/src/<prod>_<package>/` | `<package>/src/` | `<package>/src/` |
+| File names | kebab-case, `^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.tsx?$`; components PascalCase | kebab-case `.js`, `.mjs` or `.cjs`, with `.test` and `.int.test`; the `javascript` regex in section 9 | snake_case, `^[a-z0-9_]+\.py$` | PascalCase per class, `^[A-Z][A-Za-z0-9]*\.java$` | lowercase snake_case, `^[a-z0-9_]+\.go$` |
+| Public entry of a module | `index.ts` | `index.js` | `__init__.py` | the package's public classes; the rest package-private | the package's exported names; `internal/` for the rest |
+| Ports | interfaces in `application/ports.ts` | JSDoc `@typedef` types, or documented objects, in `application/ports.js` | `typing.Protocol` classes in `application/ports.py` | interfaces in `application/ports/`, one per file | interfaces in `application/ports.go` |
+| Boundary linter | eslint-plugin-boundaries in `<package>/eslint.config.{js,mjs,cjs,ts}` | eslint-plugin-boundaries in `<package>/eslint.config.{js,mjs,cjs}` | import-linter layers and independence contracts in `<package>/.importlinter` or `[tool.importlinter]` in `pyproject.toml` | ArchUnit `ArchRule` tests under `<package>/src/test/` | `internal/` packages plus golangci-lint `depguard` in `<package>/.golangci.yml`, or go-arch-lint in `<package>/.go-arch-lint.yml` |
+| Lint and format | typescript-eslint strict type-checked, Prettier | ESLint, Prettier | ruff (lint and format) | Checkstyle or Spotless | gofmt, golangci-lint |
+| Type check | `tsc --noEmit` with `strict` | none required; `tsc --noEmit` with `checkJs` over the JSDoc types where the team opts in | mypy or pyright in strict mode | the compiler | the compiler and `go vet` |
+| Validation at boundaries | Zod | Zod | pydantic or jsonschema | Jakarta Bean Validation | a JSON Schema validator |
+| Tests | Vitest | `node:test` or Vitest | pytest | JUnit 5 | `go test` |
+| Integration marker | `.int.test.ts` | `.int.test.js` | `@pytest.mark.integration` | `*IT.java` | build tag `integration` |
+| Context propagation | `AsyncLocalStorage` | `AsyncLocalStorage` | `contextvars` | the framework's request scope | `context.Context` |
+| Money | a decimal library (decimal.js or big.js), never `number` | a decimal library (decimal.js or big.js), never `number` | `decimal.Decimal` | `BigDecimal` | a decimal package (shopspring/decimal) |
+| Lockfile and frozen install | `package-lock.json` with `npm ci`, or `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` | `package-lock.json` with `npm ci`, or `pnpm-lock.yaml` with `pnpm install --frozen-lockfile` | `uv.lock` with `uv sync --locked`, or `poetry.lock` with `poetry check --lock` | Gradle dependency locking (`gradle.lockfile`) | `go.sum` with `go mod verify` |
+| Toolchain version file | `.nvmrc` | `.nvmrc` | `.python-version` | `.java-version` or the build file | `go.mod` |
 
 Use go-arch-lint for Go when the `depguard` globs grow hard to read.
+
+JavaScript code is ES modules on Node 24: `"type": "module"` in `package.json`, and relative imports carry the `.js` extension. A `.cjs` file is only for a tool that cannot load an ES module. A port is a JSDoc `@typedef` that names each method, or an exported object whose methods carry JSDoc. The fake of a port has the same methods.
 
 ## 11. Single-service repository
 
@@ -457,6 +470,7 @@ Plugin checks in this mode: `services.json` lists this repository's deployables 
 | Validation errors | `errors[]` without an item shape | each item has `detail` and a JSON Pointer `pointer`, or `parameter` for a query, path or header parameter | the shape of the RFC 9457 example | https://www.rfc-editor.org/rfc/rfc9457.html |
 | Names in code and docs | a mechanical check | a judgement check for the reviewer, with an optional `docs/conventions/denylist.txt` | a script cannot tell a customer name from an ordinary word | none (factory decision) |
 | Java and Go profiles | starting points | drafts: rules and scaffold, warnings only, never a failing gate | no production project has proven them yet | none (factory decision) |
+| JavaScript profile | none | a full profile: ES modules on Node 24, kebab-case `.js`, `.mjs` and `.cjs` files, `index.js` entries, JSDoc ports, eslint-plugin-boundaries, ESLint and Prettier, Zod, `node:test` or Vitest, `AsyncLocalStorage`, `.nvmrc`; checks `profiles`, `file-names` and `environment` cover it | a plain JavaScript repository otherwise got almost no checks | https://nodejs.org/api/esm.html, https://nodejs.org/api/test.html, https://nodejs.org/api/async_context.html |
 | Contracts pin | stated for single-service mode | check `contracts-pin` | a version range lets `gen` output drift | none (factory decision) |
 | Task names | `gen`, `lint`, `test`, `test-integration`, `test-contract`, `up`, `migrate` | adds `check-standard`, `secrets`, `deps-check` | the checks call the same names in every repository | none (factory decision) |
 | Check modes | pass or fail | `off`, `report`, `gate`, with a baseline file | an existing repository adopts the standard without a red build on day one | none (factory decision) |

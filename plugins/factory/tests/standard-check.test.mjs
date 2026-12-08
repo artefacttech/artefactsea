@@ -514,6 +514,112 @@ test('a compliant Python package passes layout, profiles, file-names, environmen
   assert.deepEqual(paths(result(report, 'file-names')), ['worker/tests/unit/TestBilling.py']);
 });
 
+const JS_API = {
+  name: 'acme-api',
+  description: 'Public HTTP API',
+  language: 'javascript',
+  package: 'api',
+  path: '.',
+  kind: 'service',
+  entrypoints: ['src/entrypoints/acme-api/main.js'],
+};
+
+const JAVASCRIPT = {
+  'services.json': services([JS_API], { layout: 'single-service', contracts_version: '1.0.0' }),
+  'factory/config.json': { standard: standard() },
+  'package.json': { name: 'acme-api', type: 'module' },
+  'package-lock.json': { lockfileVersion: 3 },
+  'eslint.config.js': "import boundaries from 'eslint-plugin-boundaries';\nexport default [{ plugins: { boundaries } }];\n",
+  'src/modules/receipts/index.js': "export { recordReceipt } from './application/record-receipt.js';\n",
+  'src/modules/receipts/application/ports.js': '/** @typedef {{ save(receipt: object): Promise<void> }} ReceiptStore */\nexport {};\n',
+  'src/modules/receipts/application/record-receipt.js': 'export const recordReceipt = () => {};\n',
+  'src/modules/receipts/application/record-receipt.test.js': '',
+  'src/modules/receipts/infrastructure/sql-receipt-store.js': 'export class SqlReceiptStore {}\n',
+  'src/modules/receipts/infrastructure/sql-receipt-store.int.test.js': '',
+  'src/shared/config/config.js': 'export const config = { db: process.env.ACME_DB_PATH };\n',
+  'src/shared/logging/legacy-logger.cjs': 'module.exports = {};\n',
+  'src/entrypoints/acme-api/main.js': '',
+  'src/entrypoints/acme-api/composition.mjs': '',
+  'src/generated/OpenApiTypes.js': '',
+  'docs/conventions/javascript.md': '# JavaScript profile\n',
+  'docs/conventions/naming.md': '`ACME_DB_PATH` `OTEL_SERVICE_NAME`\n',
+  'docs/components/acme-api.md': '# acme-api\n',
+};
+const JS_CHECKS = 'layout,profiles,file-names,environment,supply-chain,contracts-pin';
+
+test('a compliant JavaScript single-service repository passes the file checks and the gate', () => {
+  const root = repo(JAVASCRIPT, { overrides: { 'factory/config.json': { standard: standard({ mode: 'gate' }) } } });
+  const { status, report } = checkJson(root, ['--checks', JS_CHECKS]);
+  assert.equal(status, 0);
+  for (const c of report.checks) {
+    assert.equal(c.status, 'PASS', `${c.id}: ${JSON.stringify(c.violations)}`);
+    assert.deepEqual(c.warnings, [], `${c.id}: javascript is a full profile, not a draft`);
+  }
+});
+
+test('services.json accepts javascript and still rejects an unknown language', () => {
+  const root = repo(JAVASCRIPT, { overrides: { 'services.json': services([{ ...JS_API, language: 'ruby' }], { layout: 'single-service', contracts_version: '1.0.0' }) } });
+  const layout = result(checkJson(root, ['--checks', 'layout']).report, 'layout');
+  assert.equal(layout.status, 'FAIL');
+  assert.deepEqual(paths(layout), ['services.json']);
+  assert.match(messages(layout)[0], /"ruby", expected one of typescript, javascript, python, java, go/);
+});
+
+test('a JavaScript package needs its profile doc and an eslint.config.{js,mjs,cjs} that uses boundaries', () => {
+  const root = repo(JAVASCRIPT, { overrides: { 'docs/conventions/javascript.md': null, 'eslint.config.js': 'export default [];\n' } });
+  const profiles = () => result(checkJson(root, ['--checks', 'profiles']).report, 'profiles');
+  const failed = profiles();
+  assert.equal(failed.status, 'FAIL');
+  assert.deepEqual(paths(failed), ['docs/conventions/javascript.md', '.']);
+  assert.match(messages(failed)[1], /eslint\.config\.\{js,mjs,cjs\} that uses boundaries/);
+
+  write(root, { 'docs/conventions/javascript.md': '# JavaScript profile\n', 'eslint.config.js': null, 'eslint.config.cjs': "module.exports = [{ plugins: { boundaries: require('eslint-plugin-boundaries') } }];\n" });
+  assert.equal(profiles().status, 'PASS', 'eslint.config.cjs counts');
+
+  write(root, { 'eslint.config.cjs': null, 'eslint.config.ts': "import boundaries from 'eslint-plugin-boundaries';\n" });
+  assert.deepEqual(paths(profiles()), ['.'], 'eslint.config.ts is a TypeScript config, not a JavaScript one');
+});
+
+test('file-names checks .js, .mjs and .cjs under src/ and skips generated/, node_modules/ and files outside src/', () => {
+  const root = repo(JAVASCRIPT, {
+    overrides: {
+      'src/modules/receipts/application/RecordReceipt.js': '',
+      'src/shared/config/load_config.mjs': '',
+      'src/entrypoints/acme-api/Main.cjs': '',
+      'src/generated/Bad_Name.js': '',
+      'src/node_modules/left-pad/LeftPad.js': '',
+      'test/ApiTest.js': '',
+      'scripts/Seed_Data.mjs': '',
+    },
+  });
+  const names = result(checkJson(root, ['--checks', 'file-names']).report, 'file-names');
+  assert.equal(names.status, 'FAIL');
+  assert.deepEqual(paths(names).sort(), [
+    'src/entrypoints/acme-api/Main.cjs',
+    'src/modules/receipts/application/RecordReceipt.js',
+    'src/shared/config/load_config.mjs',
+  ]);
+  assert.match(messages(names)[0], /\(js\|mjs\|cjs\)/);
+});
+
+test('environment reads config.js, config.mjs and config.cjs, and files under shared/config', () => {
+  const root = repo(JAVASCRIPT, {
+    overrides: {
+      'src/shared/config/config.js': 'export const config = { db: process.env.ACME_DB_PATH, port: process.env.PORT };\n',
+      'tools/config.mjs': "export const key = process.env['ACME_SIGNING_KEY'];\n",
+      'scripts/config.cjs': 'module.exports = { otel: process.env.OTEL_SERVICE_NAME };\n',
+      'src/server.js': 'const port = process.env.PORT;\n',
+    },
+  });
+  const environment = result(checkJson(root, ['--checks', 'environment']).report, 'environment');
+  assert.equal(environment.status, 'FAIL');
+  assert.deepEqual(environment.violations.map((v) => `${v.path} ${v.message}`).sort(), [
+    'src/shared/config/config.js:1 PORT does not start with ACME_ or OTEL_',
+    'src/shared/config/config.js:1 PORT is not listed in docs/conventions/naming.md',
+    'tools/config.mjs:1 ACME_SIGNING_KEY is not listed in docs/conventions/naming.md',
+  ]);
+});
+
 test('without factory/config.json the block comes from .factory-standard.json', () => {
   const root = repo(TYPESCRIPT, {
     overrides: { 'factory/config.json': null, '.factory-standard.json': { mode: 'gate', commands: PASSING_COMMANDS }, 'docs/conventions/typescript.md': null },

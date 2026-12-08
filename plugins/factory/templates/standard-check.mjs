@@ -26,7 +26,7 @@ const CHECK_IDS = [
   'contracts-pin',
 ];
 const MODES = ['off', 'report', 'gate'];
-const LANGUAGES = ['typescript', 'python', 'java', 'go'];
+const LANGUAGES = ['typescript', 'javascript', 'python', 'java', 'go'];
 const DRAFT = new Set(['java', 'go']);
 const DEFAULTS = {
   mode: 'report',
@@ -49,6 +49,7 @@ const OUTPUT_LINES = 20;
 const NAME_RULES = {
   typescript: /^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.tsx?$/,
   component: /^[A-Z][A-Za-z0-9]*\.tsx$/,
+  javascript: /^[a-z0-9]+(-[a-z0-9]+)*(\.int)?(\.test)?\.(js|mjs|cjs)$/,
   python: /^[a-z0-9_]+\.py$/,
   java: /^[A-Z][A-Za-z0-9]*\.java$/,
   go: /^[a-z0-9_]+\.go$/,
@@ -272,7 +273,7 @@ function createContext(opts, settings) {
   return ctx;
 }
 
-// TypeScript, Java and Go keep the tree in <package>/src/; Python in the import root <package>/src/<prod>_<package>/.
+// TypeScript, JavaScript, Java and Go keep the tree in <package>/src/; Python in the import root <package>/src/<prod>_<package>/.
 function sourceRoot(ctx, pkg) {
   const src = posix.join(pkg.path, 'src');
   return pkg.language === 'python' ? posix.join(src, `${ctx.product}_${snake(pkg.name)}`) : src;
@@ -317,6 +318,10 @@ const PROFILES = {
   typescript: {
     expected: 'eslint.config.{js,mjs,cjs,ts} that uses boundaries',
     found: (ctx, dir) => ['js', 'mjs', 'cjs', 'ts'].some((ext) => contains(ctx.root, posix.join(dir, `eslint.config.${ext}`), 'boundaries')),
+  },
+  javascript: {
+    expected: 'eslint.config.{js,mjs,cjs} that uses boundaries',
+    found: (ctx, dir) => ['js', 'mjs', 'cjs'].some((ext) => contains(ctx.root, posix.join(dir, `eslint.config.${ext}`), 'boundaries')),
   },
   python: {
     expected: '.importlinter, or [tool.importlinter] in pyproject.toml',
@@ -369,6 +374,9 @@ function nameRule(ctx, file) {
       const inComponents = file.slice(src.length).split('/').slice(0, -1).includes('components');
       return { rules: inComponents ? [NAME_RULES.component, NAME_RULES.typescript] : [NAME_RULES.typescript], language: 'typescript' };
     }
+    if (pkg.language === 'javascript' && /\.[cm]?js$/.test(name) && under(file, src)) {
+      return { rules: [NAME_RULES.javascript], language: 'javascript' };
+    }
     if (pkg.language === 'python' && name.endsWith('.py') && (under(file, src) || under(file, posix.join(pkg.path, 'tests')))) {
       return { rules: [NAME_RULES.python], language: 'python' };
     }
@@ -406,7 +414,8 @@ function runCommand(ctx, id, key) {
   return { ...outcome(id, [issue(id, path, `\`${command}\` ${how}`)]), output };
 }
 
-const isConfigModule = (file) => /(^|\/)shared\/config\//.test(file) || ['config.ts', 'config.py', 'settings.py'].includes(posix.basename(file));
+const CONFIG_NAMES = ['config.ts', 'config.js', 'config.mjs', 'config.cjs', 'config.py', 'settings.py'];
+const isConfigModule = (file) => /(^|\/)shared\/config\//.test(file) || CONFIG_NAMES.includes(posix.basename(file));
 
 // Returns each read as { name, line }.
 function envReads(file, text) {
