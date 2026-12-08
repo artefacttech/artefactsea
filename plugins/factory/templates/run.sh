@@ -26,6 +26,10 @@ command -v node >/dev/null 2>&1 || {
   echo "factory/run.sh needs Node.js 18 or later." >&2
   exit 1
 }
+# top, follow and monitor show the agents at work. factory/monitor.mjs holds them: they need the terminal on stdin.
+case "$1" in
+  top | follow | monitor) exec node "$(dirname "$0")/monitor.mjs" "$@" ;;
+esac
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';

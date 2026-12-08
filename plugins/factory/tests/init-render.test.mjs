@@ -49,6 +49,7 @@ const TREE = [
   'factory/prices.json',
   'factory/session-settings.json',
   'factory/standard-check.mjs',
+  'factory/monitor.mjs',
   'factory/launchd/factory-watch.plist',
   'factory/usage.csv',
   'factory/BOARD.md',
@@ -135,6 +136,7 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(read(root, 'factory/usage.csv').split('\n')[0].split(',')[0], 'ticket_id');
   assert.equal(read(root, 'factory/memory/INDEX.md'), '');
   assert.equal(read(root, 'factory/standard-check.mjs'), template('templates/standard-check.mjs'));
+  assert.equal(read(root, 'factory/monitor.mjs'), template('templates/monitor.mjs'));
   assert.equal(read(root, 'docs/conventions/code-standard.md'), template('standards/code-standard.md'));
   const ignore = read(root, '.gitignore').split('\n');
   assert.equal(ignore[0], 'node_modules/', 'the project line stays first');
@@ -286,6 +288,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   // no standard block, a changed budget, a custom board_sync.sh, and runtime state.
   writeFileSync(join(root, 'factory/run.sh'), '#!/bin/sh\n# factory/run.sh from the factory plugin 1.0.0.\n');
   rmSync(join(root, 'factory/standard-check.mjs'));
+  rmSync(join(root, 'factory/monitor.mjs'));
   rmSync(join(root, 'factory/launchd'), { recursive: true });
   const settings = readJson(root, '.claude/settings.json');
   settings.permissions.allow.push('Bash(make deploy-preview)');
@@ -338,6 +341,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
     'a 1.2 project gets the unattended mode keys with their defaults',
   );
   assert.equal(r.verbs['factory/launchd/factory-watch.plist'], 'created', 'and the launchd template');
+  assert.equal(r.verbs['factory/monitor.mjs'], 'created', 'a 1.3 project gets the monitor');
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
   for (const [rel, content] of Object.entries(untouched)) assert.equal(read(root, rel), content, `${rel} changed`);
 

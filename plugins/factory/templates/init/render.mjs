@@ -104,6 +104,7 @@ const COPIES = [
   ['templates/prices.json', 'factory/prices.json'],
   ['templates/session-settings.json', 'factory/session-settings.json'],
   ['templates/standard-check.mjs', 'factory/standard-check.mjs'],
+  ['templates/monitor.mjs', 'factory/monitor.mjs'],
   ['templates/launchd/factory-watch.plist', 'factory/launchd/factory-watch.plist'],
   ['standards/code-standard.md', 'docs/conventions/code-standard.md'],
   ['templates/rules/code-standard.md', '.claude/rules/code-standard.md'],
