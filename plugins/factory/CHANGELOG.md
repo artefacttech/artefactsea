@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.0 (2026-12-09)
+
+The factory runs unattended. Before, `run.sh` stopped at "no startable ticket left", and after each merge a person reran it, ran `/factory:retro` with hand-made permissions, and pulled the main checkout past the modified `BOARD.md` and `usage.csv`.
+
+- New `factory/run.sh watch [--interval <seconds>] [--local] [--once]`: a fixed loop, no model and no outside tool. Each tick checks merges through the host adapter, syncs the main checkout, starts one retro, fills free slots with the `parallel` rules without waiting for running sessions, and rewrites the board. One line per event on stdout and in `factory/logs/watch.log`. The README section "Unattended mode" describes it.
+- One watcher per checkout through `factory/.watch.lock`, which holds the pid. A dead owner's lock is taken over. The first SIGINT or SIGTERM stops new work and waits for the sessions. The second ends them. `sequential` and `parallel` refuse to start next to a live watcher.
+- Checkout sync: only a fast-forward of the default branch, only with `BOARD.md` and `usage.csv` as the changed tracked files. It saves the local usage rows, restores both files, fast-forwards, adds back the rows the new file lacks and rebuilds the board. It never stashes, resets or forces.
+- New `factory/run.sh retro <id>`. `run.sh` takes the retro lock, creates and removes the retro worktree, runs the install command, copies `usage.csv` and the board, and starts `/factory:retro` headless with `FACTORY_TICKET=retro-<id>` and `FACTORY_RETRO=1`. It sets the ticket `done` only when the retro PR exists. The `retro` skill has a section for this mode. The session settings get a `retro` block, and the guard lets a retro session write its worktree, `factory/memory/` and `factory/archive/<id>.md` there, and its own logs.
+- `auto_retro` (default `true`) starts a retro for a merged ticket without an archive copy while no `factory/retro-*` or `factory/seed-*` PR is open. A retro that ends without a PR is not repeated.
+- `notify_command` (default `""`) runs through `/bin/sh` on `needs-human`, `pr-opened`, `retro-pr-opened` and `retro-failed`, with the values in `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL`, never in the command text. A failure is logged.
+- `factory/run.sh watch --print-launchd` prints the launchd agent from the new `templates/launchd/factory-watch.plist`, with a `PATH` built from the tools found at print time, and the two `launchctl` commands. It writes nothing into `~/Library`.
+- New config keys `watch_interval_seconds` (300), `auto_retro` (true), `retro_budget_usd` (1.00) and `notify_command` (""). `/factory:init --upgrade` adds them. Init copies the launchd template and ignores `factory/.watch.lock`.
+- The project rules allow `factory/run.sh watch` for the person. Sessions never get it: `run.sh` drops it from the copied project rules, the session rules deny `run.sh watch` and `run.sh retro`, and the guard denies both.
+
+What a live run must still prove: a real `claude -p "/factory:retro <id>"` session in the sandbox writes its tests, memory and archive copy, commits, pushes and opens the retro PR within 1.00 USD; the checkout sync after a real retro PR merge; the launchd agent loaded with `launchctl bootstrap`, with `claude` and the host CLI on its `PATH` and the keychain credential helper working; and a `notify_command` that reaches Slack.
+
 ## 1.2.0 (2026-12-09)
 
 The factory works with GitHub, GitLab, Bitbucket, Azure DevOps and Gitea. Before, only GitHub and GitLab worked.
