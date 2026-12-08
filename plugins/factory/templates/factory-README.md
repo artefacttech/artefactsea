@@ -15,6 +15,9 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 | `factory/run.sh watch` | Runs the factory unattended: merge check, pull, retro and free slots, every 5 minutes by default |
 | `factory/run.sh watch --print-launchd` | Prints a launchd agent that keeps the watcher running on macOS |
 | `factory/run.sh status` | Step, loop count, time, cost and PR per ticket |
+| `factory/run.sh top` | Live dashboard: the agent at work in each open ticket, its latest action, times and cost |
+| `factory/run.sh follow T-001` | Prints the events of T-001 as they happen, like `tail -f` |
+| `factory/run.sh monitor` | `top` and one `follow` pane per running ticket, in tmux |
 | `factory/run.sh board` | Regenerates `factory/BOARD.md` |
 | `factory/run.sh report` | Tokens and cost per ticket, agent and line |
 | `factory/run.sh memcheck` | Checks memory links and `factory/memory/INDEX.md` |
@@ -58,6 +61,14 @@ To keep it running on macOS, run `factory/run.sh watch --print-launchd`. It prin
 `notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `retro-pr-opened` and `retro-failed`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
 
 A person still merges every PR, handles `needs-human` tickets and approves seed PRs.
+
+## Watching the agents
+
+- `factory/run.sh top` redraws the open tickets every 2 seconds: the agent at work, its latest action, how long ago, the elapsed time, the gate round, the cost and the PR. `●` means the ticket's log changed in the last minute. `!` means a `running` or `qc-gate` ticket's log has been silent for over 10 minutes: follow it, or read its log. `q` quits. A number follows that ticket.
+- `factory/run.sh follow <id>` prints one line per event of `factory/logs/<id>.log`: agent launches, tool calls, agent reports, gate verdicts and the session result with its cost. It starts with the last 30 events. `--from-start` prints them all. It exits at the session's result line. `--follow` keeps watching.
+- `factory/run.sh monitor` opens the tmux session `factory-<project folder>` with `top` and one `follow` pane per running ticket. Panes open and close as tickets start and stop. Detach with Ctrl-b d. Without tmux it runs `top`. Install tmux with `brew install tmux` on macOS or `sudo apt install tmux` on Debian and Ubuntu.
+
+They only read files. They do not run inside a factory session.
 
 ## Git host
 

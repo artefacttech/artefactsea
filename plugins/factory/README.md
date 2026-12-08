@@ -281,6 +281,84 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 - `launchctl bootout` sends SIGTERM and kills the watcher 20 seconds later, launchd's default `ExitTimeOut`. The sessions it started run on alone, without the follow-up of `run.sh`: no `needs-human` on a session that ends mid-line, and no notification. Stop the agent while the board shows no running ticket.
 - The loop ran only against the fake `claude` and the fake `gh` of the tests. See the CHANGELOG for what a live run must still prove.
 
+## Watching the agents
+
+Three commands show a person that the agents work: `top`, `follow` and `monitor`. They live in `factory/monitor.mjs`, and `run.sh` hands them over. They read the ticket files, the ticket logs, `factory/usage.csv` and the lock files. They write nothing and start no session. They refuse to run inside a factory session.
+
+### top
+
+```
+factory/run.sh top
+```
+
+A full-screen dashboard. It redraws every 2 seconds and fits the terminal width. It restores the terminal when it exits, also on Ctrl-C.
+
+- The header shows the project, the time, whether the watcher in `factory/.watch.lock` runs, today's spend from `factory/usage.csv`, and the tickets per status.
+- One row per ticket that is not `done` or `merged`, running tickets first. A row shows the line, the status, the agent at work, its latest action in plain words, how long ago that was, the elapsed time, the gate round, the cost so far and the PR.
+- The agent at work is the newest agent the main session launched whose report has not arrived, else `main`. `qa +2` means two more agents work next to it, as in the gate.
+- The latest action reads like `Bash: npm test`, `Read src/routes.js` or `running tests: npm test`. The last one is a test command that has not returned yet.
+- `●` marks a ticket whose log changed in the last minute. `!` marks a `running` or `qc-gate` ticket whose log has been silent for over 10 minutes, or that has no log.
+- A `needs-human` row shows the first line of its reason. A `pr-open` row shows how its last session ended.
+- The last 8 lines of `factory/logs/watch.log` follow the table, when a watcher has run.
+- `q` quits. A number opens that ticket in `follow`. `q` there comes back to `top`.
+
+`factory/run.sh top --once` prints one frame and exits. So does `top` when its output goes to a pipe. `--width <columns>` sets the width of that frame. Narrow terminals drop the PR column first, then the line, the gate round, the elapsed time, the cost and the time since the action.
+
+### follow
+
+```
+factory/run.sh follow T-013
+factory/run.sh follow T-013 --from-start
+```
+
+A live stream of one ticket log, like `tail -f`. Each event is one line: the time, the agent in its own color, and what happened. The agent launches with its task, each tool call, the agent reports with their first line, the gate verdicts and the session result with its cost:
+
+```
+23:34:29  reviewer   launched: Review T-013 round 1
+23:34:31  security   launched: Security check T-013 round 1
+23:34:32  qa         launched: QA T-013 round 1
+23:34:35  qa         Bash: npm test
+23:34:36  security   finished: security: PASS
+23:34:43  qa         finished: qa: PASS
+23:34:45  reviewer   finished: reviewer: PASS
+23:34:53  po         launched: PO acceptance T-013
+23:35:01  po         finished: po: ACCEPT
+```
+
+- Without `--from-start` it prints the last 30 events, then follows.
+- It stops at the session's result line, so it also prints a finished log and exits. `--follow` keeps watching for the next session of the ticket, as after a rerun.
+- It also stops when the ticket no longer runs and its log has been quiet for a minute.
+- A failed tool call or a denied one prints its first line. Tool results never print.
+- `follow retro-T-012` follows a retro session.
+
+### monitor
+
+```
+factory/run.sh monitor
+```
+
+With tmux, `monitor` opens the tmux session `factory-<project folder>`, or attaches to it when it runs. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
+
+Without tmux, `monitor` prints one line with the install command and runs `top`. Install tmux:
+
+- macOS: `brew install tmux`
+- Debian and Ubuntu: `sudo apt install tmux`
+- Fedora: `sudo dnf install tmux`
+
+### How it reads the logs
+
+- A ticket log is the `stream-json` output of `claude -p`. Each run appends a session to it.
+- The main session launches agents with the Agent tool. A subagent's events carry `parent_tool_use_id`, the id of that Agent call. Its report is the tool result of the same call.
+- `top` keeps a file offset per log and reads only the new bytes, so a redraw stays cheap with many tickets.
+- A partial last line waits for its newline. A line that is no JSON, such as a warning on stderr, prints as `stderr`. Unknown event types print nothing. A line over 16 MiB is skipped.
+- Logs from older plugin versions work: the `Task` tool name, subagent events without a launch line, and several sessions in one log.
+
+### Limits
+
+- The cost column is `cost_usd` of the ticket. The usage hook updates it when an agent finishes, so the main session's share arrives at its end.
+- Today's spend counts the `usage.csv` rows that finished today, local time.
+- The tests ran `top`, `follow` and `monitor` against recorded logs and a fake `tmux`. See the CHANGELOG for what a live run must still prove.
+
 ## Models
 
 | Tier | Model | Agents |
