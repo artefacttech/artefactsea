@@ -18,6 +18,10 @@ function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budge
   const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
   config.commands.test = testCommand;
   config.commands.lint = lintCommand;
+  // Init fills the template's {{...}} commands. A project without a fast suite has an empty test_fast.
+  config.commands.test_fast = '';
+  config.commands.build = '';
+  config.commands.install = '';
   config.sandbox = sandbox;
   Object.assign(config.commands, commands);
   Object.assign(config, extra);
