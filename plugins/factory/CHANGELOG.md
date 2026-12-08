@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0 (2026-12-09)
+
+The factory works with GitHub, GitLab, Bitbucket, Azure DevOps and Gitea. Before, only GitHub and GitLab worked.
+
+- New host adapter in `factory/run.sh`: `pr create`, `pr view`, `pr comments` and `pr repo`. One result shape for every host. `git_host` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. The new key `git_host_url` holds the base URL of a self-hosted or enterprise host. The README section "Git hosts" lists what each host needs.
+- github goes through `gh`, gitlab through `glab`, azure through `az` with the azure-devops extension. Bitbucket Cloud, Bitbucket Data Center and Gitea go through their REST APIs with the credential git push uses.
+- No verb can merge, close, approve or delete. In a ticket session `pr create` refuses a head other than `factory/<ticket>`, and an open PR for the branch answers with its URL instead of a second PR.
+- Skills and agents call `factory/run.sh pr` instead of `gh` or `glab`. The guard denies `gh`, `glab`, `tea`, `az repos`, `az devops`, `curl` to a git host and `git credential` in ticket sessions. Session rules deny `Bash(git credential *)`.
+- The Bash sandbox runs `<FACTORY_HOME>/factory/run.sh pr *` outside it instead of `gh pr create` and `gh pr view`, and no longer allows github.com or api.github.com.
+- The merge check in `sequential`, `parallel` and `status` uses the adapter. Before, a GitLab merge request passed as a URL was never found, because `glab mr view` takes no URL.
+- A ticket that a person sends back to `ready` after review comments reads them with `run.sh pr comments`, and the coder answers them with `receiving-code-review`.
+- `/factory:init` detects the host from the remote, asks for any other host, and records `git_host_url`. `--upgrade` adds `git_host_url` to an older `factory/config.json`. The project rules deny the merge commands of `az repos`, `tea` and `gt`, `glab api` and `az devops invoke`, and reads of `~/.azure`, `~/.git-credentials`, `~/.config/glab-cli` and `~/.config/tea`.
+
 ## 1.1.3 (2026-12-08)
 
 Fixes from the first real retros, on the pilot's T-003 and T-002, and the round limit of proof run 5.
