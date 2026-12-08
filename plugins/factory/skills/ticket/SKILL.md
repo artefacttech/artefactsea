@@ -13,7 +13,7 @@ You are the main session for ticket `$ARGUMENTS`. You coordinate the production 
 
 Run `printenv | grep ^FACTORY_`.
 
-- When `FACTORY_TICKET` is missing or differs from `$ARGUMENTS`, stop. Reply: "Start tickets with factory/run.sh sequential or factory/run.sh parallel. The guards and usage tracking depend on it." Change nothing.
+- When `FACTORY_TICKET` is missing or differs from `$ARGUMENTS`, stop. Reply: "Start tickets with factory/run.sh sequential, parallel or watch. The guards and usage tracking depend on it." Change nothing.
 - Names used below:
   - `T` is the ticket file `$FACTORY_HOME/factory/tickets/<id>.md`.
   - `W` is `$FACTORY_WORKTREE`, your working directory, on branch `factory/<id>`.

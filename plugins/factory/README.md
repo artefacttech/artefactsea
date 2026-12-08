@@ -51,7 +51,7 @@ A project retro drafts a promotion PR on branch `promote/<project>-<id>`. Before
 
 ## How projects upgrade
 
-`/factory:init --upgrade` compares `factory/VERSION` with the installed plugin, shows the CHANGELOG entries in between, refreshes `factory/run.sh`, the ticket template, `prices.json` and `session-settings.json`, and adds new permission rules. It leaves memory, tickets, the archive, usage and `repo-conventions` untouched, and opens a PR.
+`/factory:init --upgrade` compares `factory/VERSION` with the installed plugin, shows the CHANGELOG entries in between, refreshes `factory/run.sh`, the ticket template, `prices.json`, `session-settings.json` and the launchd template, and adds new permission rules and config keys. It leaves memory, tickets, the archive, usage and `repo-conventions` untouched, and opens a PR.
 
 ## Test a change before release
 
@@ -141,6 +141,146 @@ Known limits of the adapter:
 - An ssh remote on a self-hosted host needs `git_host_url`. The REST adapters need an HTTPS credential in git's helper even when git pushes over ssh. A helper that stores credentials per path (`credential.useHttpPath`) is asked without a path.
 - `tea` is archived, and its pull request aliases were not checked. The project rules deny every `tea pr`, `tea pull` and `tea pulls` command, and `gt pr merge` for its successor (https://about.gitea.com/products/tea/).
 
+## Unattended mode (1.3.0)
+
+`factory/run.sh watch` runs the factory on its own. It is a fixed loop in `run.sh`. No model decides what runs next, and no outside tool is needed. A person still merges every PR.
+
+### What a tick does
+
+A tick runs at start, then every `watch_interval_seconds` from `factory/config.json` (default 300) or `--interval <seconds>`.
+
+1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`.
+2. **Checkout sync.** It fast-forwards the main checkout to `origin/<default branch>`. See below.
+3. **Retro.** It starts one retro for a merged ticket when `auto_retro` allows it. See below.
+4. **Free slots.** It starts every startable ticket that fits a free slot, with the rules of `parallel`: dependencies merged, no shared expected file, one `exclusive` ticket at a time, `slots.count`, the budgets and the 3-round limit. It never waits for a running session.
+5. **Board.** It rewrites `factory/BOARD.md`.
+6. **Sleep.** A session that ends wakes the loop early, so a free slot fills at once.
+
+Each event is one line on stdout and in `factory/logs/watch.log`. A repeated wait, such as a skipped sync, is logged once until its reason changes.
+
+Options:
+
+- `--once` runs one tick, then waits for the sessions it started. Use it from cron and in tests.
+- `--local` runs tickets in local mode and starts no retro.
+- `--print-launchd` prints the launchd agent. See below.
+
+### Checkout sync
+
+The sync replaces the manual pull after a merge. It runs only when the main checkout is on the default branch and `origin/<default branch>` is a fast-forward of it.
+
+1. It saves the rows of the local `factory/usage.csv`.
+2. It restores `factory/BOARD.md` and `factory/usage.csv` to HEAD.
+3. It fast-forwards.
+4. It adds back every saved row the new `usage.csv` lacks, under the same header, with no duplicates. A row's identity is ticket, session, agent id and model. The local copy of a row wins, because the usage hook rewrites a run's rows in place.
+5. It rebuilds the board.
+
+A change to any other tracked file skips the sync, and the log names the files. The sync never stashes, resets or forces. It holds the usage hook's lock while it replaces `usage.csv`. When the fast-forward fails, it writes the saved `usage.csv` back.
+
+### Automatic retro
+
+`auto_retro` in `factory/config.json` is `true` by default. A tick starts a retro for the first ticket with status `merged` and no archive copy, when both hold:
+
+- no retro runs, and `factory/.retro.lock` is free;
+- no `factory/retro-*` or `factory/seed-*` branch on the remote has an open PR. The tick lists the branches with `git ls-remote` and asks the adapter for each PR. An open retro or seed PR changes `factory/memory/`, so the next retro waits for its merge.
+
+The retro runs as `factory/run.sh retro <id>`. A person can run that command too. `run.sh` does the mechanical parts in code:
+
+- It takes `factory/.retro.lock`, with its pid, so a dead owner's lock is taken over.
+- It creates `factory/retro-<id>` from `origin/<default branch>` in `../factory-worktrees/<repository>/retro-<id>`, writes the slot env file for slot `slots.count + 1`, and runs the install command.
+- It copies `factory/usage.csv` into the worktree, and writes a board there that shows the ticket done.
+- It starts `claude -p "/factory:retro <id>"` in the worktree. The settings come from `session-settings.json` like a ticket session's: the same sandbox, the retro worktree as the write area, and the `retro` block, which allows `factory/memory/` and `factory/archive/` in the worktree only. The session gets `FACTORY_TICKET=retro-<id>`, so `run.sh pr create` accepts only the head `factory/retro-<id>`, and `FACTORY_RETRO=1`. Its budget is `retro_budget_usd` (default 1.00 USD).
+- After the session it sets the ticket `done` in the main checkout when the retro PR exists, removes the worktree and releases the lock. The branch stays for the PR.
+
+The session does the learning: the merge check, regression tests, memory lines, promotion drafts, the archive copy, `memcheck`, the commit, the push and `run.sh pr create`. The guard lets it write its worktree, `factory/memory/` and `factory/archive/<id>.md` there, and its own logs `retro-<id>*` and `promotion-<id>*`. Nothing else.
+
+A retro that ends without a PR leaves the ticket `merged`. The watcher does not repeat it. A closed retro PR also stops the next try. Both need a person.
+
+### Start it in a terminal
+
+```
+factory/run.sh watch
+```
+
+- One watcher runs per checkout. `factory/.watch.lock` holds its pid. A second watcher exits with code 1. A lock whose pid no longer runs is taken over.
+- `sequential` and `parallel` refuse to start next to a live watcher, because both would start the same ready ticket.
+- The first Ctrl-C or SIGTERM stops new work and waits for the running sessions. The sessions run in their own process group, so the Ctrl-C reaches only `run.sh`. A second signal ends the sessions, sets their tickets `needs-human`, releases the locks and exits.
+
+The project rules allow `Bash(factory/run.sh watch *)` for the person. Sessions never get it: `run.sh` drops that rule from the project rules it copies into a session, `session-settings.json` denies `run.sh watch` and `run.sh retro`, and the guard denies both. `run.sh watch` and `run.sh retro` also refuse to run when `FACTORY_TICKET` is set.
+
+### Start it with launchd (macOS)
+
+```
+factory/run.sh watch --print-launchd
+```
+
+It prints a filled copy of `templates/launchd/factory-watch.plist` on stdout and the `launchctl` commands on stderr. It writes nothing into `~/Library` and loads nothing.
+
+- `WorkingDirectory` is the main checkout. `ProgramArguments` is `<checkout>/factory/run.sh watch`, plus `--interval` and `--local` when you print with them.
+- `PATH` holds the folders of `claude`, `git`, `node` and the host CLI (`gh`, `glab` or `az`) found at print time, then the system folders. launchd does not read your shell profile.
+- `RunAtLoad` and `KeepAlive` are on, with a 60-second `ThrottleInterval`. Output goes to `factory/logs/watch.stdout.log` and `factory/logs/watch.stderr.log`.
+
+Save it and load it yourself:
+
+```
+factory/run.sh watch --print-launchd > ~/Library/LaunchAgents/com.factory.watch.<folder>.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.factory.watch.<folder>.plist
+```
+
+Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print the plist again after you move the checkout or install a tool elsewhere.
+
+### Notifications
+
+`notify_command` in `factory/config.json` is `""` by default. When it is set, `run.sh` runs it through `/bin/sh` in the main checkout on these events:
+
+| `FACTORY_EVENT` | When |
+|---|---|
+| `needs-human` | A ticket enters `needs-human`, set by `run.sh`, the session or the usage hook |
+| `pr-opened` | A ticket session opened a new PR |
+| `retro-pr-opened` | A retro session opened its PR and the ticket is `done` |
+| `retro-failed` | A retro stopped without a PR |
+
+The command gets `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. `run.sh` never puts these values into the command text, so a reason cannot inject a command. Quote them in your command, as below. A failing or hanging command is logged and stopped after 30 seconds. It never stops the factory. The sequential and parallel runs notify too.
+
+A macOS notification. The values go to AppleScript as arguments, never as script text:
+
+```json
+"notify_command": "osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \"factory $FACTORY_EVENT $FACTORY_TICKET_ID\" \"$FACTORY_REASON $FACTORY_URL\""
+```
+
+A Slack message. `factory/config.json` is committed, so the webhook URL stays in your own script outside the repository:
+
+```json
+"notify_command": "$HOME/bin/factory-notify"
+```
+
+```sh
+#!/bin/sh
+# ~/bin/factory-notify. The webhook URL lives in a file only you can read.
+webhook=$(cat "$HOME/.config/factory/slack-webhook")
+node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `factory ${e.FACTORY_EVENT} ${e.FACTORY_TICKET_ID} ${e.FACTORY_STATUS}: ${e.FACTORY_REASON} ${e.FACTORY_URL}` }))' |
+  curl -sS --fail -X POST -H 'Content-Type: application/json' --data-binary @- "$webhook"
+```
+
+`node` builds the JSON, so a quote in a reason cannot break the message.
+
+### What still needs a person
+
+- Merging every PR: ticket PRs, retro PRs, seed PRs and promotion PRs. The watcher never merges.
+- Tickets in `needs-human`. Read the reason, fix the cause and set `status: ready`. The next tick picks the ticket up.
+- Seed approvals. `/factory:seed` runs in an interactive session, and its PR waits for a person. Retros wait while it is open.
+- A retro that ended without a PR, or whose PR was closed. Fix the cause and run `factory/run.sh retro <id>`, or set the ticket `done`.
+- Local changes to tracked files in the main checkout. They block the sync until you commit or discard them.
+- A merged change to `factory/run.sh` or `factory/config.json`. The log asks for a restart of the watcher, which reads both only at start. `launchctl kickstart -k gui/$(id -u)/com.factory.watch.<folder>` restarts the agent.
+- Local-mode tickets. Their PR body is a file, so no merge check sees them.
+- `factory/run.sh cleanup` after retro PRs merge. The watcher removes no ticket worktree.
+
+### Limits
+
+- A watcher killed with SIGKILL, or a crash of the machine, can leave tickets in `running` or `qc-gate` with no session. The next watcher does not restart them. Set them back to `ready`.
+- A pid that the system reuses for another process keeps a dead watcher's lock alive. Delete `factory/.watch.lock` when no watcher runs.
+- `launchctl bootout` sends SIGTERM and kills the watcher 20 seconds later, launchd's default `ExitTimeOut`. The sessions it started run on alone, without the follow-up of `run.sh`: no `needs-human` on a session that ends mid-line, and no notification. Stop the agent while the board shows no running ticket.
+- The loop ran only against the fake `claude` and the fake `gh` of the tests. See the CHANGELOG for what a live run must still prove.
+
 ## Models
 
 | Tier | Model | Agents |
@@ -195,6 +335,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Gate round limit | The main session sets `needs-human` when `loop_count` reaches 3 (B6) | Also enforced in code: the guard hook denies a fourth coder launch, and `run.sh` stops a session that ends at `loop_count` 3 and refuses to restart such a ticket | The model counted the rounds itself, and no proof run reached 3, because the coder stops early on a failure it cannot fix |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
+| Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that checks merges, pulls the main checkout, starts retros through `run.sh retro` and fills free slots | `run.sh` stopped at "no startable ticket left", and every merge needed a person to rerun it, run the retro and pull |
 
 ## Known limits
 
