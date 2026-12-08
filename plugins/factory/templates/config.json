@@ -1,5 +1,6 @@
 {
   "git_host": "{{GIT_HOST}}",
+  "git_host_url": "{{GIT_HOST_URL}}",
   "default_branch": "{{DEFAULT_BRANCH}}",
   "commands": {
     "install": "{{INSTALL_COMMAND}}",
