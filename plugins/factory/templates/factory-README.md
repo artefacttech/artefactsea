@@ -112,6 +112,19 @@ Check the draft for client names and project details before you open that PR. Th
 - **A permission prompt or denial in a headless run.** Open `claude` once in the project root and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's allow rules.
 - **Pulling after a retro.** `factory/usage.csv` and `factory/BOARD.md` change during runs. Pull with `git pull --autostash`.
 
+## Code standard
+
+The factory edition of the code standard is in `docs/conventions/code-standard.md`. Agents load it as a skill. People get it through `.claude/rules/code-standard.md`.
+
+- `node factory/standard-check.mjs` runs the mechanical checks. `standard.mode` in `factory/config.json` decides what a failure does:
+  - `off`: nothing runs.
+  - `report`: failures are listed. Nothing blocks.
+  - `gate`: a new failure fails the QC gate, and the commit guard checks commit titles.
+- Each QC gate round writes the check report to `factory/logs/<id>-round<N>-standard.md`. The reviewer turns its failures into `standard:` findings.
+- To gate an existing repository: run `node factory/standard-check.mjs --write-baseline`, commit `factory/standard-baseline.json`, then set the mode to `gate`. Only new violations fail.
+
+{{STANDARD}}
+
 ## Project facts
 
 {{FACTS}}

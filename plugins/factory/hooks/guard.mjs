@@ -256,6 +256,44 @@ function commitMessage(command) {
   return rest.trimStart();
 }
 
+// The commit title as the shell will pass it: the first line of the -m value.
+function commitTitle(command) {
+  const flag = /(?:^|\s)(?:-[a-zA-Z]*m|--message)(?:=|\s+)/.exec(command);
+  if (!flag) return null;
+  let rest = command.slice(flag.index + flag[0].length);
+  const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : null;
+  if (quote) rest = rest.slice(1);
+  const heredoc = /^\$\(cat\s+<<-?\s*['"]?\w+['"]?\s*\n/.exec(rest);
+  if (heredoc) return rest.slice(heredoc[0].length).split('\n')[0].trim();
+  if (quote) {
+    const end = rest.indexOf(quote);
+    if (end >= 0) rest = rest.slice(0, end);
+  } else {
+    rest = rest.split(/\s/)[0];
+  }
+  return rest.split('\n')[0].replace(/\\n[\s\S]*$/, '').trim();
+}
+
+const COMMIT_TITLE = /^(feat|fix|refactor|perf|test|docs|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: (.+)$/;
+
+// The code standard's commit rule: commitlint config-conventional with a 72-character header and no style type.
+function commitTitleProblem(title) {
+  const match = COMMIT_TITLE.exec(title);
+  if (!match) return 'the title must read "type(scope): subject" with type feat, fix, refactor, perf, test, docs, build, ci, chore or revert';
+  if (/^[A-Z]/.test(match[3])) return 'the subject must not start with an upper-case letter';
+  if (match[3].endsWith('.')) return 'the subject must not end with a full stop';
+  if (title.length > 72) return `the title has ${title.length} characters, and the limit is 72`;
+  return null;
+}
+
+function checkCommitTitle(command) {
+  if (config().standard?.mode !== 'gate') return;
+  const title = commitTitle(command);
+  if (title === null) return;
+  const problem = commitTitleProblem(title);
+  if (problem) deny(`the commit title breaks the code standard: ${problem}. Title: "${title}"`);
+}
+
 function runTests() {
   const settings = config();
   const testCommand = settings.commands?.test;
@@ -288,7 +326,10 @@ if (mode === 'bash') {
   const agent = String(input.agent_type ?? '').split(':').pop();
   if (agent === 'qa') checkQa(command);
   for (const segment of segments(command)) checkSegment(segment);
-  if (isCommit(command) && !commitMessage(command)?.startsWith('test(red):')) runTests();
+  if (isCommit(command)) {
+    checkCommitTitle(command);
+    if (!commitMessage(command)?.startsWith('test(red):')) runTests();
+  }
   process.exit(0);
 }
 

@@ -9,9 +9,9 @@
   },
   "test_timeout_seconds": 600,
   "budgets_usd": {
-    "feature": 3.0,
-    "small": 1.0,
-    "bug": 1.5
+    "feature": 5.0,
+    "small": 2.0,
+    "bug": 2.5
   },
   "slots": {
     "count": 3,
@@ -22,6 +22,13 @@
   "slot_setup_command": "",
   "slot_teardown_command": "",
   "main_model": "claude-sonnet-5-5",
+  "sandbox": true,
+  "standard": {
+    "mode": "report",
+    "branch_exempt": ["factory/*", "promote/*", "dependabot/*", "renovate/*"],
+    "commands": { "boundaries": "", "gen": "", "secrets": "", "deps": "" },
+    "baseline": "factory/standard-baseline.json"
+  },
   "codegraph": false,
   "codegraph_index_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 init --yes",
   "codegraph_update_command": "DO_NOT_TRACK=1 CODEGRAPH_NO_DOWNLOAD=1 npx -y @colbymchenry/codegraph@1.6.7 sync --quiet"

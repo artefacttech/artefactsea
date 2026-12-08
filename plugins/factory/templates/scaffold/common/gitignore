@@ -1,0 +1,21 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+target/
+.gradle/
+.venv/
+__pycache__/
+*.egg-info/
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage/
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+.DS_Store

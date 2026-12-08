@@ -63,6 +63,29 @@ FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequentia
 
 `run.sh` passes `--plugin-dir` to each ticket session and allows reads in that folder.
 
+## Code standard (1.1.0)
+
+The plugin enforces a code standard: monorepo by default, a single-service variant, language profiles, and pass/fail checks.
+
+| Part | Where |
+|---|---|
+| The factory edition of the standard, with its changes from the source and their reasons (section 12) | `standards/code-standard.md` |
+| Short index the architect, planner, coder and reviewer preload | `skills/code-standard/` |
+| Judgement checks for the reviewer | `skills/standard-review/` |
+| Mechanical checks, one pass or fail per check | `templates/standard-check.mjs`, copied to `factory/standard-check.mjs` |
+| New repository or missing layout pieces | `/factory:scaffold <typescript|python|java|go> [--single-service]` |
+| Rules file for people's own sessions | `templates/rules/code-standard.md`, copied to `.claude/rules/` |
+
+Modes, set per project in `factory/config.json`:
+
+- `report` is the default for an existing repository. Failures are listed and never block.
+- `gate` is the default for a repository made by `/factory:scaffold`. A new failure fails the QC gate, and the commit guard checks commit titles.
+- `off` runs nothing.
+
+TypeScript and Python are full profiles. Java and Go are drafts: they get rules and a scaffold, but their failures never block a gate.
+
+Agents get the standard through skills, because skills load in every session. `.claude/rules/` loads in a headless session only after someone accepts the folder's trust prompt.
+
 ## Models
 
 | Tier | Model | Agents |
@@ -112,5 +135,20 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Slot databases | Create and remove a database per slot | `slot_setup_command` and `slot_teardown_command` in `factory/config.json`, with `{slot}` and `{port}` | One mechanism for any database; file databases inside the worktree need neither |
 | CodeGraph tools in agents | Tool names | `mcp__codegraph__*` | One rule covers all 8 tools and survives renames between versions |
 | Secret files | `.env*` denied except the worktree's own env file | That env file is denied too | Agents never need it; tests load it through the test command |
+| Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only GitHub and the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
+
+## Known limits
+
+The Bash sandbox in ticket sessions (`"sandbox": true`, the default):
+
+- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it, the commit guard's test run included.
+- It blocks only the secret files that a `Read` deny rule names. The project rules name `.env*`, `*.pem`, `*.key`, `~/.ssh`, `~/.aws` and `~/.config/gh`. Other credential files, such as `~/.npmrc` or `~/.netrc`, stay readable. A test that loads the slot's `.env` reads nothing inside the sandbox.
+- `git push` to `factory/*`, `gh pr create` and `gh pr view` run outside the sandbox, through `excludedCommands`. Inside it, `gh` and git's `gh auth git-credential` helper cannot read gh's credentials. A git hook that a project keeps in the worktree, for example through husky's `core.hooksPath`, runs unsandboxed during that push.
+- A `git fetch` inside the session cannot authenticate to a private repository. `run.sh` fetches before each session.
+- The ticket skill quotes the board command. Claude Code keeps a command with a quoted name sandboxed even when `excludedCommands` lists it, so the session's own board refresh fails. `run.sh` refreshes `BOARD.md` every `FACTORY_WATCH_SECONDS` while a session runs.
+- `sandbox_env` moves the npm, uv and Go build caches to the temp folder. Tools that keep other state in the home folder, such as Gradle, fail. So does a test that opens a port on macOS, unless the sandbox sets `"allowLocalBinding": true`.
+- Only the hosts in `allowedDomains` answer. A GitLab project, a private registry or a test that calls another host needs its host in `factory/session-settings.json`. Repository settings cannot widen the sandbox, because `"allowUnsandboxedCommands": false` passed with `--settings` makes it admin-required. `/factory:init --upgrade` replaces that file, so record such changes.
+- The proxy checks host names only. A script can still send data to github.com, for example with a token of its own in the URL.
+- On Linux and WSL2 the sandbox needs `bubblewrap` and `socat`. With `failIfUnavailable`, a session that cannot start the sandbox exits at once, and the ticket goes to `needs-human`.

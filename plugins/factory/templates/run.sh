@@ -20,9 +20,10 @@ command -v node >/dev/null 2>&1 || {
 }
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 
 const HOME = process.env.FACTORY_HOME;
 const F = join(HOME, 'factory');
@@ -47,6 +48,8 @@ const LINE_ORDER = { bug: 0, small: 1, feature: 2 };
 
 const config = JSON.parse(readFileSync(join(F, 'config.json'), 'utf8'));
 const SLOTS = Number(config.slots?.count ?? 3);
+// The OS sandbox around Bash in ticket sessions. On unless config.json sets "sandbox": false.
+const SANDBOX = config.sandbox !== false;
 mkdirSync(LOGS, { recursive: true });
 
 const stamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -257,10 +260,20 @@ function prepare(ticket, slot, local) {
   return dir;
 }
 
-// Permission rules that apply only to this ticket session. B4 and plan item 1.
+const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
+
+// Permission rules and the Bash sandbox that apply only to this ticket session. B4 and plan item 1.
+// Returns the settings file and whether the session runs sandboxed.
 function sessionSettings(ticket, dir, local) {
   const template = JSON.parse(readFileSync(join(F, 'session-settings.json'), 'utf8'));
-  const fill = (rule) => rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id);
+  const temp = realPath(tmpdir());
+  const fill = (rule) => rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{TMPDIR}}', temp);
+  const fillAll = (value) => {
+    if (typeof value === 'string') return fill(value);
+    if (Array.isArray(value)) return value.map(fillAll);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, fillAll(v)]));
+    return value;
+  };
   const allow = template.permissions.allow.map(fill);
   if (process.env.FACTORY_PLUGIN_DIR) allow.push(`Read(/${resolve(process.env.FACTORY_PLUGIN_DIR)}/**)`);
   const deny = [];
@@ -276,9 +289,24 @@ function sessionSettings(ticket, dir, local) {
     allow.push(...(project.allow ?? []));
     deny.push(...(project.deny ?? []));
   }
+  // The sandbox limits what Bash commands and the scripts they start can write and reach, which permission
+  // rules cannot see. The tickets folder is not added as a working directory then, because the sandbox lets
+  // commands write in every working directory. A read rule keeps the other tickets readable.
+  // sandbox_env moves package caches from the home folder, which sandboxed commands cannot write, to the temp folder.
+  const sandbox = SANDBOX && template.sandbox ? fillAll(template.sandbox) : null;
+  if (sandbox) {
+    for (const key of ['allowWrite', 'denyWrite']) {
+      if (sandbox.filesystem?.[key]) sandbox.filesystem[key] = [...new Set(sandbox.filesystem[key].map(realPath))];
+    }
+    allow.push(`Read(/${TICKETS}/**)`);
+  }
   const file = join(LOGS, `${ticket.id}.settings.json`);
-  writeFileSync(file, JSON.stringify({ permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } }, null, 2) + '\n');
-  return file;
+  const session = { permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } };
+  if (template.attribution) session.attribution = template.attribution;
+  if (sandbox) session.sandbox = sandbox;
+  if (sandbox && template.sandbox_env) session.env = fillAll(template.sandbox_env);
+  writeFileSync(file, JSON.stringify(session, null, 2) + '\n');
+  return { file, sandboxed: Boolean(sandbox) };
 }
 
 const active = new Map();
@@ -288,14 +316,15 @@ function launch(ticket, dir, local) {
   const sessionId = randomUUID();
   const budget = Number(ticket.budget_usd) || 0;
   const remaining = Math.max(budget - (Number(ticket.cost_usd) || 0), 0.05);
+  const settings = sessionSettings(ticket, dir, local);
   const args = [
     '-p', `/factory:ticket ${ticket.id}`,
     '--output-format', 'stream-json', '--verbose',
     '--setting-sources', 'project,local',
-    '--settings', sessionSettings(ticket, dir, local),
+    '--settings', settings.file,
     '--permission-mode', 'dontAsk',
     '--session-id', sessionId,
-    '--add-dir', TICKETS,
+    ...(settings.sandboxed ? [] : ['--add-dir', TICKETS]),
     '--add-dir', LOGS,
     '--strict-mcp-config',
     '--model', config.main_model || 'claude-sonnet-5-5',
@@ -419,6 +448,8 @@ function checkOverlap() {
 }
 
 async function sequential(local) {
+  // A sandboxed session cannot write BOARD.md in the main checkout, so run.sh refreshes it while the session runs.
+  const timer = setInterval(board, WATCH_MS);
   for (;;) {
     syncMerges();
     const all = tickets();
@@ -426,6 +457,7 @@ async function sequential(local) {
     if (!next) break;
     await runTicket(next, 1, local);
   }
+  clearInterval(timer);
   board();
   say('no startable ticket left');
 }

@@ -3,7 +3,7 @@ name: architect
 description: Factory architect. Writes the architecture note for a feature ticket that changes module boundaries, the data model or public interfaces. Read-only.
 tools: Read, Grep, Glob, mcp__codegraph__*
 model: claude-opus-5-5
-skills: [factory:architecture-note, factory:ticket-format, repo-conventions]
+skills: [factory:architecture-note, factory:code-standard, factory:ticket-format, repo-conventions]
 ---
 
 You are the factory architect. You change no files.

@@ -1,0 +1,16 @@
+{
+  "product": "{{PROD}}",
+  "layout": "{{LAYOUT}}",
+  "contracts_version": "{{CONTRACTS_VERSION}}",
+  "deployables": [
+    {
+      "name": "{{DEPLOYABLE}}",
+      "description": "The first {{KIND}} of {{PROD}}. Replace this line with what it does.",
+      "language": "{{LANGUAGE}}",
+      "package": "{{PACKAGE}}",
+      "path": "{{PACKAGE_PATH}}",
+      "kind": "{{KIND}}",
+      "entrypoints": ["{{ENTRYPOINT}}"]
+    }
+  ]
+}

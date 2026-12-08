@@ -36,6 +36,8 @@
       "Bash(date *)",
       "Bash(pwd)",
       "Bash(echo *)",
+      "Bash(node factory/standard-check.mjs)",
+      "Bash(node factory/standard-check.mjs *)",
       "mcp__codegraph__*"
     ],
     "deny": [
@@ -90,6 +92,10 @@
       "Bash(find * -exec*)",
       "Bash(find * -ok*)"
     ]
+  },
+  "attribution": {
+    "commit": "",
+    "pr": ""
   },
   "enabledPlugins": {
     "factory@artefactsea": true

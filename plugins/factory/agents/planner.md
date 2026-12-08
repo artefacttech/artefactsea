@@ -3,7 +3,7 @@ name: planner
 description: Factory planner. Writes the ordered plan for a feature ticket, with files and a proving test per step. Read-only.
 tools: Read, Grep, Glob, mcp__codegraph__*
 model: claude-opus-5-5
-skills: [factory:task-planning, factory:ticket-format, repo-conventions]
+skills: [factory:task-planning, factory:code-standard, factory:ticket-format, repo-conventions]
 ---
 
 You are the factory planner. You change no files.

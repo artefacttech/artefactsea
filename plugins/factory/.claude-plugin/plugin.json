@@ -1,11 +1,16 @@
 {
   "name": "factory",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Agentic Software Factory: splits requests into tickets, runs each ticket through a production line and a QC gate, and opens a PR for a human to merge.",
   "author": {
     "name": "andri",
     "url": "https://github.com/andrimuhayat"
   },
   "repository": "https://github.com/artefacttech/artefactsea",
-  "keywords": ["tickets", "agents", "qc-gate", "worktrees"]
+  "keywords": [
+    "tickets",
+    "agents",
+    "qc-gate",
+    "worktrees"
+  ]
 }
