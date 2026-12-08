@@ -1,6 +1,6 @@
 # factory plugin
 
-The factory turns a request into tickets and runs each ticket through a production line: feature, small task or bug fix. Every line ends at one QC gate. Reviewer, security and QA check the work in parallel, then the product owner accepts or rejects it. The agent opens a PR. A human merges it. After the merge, a retro adds tests and notes to the project memory.
+The factory turns a request into tickets and runs each ticket through a production line: feature, small task or bug fix. Every line ends at one QC gate. Reviewer, security and QA check the work in parallel, then the product owner accepts or rejects it. The agent opens a PR. A person merges it with one command, or the merge policy merges it when every rule holds. After the merge, a retro adds tests and notes to the project memory.
 
 `FACTORY_BUILD.md` at the marketplace root is the full specification.
 
@@ -23,6 +23,15 @@ Run once per project, in the project root:
 ```
 
 Open `claude` once in the project root before the first factory run, and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's permission rules.
+
+## Your day with the factory
+
+1. **Once per project:** `/factory:init`. The doctor checks the repository and this machine, and init writes the factory files on `factory/init`. Start the watcher with `factory/run.sh watch`, or as a launchd agent (see "Unattended mode").
+2. **Ask for work:** `/factory:new` with what you want. It writes the tickets, and the watcher starts them.
+3. **Open the console:** `factory/run.sh console`. One tmux session holds the board, the inbox and every ticket that waits for you.
+4. **Answer the inbox:** the `inbox` window runs `/factory:inbox`. It asks one question per item and carries out your answer with `run.sh`.
+5. **Merge:** `factory/run.sh approve <id>` merges a local PR with one command. A host PR merges with one click on the host. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
+6. **Read the digest:** `factory/run.sh digest` lists what the policy merged since yesterday, each with the command that reverts it.
 
 ## Normal mode and vendor mode
 
@@ -149,7 +158,7 @@ A fix that holds only for this machine, such as a platform package the lockfile 
 { "platform": "darwin-arm64", "after_install": ["npm install --no-save @typescript/typescript-darwin-arm64@7.0.2"] }
 ```
 
-Git ignores the file. Shared config never holds a platform fix. `run.sh` must run `after_install` in each fresh worktree after the install command; until it does, the install command of a ticket worktree fails the same way, and the doctor's report names the fix.
+Git ignores the file. Shared config never holds a platform fix. `run.sh` runs each `after_install` command in every fresh worktree after the install command and before the baseline test: ticket worktrees, retro worktrees and the merge worktree of `approve`. A failing fix stops the ticket with a needs-human reason that names it.
 
 ### Mode
 
@@ -491,6 +500,8 @@ Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print 
 | `host-down` | The git host failed 3 checks in a row |
 | `host-up` | The git host answers again after `host-down` |
 | `budget-cap` | Today's spend reached `daily_budget_usd`. Once per UTC day |
+| `merged` | A person merged a local PR with `run.sh approve`. `FACTORY_REASON` names the merge commit and its revert command |
+| `auto-merged` | The merge policy merged a PR. `FACTORY_REASON` names the merge commit and its revert command |
 
 The command gets `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. `FACTORY_REASON` holds the attention line for `needs-human`, `retro-failed`, `host-down` and `budget-cap`. `run.sh` never puts these values into the command text, so a reason cannot inject a command. Quote them in your command, as below. A failing or hanging command is logged and stopped after 30 seconds. It never stops the factory. The sequential and parallel runs notify too.
 
@@ -522,13 +533,13 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 
 ### What still needs a person
 
-- Merging every PR: ticket PRs, retro PRs, seed PRs and promotion PRs. The watcher never merges.
+- Merging the PRs the merge policy leaves to a person. With `merge.mode` `manual`, the default, that is every ticket PR. Retro PRs, seed PRs and promotion PRs always wait for a person. "Merging" below describes `approve` and the policy.
 - Tickets in `needs-human`. `factory/run.sh inbox` lists them with the commands that answer them, and `factory/run.sh resume` sends a ticket back. The next tick picks it up.
 - Seed approvals. `/factory:seed` runs in an interactive session, and its PR waits for a person. Retros wait while it is open.
 - A retro that ended without a PR, or whose PR was closed. Fix the cause and run `factory/run.sh retro <id>`, or set the ticket `done`.
 - Local changes to tracked files in the main checkout. They block the sync until you commit or discard them.
 - A merged change to `factory/run.sh`. The log asks for a restart of the watcher. `launchctl kickstart -k gui/$(id -u)/com.factory.watch.<folder>` restarts the agent. `factory/config.json` needs no restart: each tick reads it.
-- Local-mode merges. `factory/run.sh review <id>` prints the merge commands. The person runs them, and the next tick sees the merge.
+- Local-mode merges the policy does not make. `factory/run.sh approve <id>` merges one with one command.
 - `factory/run.sh cleanup` after retro PRs merge. The watcher removes no ticket worktree.
 
 ### Limits
@@ -590,7 +601,7 @@ It moves those acceptance criteria into a new ticket and prints the new id. The 
 factory/run.sh review <id>
 ```
 
-For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and the merge commands. The person runs them. `run.sh` never merges. For a host PR it prints the URL and the gate summary.
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. With the merge policy on, it first says why the policy left the PR to a person.
 
 ### Local-mode merges
 
@@ -614,6 +625,128 @@ Ticket sessions may run each of them, alone or with arguments. qa may run them t
 ### Read guard
 
 A ticket or retro session reads only its worktree, `factory/` in the main checkout, the plugin, the temp folder, package and toolchain caches in the home folder such as `~/.npm` and `~/go/pkg/mod`, and system folders such as `/usr` and `/etc`. The guard checks the Read, Grep and Glob tools, and the file operands of Bash commands that read: `cat`, `head`, `tail`, `less`, `ls`, `wc`, `diff`, `grep`, `rg`, `find`, `sed`, `awk`, `cp` sources, input redirects and more. It resolves links, so a link in the worktree that points out of it opens no way out. A project that needs another folder, such as a library next to it, lists it in `read_roots` in `factory/config.json`. The guard reads command text. A script that opens a file itself, such as `node -e`, is not checked.
+
+## Merging (1.4.0)
+
+Code merges, never an agent. A person merges with one command, or the merge policy in `factory/config.json` lets the watcher merge what passes every rule. A session can do neither: `run.sh` refuses `approve` when `FACTORY_TICKET` is set, the session rules deny it, the guard denies it, `run.sh` drops a project rule that allows it from every session, and the host merge is no verb of `run.sh pr`.
+
+### approve
+
+```
+factory/run.sh approve <id>
+```
+
+The person's one-command merge of a local-mode PR. The ticket is `pr-open` or `stale`, and no session works on it.
+
+1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
+2. In a temporary worktree of the base, never in your checkout, it merges with `git merge --no-ff` and the message `Merge branch 'factory/<id>' into '<base>'`.
+3. It runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test` on the merge result, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, and it names `factory/run.sh resume <id> --note "<what to fix>"`.
+4. It pushes the merge to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
+5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale`, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
+
+```
+$ factory/run.sh approve T-004
+T-004: testing the merge of factory/T-004 into main in a temporary worktree. The full test command runs first.
+T-004 is merged into main as 3f2a9c1 and pushed to origin/main: Merge branch 'factory/T-004' into 'main'.
+The full test command passed on the merge result.
+Revert it with: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
+The tickets that wait for T-004 start at the next watcher tick.
+```
+
+A host PR merges on the host. `approve` says so and exits 1: one click on the host, and the watcher marks the ticket merged, starts the tickets that wait for it and runs the retro. `approve` never calls the host. One merge runs at a time: `factory/.sessions/merge.lock`.
+
+### The merge policy
+
+```json
+"merge": { "mode": "manual", "protected_paths": [], "require_ci": true }
+```
+
+`mode` is `manual` by default: the watcher merges nothing. With `auto`, each tick of `run.sh watch`, after the PR feedback, merges every `pr-open` ticket for which all of these hold:
+
+| Rule | Holds when |
+|---|---|
+| Gate | The last round under "Gate results" reads reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` |
+| Rounds | `loop_count` is under 3 |
+| Budget | `cost_usd` is not over `budget_usd` |
+| CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
+| Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
+| Host | Local mode, or `git_host` is `github` or `gitlab` |
+
+A pattern starts at the repository root. `**` crosses folders, `*` and `?` do not, and a pattern also matches every file below the folder it names. The policy of bmmb:
+
+```json
+"merge": {
+  "mode": "auto",
+  "protected_paths": ["db/migrations/**", "**/auth/**", "**/limits/**", "**/payments/**"],
+  "require_ci": true
+}
+```
+
+A migration, an auth change, a limits change or a payments change always waits for a person. Everything else that passed the gate and CI merges.
+
+How it merges. A local PR goes through the routine of `approve`. A github PR merges with `gh pr merge <number> --merge`, a gitlab MR with `glab mr merge <iid> --yes`: the host's own merge, so its branch protection still applies. Both live in an internal function of `run.sh`, never in a CLI verb. On any other host the PR waits for a person.
+
+What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
+
+### digest
+
+```
+factory/run.sh digest [--since <ISO time>]
+```
+
+The automatic merges since the time, by default the last 24 hours, oldest first, each with its revert command:
+
+```
+Automatic merges since 2026-12-08T08:00:00Z: 1
+
+T-004 Add the CSV export
+  merged 2026-12-09T07:12:03Z into main as 3f2a9c1, 1.42 USD
+  revert: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
+
+Run a revert in a checkout of the base branch, then push it. A revert is a new commit: nothing is rewritten.
+
+Waiting for you: T-006. factory/run.sh inbox says why.
+```
+
+## Sessions for a person (1.4.0)
+
+### open
+
+```
+factory/run.sh open <id> [--here]
+```
+
+It resumes the ticket's last session, so a person can talk to the agent that did the work. It runs `claude --resume <session id> --settings factory/logs/<id>.settings.json --setting-sources project,local` in the ticket's worktree, with `--plugin-dir` when `FACTORY_PLUGIN_DIR` is set. The session gets the ticket's variables, so the guard keeps its rules and the usage hook counts the cost on the ticket. It writes a Work log line that a person opened the session.
+
+- Inside tmux it opens a new window named after the ticket. `--here` keeps it in the current terminal.
+- It refuses while a session of the ticket runs, while a watcher may start one on a `ready` or `stale` ticket, and inside a factory session.
+- The session id comes from the ticket's last `session-start` event.
+
+### console
+
+```
+factory/run.sh console
+```
+
+One tmux session, `factory-<project folder>`, for the person's day:
+
+| Window | Runs |
+|---|---|
+| 0 `board` | `factory/run.sh top` |
+| 1 `inbox` | `claude "/factory:inbox"` in the main checkout, with the project settings |
+| one per ticket | `factory/run.sh open <id> --here` for each `needs-human` ticket |
+
+When the session exists, `console` adds a window for each new waiting ticket and attaches. Inside tmux it switches to it. Detach with Ctrl-b d. Without tmux it prints the three commands to run in separate terminals and how to install tmux:
+
+```
+tmux is not installed. Open three terminals in /Users/me/code/bmmb and run:
+  1. factory/run.sh top            the board
+  2. claude "/factory:inbox"       the inbox
+  3. factory/run.sh open T-002    one terminal per ticket that waits for you: T-002
+Install tmux to get them in one window: brew install tmux.
+```
+
+`monitor` keeps its own session, `factory-monitor-<project folder>`. `FACTORY_TMUX` names another tmux binary.
 
 ## Watching the agents
 
@@ -671,7 +804,7 @@ A live stream of one ticket log, like `tail -f`. Each event is one line: the tim
 factory/run.sh monitor
 ```
 
-With tmux, `monitor` opens the tmux session `factory-<project folder>`, or attaches to it when it runs. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
+With tmux, `monitor` opens the tmux session `factory-monitor-<project folder>`, or attaches to it when it runs. `factory-<project folder>` belongs to `console`. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
 
 Without tmux, `monitor` prints one line with the install command and runs `top`. Install tmux:
 
@@ -704,9 +837,9 @@ When the factory stops for a person, `/factory:inbox` settles it in one conversa
 
 - It runs `factory/run.sh inbox --json` and takes the items most urgent first: tickets that need a person, PRs to review, blocked tickets, then spending caps.
 - For each item it shows at most five plain lines: what happened, why, the question, the factory's advice, and the cost against the budget. It asks one question with the AskUserQuestion tool. The advice comes first. The person can also type an answer or a question.
-- It carries out the answer only through `factory/run.sh`. `doctor --fix` repairs an environment cause, after the card showed what it changes. `split` moves criteria that no command can test into a new ticket. `resume` gives the ticket a budget and a note that tells the next session what to do. `review` prints the review pack and the merge command. The person merges.
-- It never merges, pushes, rebases or commits, and never edits a ticket file. `tests/skills.test.mjs` checks the skill text for this.
-- At the end it runs `factory/run.sh status`. A running watcher picks up the resumed tickets at its next tick. Without one, it tells the person to start `factory/run.sh watch` in a terminal.
+- It carries out the answer only through `factory/run.sh`. `doctor --fix` repairs an environment cause, after the card showed what it changes. `split` moves criteria that no command can test into a new ticket. `resume` gives the ticket a budget and a note that tells the next session what to do. `review` prints the review pack. For a local PR the inbox shows `factory/run.sh approve <id>`, which the person runs in a terminal. The project settings deny it in a claude session.
+- It never merges, pushes, rebases or commits, and never edits a ticket file. `tests/skills.test.mjs` checks the skill text for this, and `tests/inbox-contract.test.mjs` checks that `run.sh inbox --json` prints what the skill reads.
+- At the end it runs `factory/run.sh status` and `factory/run.sh digest`, and shows each automatic merge with its revert command. A running watcher picks up the resumed tickets at its next tick. Without one, it tells the person to start `factory/run.sh watch` in a terminal.
 - With nothing waiting, it says so and shows the health block.
 
 ### Example
@@ -815,6 +948,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
 | Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that reconciles sessions after a crash, checks merges, pulls the main checkout, routes PR feedback back to the ticket, starts retros through `run.sh retro` and fills free slots, within a daily spending cap | `run.sh` stopped at "no startable ticket left", and every merge, CI failure and review comment needed a person to rerun it |
+| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on github and gitlab. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
 
 ## Known limits
 
