@@ -2,7 +2,7 @@
 # factory/run.sh from the factory plugin {{VERSION}}. /factory:init copies it from the plugin's templates/run.sh.
 # Do not edit it in a project: /factory:init --upgrade replaces it. FACTORY_BUILD.md B8 is its specification.
 #
-# Usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck
+# Usage: factory/run.sh sequential [--local] | parallel [--local] | watch [--local] | retro <id> | status | events | top | follow <id> | monitor | board | report | cleanup | memcheck | pr <verb>
 #        factory/run.sh watch [--interval <seconds>] [--local] [--once] | watch --print-launchd
 #        factory/run.sh retro <ticket id>
 #        factory/run.sh events [--ticket <id>] [--since <ISO time>] [--json]
@@ -28,6 +28,10 @@ command -v node >/dev/null 2>&1 || {
   echo "factory/run.sh needs Node.js 18 or later." >&2
   exit 1
 }
+# top, follow and monitor show the agents at work. factory/monitor.mjs holds them: they need the terminal on stdin.
+case "$1" in
+  top | follow | monitor) exec node "$(dirname "$0")/monitor.mjs" "$@" ;;
+esac
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -2789,7 +2793,7 @@ switch (command) {
     memcheck();
     break;
   default:
-    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | board | report | cleanup | memcheck | pr');
+    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | top | follow <id> | monitor | board | report | cleanup | memcheck | pr');
     process.exit(2);
 }
 FACTORY_JS
