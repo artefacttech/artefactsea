@@ -3,10 +3,13 @@
 # Do not edit it in a project: /factory:init --upgrade replaces it. FACTORY_BUILD.md B8 is its specification.
 #
 # Usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck
+#        factory/run.sh watch [--interval <seconds>] [--local] [--once] | watch --print-launchd
+#        factory/run.sh retro <ticket id>
 #        factory/run.sh pr create --base <branch> --head <branch> --title <title> --body-file <file>
 #        factory/run.sh pr view <branch or PR URL> | pr comments <branch or PR URL> | pr repo
 #
 # The pr verbs are the only way agents and skills reach the git host. No verb merges, closes, approves or deletes.
+# watch and retro are for a person. They refuse to run inside a factory session.
 #
 # Environment for plugin owners and tests: FACTORY_CLAUDE (claude binary), FACTORY_PLUGIN_DIR (load the plugin
 # from a folder), FACTORY_BASE_BRANCH (branch tickets start from, default: config default_branch),
@@ -25,8 +28,8 @@ command -v node >/dev/null 2>&1 || {
 }
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 
@@ -52,6 +55,12 @@ const COLUMNS = [
   ['Done', ['merged', 'done']],
 ];
 const LINE_ORDER = { bug: 0, small: 1, feature: 2 };
+// One watcher per checkout and one retro at a time. Each lock file holds the owner's pid, so a dead owner's lock is taken over.
+const WATCH_LOCK = join(F, '.watch.lock');
+const RETRO_LOCK = join(F, '.retro.lock');
+// Tracked files that run.sh and the usage hook change during runs. The checkout sync handles them; any other change stops it.
+const RUNTIME_FILES = ['factory/BOARD.md', 'factory/usage.csv'];
+const isUrl = (value) => /^https?:\/\//.test(value || '');
 
 const config = JSON.parse(readFileSync(join(F, 'config.json'), 'utf8'));
 const SLOTS = Number(config.slots?.count ?? 3);
@@ -60,7 +69,20 @@ const SANDBOX = config.sandbox !== false;
 mkdirSync(LOGS, { recursive: true });
 
 const stamp = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-const say = (message) => console.log(`[factory ${stamp()}] ${message}`);
+// watch sets this, so every event also lands in factory/logs/watch.log. One line per event.
+let eventLog = null;
+function say(message) {
+  const line = `[factory ${stamp()}] ${String(message).replace(/\s*\n\s*/g, ' | ')}`;
+  console.log(line);
+  if (eventLog) appendFileSync(eventLog, `${line}\n`);
+}
+// Logs a message under a key only when it differs from the last one, so a waiting watcher does not repeat itself each tick.
+const lastNote = new Map();
+function note(key, message) {
+  if (lastNote.get(key) === message) return;
+  lastNote.set(key, message);
+  if (message) say(message);
+}
 const tail = (r, n = 20) => `${r.out}\n${r.err}`.trim().split('\n').slice(-n).join('\n');
 
 function sh(command, args, options = {}) {
@@ -143,6 +165,30 @@ function update(ticket, fields, notes = {}) {
 function needsHuman(ticket, reason) {
   update(ticket, { status: 'needs-human' }, { needsHuman: `${reason} (run.sh, ${stamp()})` });
   say(`${ticket.id} needs a human: ${reason.split('\n')[0]}`);
+  notify('needs-human', { id: ticket.id, status: 'needs-human', reason: reason.split('\n')[0], url: isUrl(ticket.pr) ? ticket.pr : '' });
+}
+
+// The first line of a ticket section, without the template's <placeholder> text.
+function sectionLine(text, name) {
+  const match = new RegExp(`\\n## ${name}\\n([\\s\\S]*?)(?=\\n## |$)`).exec(text);
+  return (match?.[1] ?? '').split('\n').map((line) => line.trim()).find((line) => line && !/^<.*>$/.test(line)) ?? '';
+}
+
+// config.json notify_command runs through /bin/sh with the event in its environment. The values are never put into
+// the command text, so a reason or a URL cannot inject a command. A failure is logged and never stops the factory.
+function notify(event, { id = '', status = '', reason = '', url = '' } = {}) {
+  const command = String(config.notify_command ?? '').trim();
+  if (!command) return;
+  const r = spawnSync('/bin/sh', ['-c', command], {
+    cwd: HOME,
+    encoding: 'utf8',
+    timeout: 30000,
+    env: { ...process.env, FACTORY_EVENT: event, FACTORY_TICKET_ID: id, FACTORY_STATUS: status, FACTORY_REASON: String(reason).slice(0, 500), FACTORY_URL: url },
+  });
+  if (r.status !== 0) {
+    const why = r.error ? r.error.code ?? r.error.message : `exit ${r.status ?? r.signal}`;
+    say(`notify_command failed for ${event} ${id}: ${why} ${`${r.stderr ?? ''}`.trim().split('\n').slice(-2).join(' ')}`.trim());
+  }
 }
 
 function timestamps(ticket) {
@@ -732,7 +778,7 @@ async function prState(url, host, repo) {
 // B8 step 5: detect merged PRs, then mark every other open PR stale.
 async function syncMerges() {
   const merged = [];
-  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && /^https?:\/\//.test(t.pr || ''));
+  const waiting = tickets().filter((t) => !t.archived && ['pr-open', 'stale'].includes(t.status) && isUrl(t.pr));
   if (!waiting.length) return merged;
   let repo;
   let host;
@@ -753,7 +799,7 @@ async function syncMerges() {
   if (!merged.length) return merged;
   git(['fetch', 'origin', '--quiet']);
   for (const t of tickets()) {
-    if (!t.archived && t.status === 'pr-open' && /^https?:\/\//.test(t.pr || '')) {
+    if (!t.archived && t.status === 'pr-open' && isUrl(t.pr)) {
       // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
       const extra = Number(config.stale_rework_usd ?? 1.5);
       const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
@@ -824,12 +870,17 @@ function rebaseStale(ticket, dir) {
 
 const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 
-// Permission rules and the Bash sandbox that apply only to this ticket session. B4 and plan item 1.
+// Commands only a person runs. Project rules that allow them stay out of every session.
+const PERSON_ONLY = /run\.sh (watch|retro)\b/;
+
+// Permission rules and the Bash sandbox that apply only to this session. B4 and plan item 1.
+// A retro session (retroOf set) gets the same rules plus the "retro" block: its worktree may hold memory and archive writes.
 // Returns the settings file and whether the session runs sandboxed.
-function sessionSettings(ticket, dir, local) {
+function sessionSettings(ticket, dir, local, retroOf = null) {
   const template = JSON.parse(readFileSync(join(F, 'session-settings.json'), 'utf8'));
   const temp = realPath(tmpdir());
-  const fill = (rule) => rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{TMPDIR}}', temp);
+  const fill = (rule) =>
+    rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{RETRO_TICKET}}', retroOf ?? '').replaceAll('{{TMPDIR}}', temp);
   const fillAll = (value) => {
     if (typeof value === 'string') return fill(value);
     if (Array.isArray(value)) return value.map(fillAll);
@@ -837,10 +888,15 @@ function sessionSettings(ticket, dir, local) {
     return value;
   };
   const allow = template.permissions.allow.map(fill);
+  if (retroOf) allow.push(...(template.retro?.allow ?? []).map(fill));
   if (process.env.FACTORY_PLUGIN_DIR) allow.push(`Read(/${resolve(process.env.FACTORY_PLUGIN_DIR)}/**)`);
   const deny = [];
+  const worktreeWrites = new Set(retroOf ? template.retro?.worktree_writes ?? [] : []);
   for (const rule of template.permissions.deny) {
-    for (const root of new Set([dir, HOME])) deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
+    for (const root of new Set([dir, HOME])) {
+      if (root === dir && worktreeWrites.has(rule)) continue;
+      deny.push(fill(rule.replaceAll('{{ROOT}}', root)));
+    }
   }
   if (local) deny.push(...(template.local_mode?.deny ?? []).map(fill));
   // Headless sessions ignore a project's allow rules until someone accepts the folder's trust prompt.
@@ -848,7 +904,7 @@ function sessionSettings(ticket, dir, local) {
   const projectFile = join(dir, '.claude', 'settings.json');
   if (existsSync(projectFile)) {
     const project = JSON.parse(readFileSync(projectFile, 'utf8')).permissions ?? {};
-    allow.push(...(project.allow ?? []));
+    allow.push(...(project.allow ?? []).filter((rule) => !PERSON_ONLY.test(rule)));
     deny.push(...(project.deny ?? []));
   }
   // The sandbox limits what Bash commands and the scripts they start can write and reach, which permission
@@ -874,15 +930,18 @@ function sessionSettings(ticket, dir, local) {
 }
 
 const active = new Map();
+// watch starts sessions in their own process group, so a Ctrl-C in its terminal reaches only run.sh, which then waits for them.
+let detachSessions = false;
 
-// B8 step 3: one headless session per ticket.
-function launch(ticket, dir, local) {
+// B8 step 3: one headless session per ticket. A retro session (retroOf set) runs /factory:retro for that ticket
+// with FACTORY_TICKET=retro-<id>, FACTORY_RETRO=1 and the budget retro_budget_usd.
+function launch(ticket, dir, local, retroOf = null) {
   const sessionId = randomUUID();
-  const budget = Number(ticket.budget_usd) || 0;
-  const remaining = Math.max(budget - (Number(ticket.cost_usd) || 0), 0.05);
-  const settings = sessionSettings(ticket, dir, local);
+  const budget = retroOf ? Number(config.retro_budget_usd ?? 1) || 0 : Number(ticket.budget_usd) || 0;
+  const remaining = retroOf ? budget : Math.max(budget - (Number(ticket.cost_usd) || 0), 0.05);
+  const settings = sessionSettings(ticket, dir, local, retroOf);
   const args = [
-    '-p', `/factory:ticket ${ticket.id}`,
+    '-p', retroOf ? `/factory:retro ${retroOf}` : `/factory:ticket ${ticket.id}`,
     '--output-format', 'stream-json', '--verbose',
     '--setting-sources', 'project,local',
     '--settings', settings.file,
@@ -905,6 +964,7 @@ function launch(ticket, dir, local) {
     FACTORY_BASE_BRANCH: baseBranch(),
     FACTORY_BASE_REF: baseRef(),
     FACTORY_LOCAL: local ? '1' : '0',
+    FACTORY_RETRO: retroOf ? '1' : '0',
     GIT_EDITOR: 'true',
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
@@ -913,7 +973,7 @@ function launch(ticket, dir, local) {
   const logFile = join(LOGS, `${ticket.id}.log`);
   const offset = existsSync(logFile) ? statSync(logFile).size : 0;
   const fd = openSync(logFile, 'a');
-  const child = spawn(CLAUDE, args, { cwd: dir, env, stdio: ['ignore', fd, fd] });
+  const child = spawn(CLAUDE, args, { cwd: dir, env, stdio: ['ignore', fd, fd], detached: detachSessions });
   closeSync(fd);
   const run = { child, sessionId, logFile, offset, started: Date.now(), paused: false, budget: budget > 0 ? remaining : 0 };
   run.done = new Promise((done) => child.on('exit', (code) => done(code ?? 1)));
@@ -971,6 +1031,12 @@ async function runTicket(ticket, slot, local) {
   const result = saveResult(ticket, run);
   const after = parseTicket(ticket.file);
   say(`${ticket.id} session ended: exit ${code}, status ${after.status}, cost ${result?.total_cost_usd ?? '?'} USD`);
+  // The session or the usage hook set needs-human, or the session opened a PR. run.sh's own needsHuman notifies itself.
+  if (after.status === 'needs-human' && before !== 'needs-human') {
+    notify('needs-human', { id: after.id, status: after.status, reason: sectionLine(after.text, 'Needs human'), url: isUrl(after.pr) ? after.pr : '' });
+  } else if (after.status === 'pr-open' && isUrl(after.pr) && after.pr !== ticket.pr) {
+    notify('pr-opened', { id: after.id, status: after.status, url: after.pr });
+  }
   if (!run.paused && (Number(after.loop_count) || 0) >= GATE_ROUNDS && !['needs-human', 'pr-open', ...DONE].includes(after.status)) {
     needsHuman(after, `the QC gate failed ${GATE_ROUNDS} rounds (loop_count ${after.loop_count}).`);
     return board();
@@ -1035,7 +1101,9 @@ async function sequential(local) {
   say('no startable ticket left');
 }
 
-async function parallel(local) {
+// The parallel scheduler, shared by parallel and watch. fill() starts every startable ticket that fits a free slot
+// and returns at once: it never waits for a running session. ended() runs after each session.
+function scheduler(local, ended = () => {}) {
   const slots = new Set();
   const runs = new Set();
   const fill = () => {
@@ -1046,14 +1114,28 @@ async function parallel(local) {
       const slot = [...Array(SLOTS).keys()].map((n) => n + 1).find((n) => !slots.has(n));
       slots.add(slot);
       active.set(t.id, { started: Date.now(), paused: false });
-      const run = runTicket(t, slot, local).finally(() => {
-        slots.delete(slot);
-        active.delete(t.id);
-        runs.delete(run);
-      });
+      const run = runTicket(t, slot, local)
+        .catch((error) => {
+          // An error in run.sh itself stops this ticket, never the other running tickets.
+          say(`${t.id}: run.sh error: ${error.message}`);
+          try {
+            needsHuman(t, `run.sh failed while it ran the ticket: ${error.message}`);
+          } catch {}
+        })
+        .finally(() => {
+          slots.delete(slot);
+          active.delete(t.id);
+          runs.delete(run);
+          ended();
+        });
       runs.add(run);
     }
   };
+  return { fill, runs };
+}
+
+async function parallel(local) {
+  const { fill, runs } = scheduler(local);
   await syncMerges();
   fill();
   // The merge check awaits the git host, so a slow host must not start a second round on top of the first.
@@ -1079,8 +1161,9 @@ async function parallel(local) {
   say('no startable ticket left');
 }
 
-function board() {
-  const all = tickets();
+// file and done serve the retro: it writes the board into the retro worktree with its ticket already done.
+function board({ file = join(F, 'BOARD.md'), done = null } = {}) {
+  const all = tickets().map((t) => (t.id === done ? { ...t, status: 'done' } : t));
   const count = (statuses) => all.filter((t) => statuses.includes(t.status)).length;
   const lines = ['# Factory board', '', `Generated ${stamp()} by factory/run.sh. ${COLUMNS.map(([name, s]) => `${name}: ${count(s)}`).join('. ')}.`, ''];
   for (const [name, statuses] of COLUMNS) {
@@ -1098,7 +1181,7 @@ function board() {
     }
     lines.push('');
   }
-  writeAtomic(join(F, 'BOARD.md'), lines.join('\n'));
+  writeAtomic(file, lines.join('\n'));
 }
 
 async function status() {
@@ -1146,7 +1229,7 @@ function report() {
   };
   show('Per ticket', group((r) => r.ticket_id));
   show('Per agent', group((r) => r.agent));
-  show('Per line', group((r) => lineOf.get(r.ticket_id) ?? 'unknown'));
+  show('Per line', group((r) => lineOf.get(r.ticket_id) ?? (String(r.ticket_id).startsWith('retro-') ? 'retro' : 'unknown')));
   show('Top 3 most expensive agent runs', group((r) => `${r.ticket_id} ${r.agent} ${r.agent_id}`).slice(0, 3));
 
   const sessions = [];
@@ -1248,17 +1331,507 @@ function memcheck() {
   console.log(`memcheck: ${notes.length} notes, ${files.length} files, all links resolve`);
 }
 
-const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
-const local = rest.includes('--local');
-process.on('SIGINT', () => {
+// ---------- Unattended mode: locks, the checkout sync, the retro and the watch loop ----------
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A lock file holds "[owner] <pid>". A lock without a pid, such as the one /factory:retro writes, is never taken over.
+function readLock(file) {
+  let words;
+  try {
+    words = readFileSync(file, 'utf8').trim().split(/\s+/);
+  } catch {
+    return null;
+  }
+  const pid = Number(words.at(-1));
+  return { owner: words[0], pid: Number.isInteger(pid) && pid > 0 ? pid : 0 };
+}
+
+function takeLock(file, text, what) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, text, { flag: 'wx' });
+      return { ok: true };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    const held = readLock(file);
+    if (held && (!held.pid || alive(held.pid))) return { ok: false, held };
+    say(`took over the stale ${what} lock of pid ${held?.pid ?? 'unknown'}: that run.sh no longer runs`);
+    rmSync(file, { force: true });
+  }
+  return { ok: false, held: readLock(file) };
+}
+
+function releaseLock(file) {
+  if (readLock(file)?.pid === process.pid) rmSync(file, { force: true });
+}
+
+// The usage hook's lock (hooks/usage.mjs), so no hook writes usage.csv while the sync replaces it.
+function withUsageLock(work) {
+  const lock = join(F, '.usage.lock');
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60000) rmSync(lock, { recursive: true, force: true });
+      } catch {}
+      if (Date.now() > deadline) return null;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
+// Tracked files with staged or unstaged changes in the main checkout. Raw output: the status column starts with a space.
+function changedTrackedFiles() {
+  const r = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=no'], { cwd: HOME, encoding: 'utf8' });
+  if (r.status !== 0) return null;
+  const entries = r.stdout.split('\0');
+  const files = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].length < 4) continue;
+    files.push(entries[i].slice(3));
+    if (/^[RC]/.test(entries[i])) files.push(entries[++i]);
+  }
+  return [...new Set(files)];
+}
+
+// Adds the saved local rows back into the usage.csv the fast-forward brought, under that file's header.
+// A run's identity is ticket, session, agent id and model. The usage hook rewrites a run's rows in place,
+// so the local row is the newer one and replaces the incoming row with the same identity. Returns the rows added.
+function mergeUsage(file, savedText) {
+  const parse = (text) => {
+    const lines = text.split('\n').filter((line) => line.trim());
+    return { header: lines[0] ?? '', rows: lines.slice(1) };
+  };
+  const incoming = existsSync(file) ? parse(readFileSync(file, 'utf8')) : { header: '', rows: [] };
+  const saved = parse(savedText);
+  const header = incoming.header || saved.header;
+  const keys = header.split(',');
+  const savedKeys = saved.header.split(',');
+  const reorder = (line) => {
+    const values = line.split(',');
+    const row = Object.fromEntries(savedKeys.map((key, i) => [key, values[i] ?? '']));
+    return keys.map((key) => row[key] ?? '').join(',');
+  };
+  const idColumns = ['ticket_id', 'session_id', 'agent_id', 'model'].map((key) => keys.indexOf(key));
+  const identity = (line) => (idColumns.every((i) => i >= 0) ? idColumns.map((i) => line.split(',')[i]).join('\t') : line);
+  const rows = [...incoming.rows];
+  const at = new Map(rows.map((line, i) => [identity(line), i]));
+  let added = 0;
+  for (const line of saved.rows.map(reorder)) {
+    const i = at.get(identity(line));
+    if (i !== undefined) {
+      rows[i] = line;
+      continue;
+    }
+    at.set(identity(line), rows.length);
+    rows.push(line);
+    added += 1;
+  }
+  writeAtomic(file, `${[header, ...rows].join('\n')}\n`);
+  return added;
+}
+
+// Brings the main checkout to origin/<default> after a merge, so its memory, archive and run.sh stay current.
+// Only a fast-forward of the default branch, and only when BOARD.md and usage.csv are the only changed tracked files.
+// It never stashes, resets or forces: any other change skips the sync with the reason in the log.
+function syncCheckout() {
+  const branch = baseBranch();
+  const target = `origin/${branch}`;
+  const skip = (why) => note('sync', `checkout sync skipped: ${why}`);
+  const fetched = git(['fetch', 'origin', branch, '--quiet']);
+  if (!fetched.ok) return skip(`git fetch origin ${branch} failed: ${tail(fetched, 1)}`);
+  const current = git(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  if (!current.ok || current.out !== branch) return skip(`the main checkout is on ${current.ok ? current.out : 'a detached HEAD'}, not ${branch}`);
+  const head = git(['rev-parse', 'HEAD']).out;
+  const theirs = git(['rev-parse', '--verify', '--quiet', target]);
+  if (!theirs.ok) return skip(`${target} does not exist`);
+  if (theirs.out === head) return note('sync', '');
+  if (!git(['merge-base', '--is-ancestor', 'HEAD', target]).ok) return skip(`${target} is not a fast-forward of the local ${branch}. Merge it by hand`);
+  const changed = changedTrackedFiles();
+  if (!changed) return skip('git status failed');
+  const others = changed.filter((file) => !RUNTIME_FILES.includes(file));
+  if (others.length) return skip(`local changes to the tracked files ${others.join(', ')}. Commit or discard them`);
+  const usageFile = join(F, 'usage.csv');
+  const result = withUsageLock(() => {
+    const saved = existsSync(usageFile) ? readFileSync(usageFile, 'utf8') : null;
+    const runtime = changed.filter((file) => RUNTIME_FILES.includes(file));
+    const restored = runtime.length ? git(['checkout', 'HEAD', '--', ...runtime]) : { ok: true };
+    const ff = restored.ok ? git(['merge', '--ff-only', '--quiet', target]) : restored;
+    if (!ff.ok) {
+      if (saved !== null) writeAtomic(usageFile, saved);
+      return { ok: false, why: tail(ff, 2) };
+    }
+    return { ok: true, added: saved === null ? 0 : mergeUsage(usageFile, saved) };
+  });
+  board();
+  if (!result) return skip('factory/.usage.lock stayed locked for 15 seconds');
+  if (!result.ok) return note('sync', `checkout sync failed and kept the local files: ${result.why}`);
+  note('sync', '');
+  say(`checkout synced: ${branch} fast-forwarded to ${theirs.out.slice(0, 7)}, ${result.added} local usage rows added back`);
+  const moved = git(['diff', '--name-only', head, theirs.out]).out.split('\n');
+  const reload = ['factory/run.sh', 'factory/config.json'].filter((file) => moved.includes(file));
+  if (reload.length) say(`${reload.join(' and ')} changed: restart the watcher to use the new version`);
+}
+
+let retroRun = null;
+
+// The retro worktree R: branch factory/retro-<id> from the base, a slot env file, the install command, and the
+// runtime files the retro commits: usage.csv and a board that shows the ticket done.
+function prepareRetro(id) {
+  const dir = join(WORKTREES, `retro-${id}`);
+  const branch = `factory/retro-${id}`;
+  git(['fetch', 'origin', baseBranch(), '--quiet']);
+  // A folder left by a killed retro goes first. The branch stays, so its commits are kept.
+  if (existsSync(dir)) git(['worktree', 'remove', '--force', dir]);
+  git(['worktree', 'prune']);
+  if (existsSync(dir)) return { error: `the leftover folder ${dir} could not be removed` };
+  mkdirSync(WORKTREES, { recursive: true });
+  const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
+  if (!r.ok) return { error: `worktree set-up failed: ${tail(r, 3)}` };
+  // The retro runs tests next to running tickets, so it takes the slot after the last ticket slot.
+  const slot = SLOTS + 1;
+  const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
+  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
+  if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
+  if (config.commands?.install) {
+    const install = shell(config.commands.install, dir);
+    if (!install.ok) return { dir, error: `install failed in ${dir}: ${tail(install, 3)}` };
+  }
+  if (config.slot_setup_command) {
+    const setup = shell(fillSlot(config.slot_setup_command, slot, port), dir);
+    if (!setup.ok) return { dir, error: `slot set-up failed for the retro slot ${slot}: ${tail(setup, 3)}` };
+  }
+  mkdirSync(join(dir, 'factory'), { recursive: true });
+  if (existsSync(join(F, 'usage.csv'))) copyFileSync(join(F, 'usage.csv'), join(dir, 'factory/usage.csv'));
+  board({ file: join(dir, 'factory/BOARD.md'), done: id });
+  return { dir, slot, port };
+}
+
+// run.sh retro <id>: the mechanical half of /factory:retro. run.sh holds the lock, creates and removes R, installs,
+// and sets the ticket done once the retro PR exists. The session (FACTORY_RETRO=1) learns, archives in R, commits,
+// pushes and opens the PR. Returns true when the ticket is done.
+async function runRetro(id) {
+  const ticket = tickets().find((t) => t.id === id);
+  const branch = `factory/retro-${id}`;
+  if (!ticket) return say(`retro ${id}: factory/tickets/${id}.md does not exist`), false;
+  if (ticket.archived) return say(`retro ${id}: the archive holds the ticket, so its retro is done`), true;
+  if (ticket.status !== 'merged') return say(`retro ${id}: status is ${ticket.status}. A retro starts after the merge, at status merged`), false;
+  if (!isUrl(ticket.pr)) return say(`retro ${id} needs a person: a local-mode ticket has no PR. Run /factory:retro ${id} in claude`), false;
+  let repo;
+  let host;
+  let existing;
+  try {
+    repo = hostRepo();
+    host = adapter(repo);
+    existing = await findPr(host, repo, branch);
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    return say(`retro ${id} did not start: ${error.message}`), false;
+  }
+  if (existing?.state === 'CLOSED') {
+    say(`retro ${id} needs a person: the retro PR ${existing.url} was closed without a merge. Set status done, or delete ${branch} and run factory/run.sh retro ${id} again`);
+    return false;
+  }
+  if (existing) {
+    update(ticket, { status: 'done' });
+    say(`${id} already has the retro PR ${existing.url}: status done`);
+    return true;
+  }
+  const lock = takeLock(RETRO_LOCK, `${id} ${process.pid}\n`, 'retro');
+  if (!lock.ok) return say(`retro ${id} waits: factory/.retro.lock is held by ${lock.held?.owner ?? 'another retro'}`), false;
+  let prepared = {};
+  try {
+    prepared = prepareRetro(id);
+    if (prepared.error) {
+      say(`retro ${id} stopped: ${prepared.error}`);
+      notify('retro-failed', { id, status: ticket.status, reason: prepared.error.split('\n')[0] });
+      return false;
+    }
+    say(`retro ${id} starts: ${prepared.dir}`);
+    const session = { id: `retro-${id}` };
+    retroRun = launch(session, prepared.dir, false, id);
+    const code = await retroRun.done;
+    const result = saveResult(session, retroRun);
+    retroRun = null;
+    say(`retro ${id} session ended: exit ${code}, cost ${result?.total_cost_usd ?? '?'} USD`);
+    let pr = null;
+    try {
+      pr = await findPr(host, repo, branch);
+    } catch (error) {
+      if (!(error instanceof HostError)) throw error;
+      say(`retro ${id}: the retro PR check failed: ${error.message}`);
+    }
+    if (pr && pr.state !== 'CLOSED') {
+      update(ticket, { status: 'done' });
+      say(`${id} retro PR ${pr.url}: status done`);
+      notify('retro-pr-opened', { id, status: 'done', url: pr.url });
+      return true;
+    }
+    const why = `the retro session ended without a PR (exit ${code}). ${id} stays merged. Read factory/logs/retro-${id}.log`;
+    say(`retro ${id}: ${why}`);
+    notify('retro-failed', { id, status: 'merged', reason: why });
+    return false;
+  } finally {
+    retroRun = null;
+    if (prepared.slot && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, prepared.slot, prepared.port), prepared.dir);
+    if (prepared.dir && existsSync(prepared.dir)) {
+      const r = git(['worktree', 'remove', '--force', prepared.dir]);
+      say(r.ok ? `retro ${id}: removed ${prepared.dir}` : `retro ${id}: could not remove ${prepared.dir}: ${r.err}`);
+    }
+    releaseLock(RETRO_LOCK);
+    board();
+  }
+}
+
+// An open retro or seed PR changes factory/memory/, so the next retro waits for its merge. The branches come from the remote.
+async function openMemoryPr(host, repo) {
+  const r = git(['ls-remote', '--heads', 'origin']);
+  if (!r.ok) throw new HostError(`git ls-remote origin failed: ${tail(r, 1)}`);
+  const branches = r.out
+    .split('\n')
+    .map((line) => line.split('\t')[1]?.replace(/^refs\/heads\//, ''))
+    .filter((branch) => branch && /^factory\/(retro|seed)-/.test(branch));
+  for (const branch of branches) {
+    const pr = await findPr(host, repo, branch);
+    if (pr?.state === 'OPEN') return { ...pr, branch };
+  }
+  return null;
+}
+
+// The merged ticket the watcher retros next, or null. tried holds the tickets this watcher already started a retro for:
+// a retro that ends without a PR is not repeated until a person looks at it.
+async function nextRetro(tried) {
+  const waiting = tickets().filter((t) => !t.archived && t.status === 'merged' && isUrl(t.pr) && !tried.has(t.id));
+  if (!waiting.length) return note('retro', ''), null;
+  const held = existsSync(RETRO_LOCK) ? readLock(RETRO_LOCK) : null;
+  if (held && (!held.pid || alive(held.pid))) return note('retro', `auto retro waits: factory/.retro.lock is held by ${held.owner}`), null;
+  try {
+    const repo = hostRepo();
+    const open = await openMemoryPr(adapter(repo), repo);
+    if (open) return note('retro', `auto retro for ${waiting[0].id} waits: ${open.branch} has the open PR ${open.url}`), null;
+  } catch (error) {
+    if (!(error instanceof HostError)) throw error;
+    return note('retro', `auto retro skipped: ${error.message}`), null;
+  }
+  note('retro', '');
+  return waiting[0].id;
+}
+
+// Ends every running session: tickets go to needs-human, a retro keeps its branch. Then run.sh exits.
+function interrupt(reason, code) {
   for (const [id, run] of active) {
     if (!run.child) continue;
     run.paused = true;
     run.child.kill('SIGTERM');
-    needsHuman(tickets().find((t) => t.id === id), 'run.sh was interrupted while the session ran');
+    needsHuman(tickets().find((t) => t.id === id), reason);
   }
-  process.exit(130);
-});
+  if (retroRun?.child) retroRun.child.kill('SIGTERM');
+  releaseLock(RETRO_LOCK);
+  releaseLock(WATCH_LOCK);
+  process.exit(code);
+}
+
+function watchOptions(args) {
+  const options = { local: false, once: false, print: false, interval: null };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--local') options.local = true;
+    else if (arg === '--once') options.once = true;
+    else if (arg === '--print-launchd') options.print = true;
+    else if (arg === '--interval' || arg.startsWith('--interval=')) {
+      const value = Number(arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++i]);
+      if (!(value > 0)) return null;
+      options.interval = value;
+    } else return null;
+  }
+  return options;
+}
+
+// The unattended loop. Each tick: merge check, checkout sync, one retro, free slots filled, board. Then it sleeps.
+async function watch({ local, once, interval }) {
+  if (process.env.FACTORY_TICKET) {
+    console.error('factory/run.sh watch is for a person. It does not run inside a factory session.');
+    process.exit(2);
+  }
+  eventLog = join(LOGS, 'watch.log');
+  const lock = takeLock(WATCH_LOCK, `${process.pid}\n`, 'watch');
+  if (!lock.ok) {
+    console.error(`factory/run.sh watch: another watcher runs in this checkout, pid ${lock.held?.pid || 'unknown'} in factory/.watch.lock.`);
+    process.exit(1);
+  }
+  process.on('exit', () => releaseLock(WATCH_LOCK));
+  detachSessions = true;
+  const seconds = interval ?? (Number(config.watch_interval_seconds) > 0 ? Number(config.watch_interval_seconds) : 300);
+  const autoRetro = config.auto_retro !== false && !local;
+  say(`watch started: pid ${process.pid}, every ${seconds} s, ${SLOTS} slots${local ? ', local mode' : ''}${autoRetro ? ', auto retro on' : ', auto retro off'}${once ? ', one tick' : ''}`);
+
+  let stopping = false;
+  let pending = false;
+  let wakeNap = null;
+  const wake = () => {
+    pending = true;
+    wakeNap?.();
+  };
+  const nap = (ms) =>
+    new Promise((done) => {
+      const finish = () => {
+        clearTimeout(timer);
+        wakeNap = null;
+        pending = false;
+        done();
+      };
+      const timer = setTimeout(finish, ms);
+      wakeNap = finish;
+      if (pending) finish();
+    });
+  const { fill, runs } = scheduler(local, wake);
+  const tried = new Set();
+  let retro = null;
+  let signals = 0;
+  const stop = (signal) => {
+    signals += 1;
+    if (signals > 1) {
+      say(`${signal} again: ending the running sessions`);
+      interrupt('run.sh watch was stopped while the session ran', signal === 'SIGINT' ? 130 : 143);
+    }
+    stopping = true;
+    say(`${signal}: no new work starts. Waiting for ${runs.size + (retro ? 1 : 0)} running sessions. Send ${signal} again to end them`);
+    wake();
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+
+  const tick = async () => {
+    await syncMerges();
+    syncCheckout();
+    if (autoRetro && !retro && !stopping) {
+      const id = await nextRetro(tried);
+      if (id && !stopping) {
+        tried.add(id);
+        retro = runRetro(id)
+          .catch((error) => say(`retro ${id}: run.sh error: ${error.message}`))
+          .finally(() => {
+            retro = null;
+            wake();
+          });
+      }
+    }
+    if (!stopping) fill();
+    board();
+  };
+  // A failed tick is logged and the loop goes on: the next tick reads the state again.
+  const safeTick = async () => {
+    try {
+      await tick();
+    } catch (error) {
+      say(`tick failed: ${error.message}`);
+    }
+  };
+  // A sandboxed session cannot write BOARD.md, and two running tickets may start to change the same file.
+  const timer = setInterval(() => {
+    checkOverlap();
+    board();
+  }, WATCH_MS);
+  try {
+    while (!stopping) {
+      await safeTick();
+      if (once) break;
+      await nap(seconds * 1000);
+    }
+    const busy = runs.size + (retro ? 1 : 0);
+    if (busy) say(`waiting for ${busy} running session${busy === 1 ? '' : 's'}`);
+    while (runs.size || retro) await Promise.allSettled([...runs, retro].filter(Boolean));
+  } finally {
+    clearInterval(timer);
+    board();
+    say('watch stopped');
+    releaseLock(WATCH_LOCK);
+  }
+}
+
+const HOST_CLI = { github: 'gh', gitlab: 'glab', azure: 'az' };
+
+function which(name) {
+  if (name.includes('/')) return existsSync(name) ? resolve(name) : null;
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    try {
+      const info = statSync(join(dir, name));
+      if (info.isFile() && info.mode & 0o111) return join(dir, name);
+    } catch {}
+  }
+  return null;
+}
+
+const xml = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+// Prints the launchd agent for this checkout on stdout and the launchctl commands on stderr. It writes nothing:
+// the person saves the plist in ~/Library/LaunchAgents and loads it.
+function printLaunchd({ local, interval }) {
+  const plugin = process.env.FACTORY_PLUGIN_DIR ? join(resolve(process.env.FACTORY_PLUGIN_DIR), 'templates/launchd/factory-watch.plist') : null;
+  const template = [join(F, 'launchd/factory-watch.plist'), plugin].find((file) => file && existsSync(file));
+  if (!template) {
+    console.error('factory/launchd/factory-watch.plist is missing. Run /factory:init --upgrade.');
+    process.exit(2);
+  }
+  const label = `com.factory.watch.${basename(HOME).toLowerCase().replace(/[^a-z0-9.-]+/g, '-')}`;
+  const tools = [CLAUDE, 'git', 'node', HOST_CLI[config.git_host]].filter(Boolean);
+  const found = tools.map((tool) => [tool, which(tool)]);
+  const dirs = found.filter(([, path]) => path).map(([, path]) => dirname(path));
+  const path = [...new Set([...dirs, dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(':');
+  const flags = [...(local ? ['--local'] : []), ...(interval ? ['--interval', String(interval)] : [])];
+  const program = [join(HOME, 'factory/run.sh'), 'watch', ...flags];
+  const values = { LABEL: label, CHECKOUT: HOME, PATH: path, LOGS };
+  const text = readFileSync(template, 'utf8').replace(/\{\{([A-Z_]+)\}\}/g, (match, key) => {
+    if (key === 'PROGRAM_ARGUMENTS') return program.map((arg) => `<string>${xml(arg)}</string>`).join('\n\t\t');
+    return key in values ? xml(values[key]) : match;
+  });
+  process.stdout.write(text);
+  const saved = `~/Library/LaunchAgents/${label}.plist`;
+  const missing = found.filter(([, p]) => !p).map(([tool]) => tool);
+  console.error(
+    [
+      'Save the plist and load it:',
+      `  ${join(HOME, 'factory/run.sh')} watch --print-launchd${flags.length ? ` ${flags.join(' ')}` : ''} > ${saved}`,
+      `  launchctl bootstrap gui/$(id -u) ${saved}`,
+      'Stop and unload it:',
+      `  launchctl bootout gui/$(id -u)/${label}`,
+      ...(missing.length ? [`Not found on PATH: ${missing.join(', ')}. Add their folders to PATH in the plist.`] : []),
+    ].join('\n'),
+  );
+}
+
+const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
+const local = rest.includes('--local');
+if (command !== 'watch') process.on('SIGINT', () => interrupt('run.sh was interrupted while the session ran', 130));
+
+// A watcher starts tickets on its own. A second scheduler next to it would start the same ready ticket twice.
+if (command === 'sequential' || command === 'parallel') {
+  const watcher = readLock(WATCH_LOCK);
+  if (watcher?.pid && alive(watcher.pid)) {
+    console.error(`factory/run.sh ${command}: a watcher (pid ${watcher.pid}) runs tickets in this checkout. Let it work, or stop it first.`);
+    process.exit(1);
+  }
+}
 
 switch (command) {
   case 'sequential':
@@ -1267,6 +1840,30 @@ switch (command) {
   case 'parallel':
     await parallel(local);
     break;
+  case 'watch': {
+    const options = watchOptions(rest);
+    if (!options) {
+      console.error('usage: factory/run.sh watch [--interval <seconds>] [--local] [--once] | watch --print-launchd [--interval <seconds>] [--local]');
+      process.exit(2);
+    }
+    if (options.print) printLaunchd(options);
+    else await watch(options);
+    break;
+  }
+  case 'retro': {
+    if (process.env.FACTORY_TICKET) {
+      console.error('factory/run.sh retro is for a person. It does not run inside a factory session.');
+      process.exit(2);
+    }
+    const id = rest.find((arg) => !arg.startsWith('--'));
+    if (!/^T-\d+$/.test(id ?? '') || rest.length !== 1) {
+      console.error('usage: factory/run.sh retro <ticket id, for example T-001>');
+      process.exit(2);
+    }
+    await syncMerges();
+    process.exitCode = (await runRetro(id)) ? 0 : 1;
+    break;
+  }
   case 'status':
     await status();
     break;
@@ -1287,7 +1884,7 @@ switch (command) {
     memcheck();
     break;
   default:
-    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | status | board | report | cleanup | memcheck | pr');
+    console.error('usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | board | report | cleanup | memcheck | pr');
     process.exit(2);
 }
 FACTORY_JS

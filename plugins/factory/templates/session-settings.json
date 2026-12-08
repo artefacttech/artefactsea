@@ -31,7 +31,15 @@
       "Edit(/{{ROOT}}/factory/integrations/**)",
       "Edit(/{{ROOT}}/factory/seeds/**)",
       "Bash(git credential)",
-      "Bash(git credential *)"
+      "Bash(git credential *)",
+      "Bash({{ROOT}}/factory/run.sh watch)",
+      "Bash({{ROOT}}/factory/run.sh watch *)",
+      "Bash({{ROOT}}/factory/run.sh retro)",
+      "Bash({{ROOT}}/factory/run.sh retro *)",
+      "Bash(factory/run.sh watch)",
+      "Bash(factory/run.sh watch *)",
+      "Bash(factory/run.sh retro)",
+      "Bash(factory/run.sh retro *)"
     ]
   },
   "attribution": {
@@ -78,6 +86,19 @@
     "npm_config_cache": "{{TMPDIR}}/factory-cache/npm",
     "UV_CACHE_DIR": "{{TMPDIR}}/factory-cache/uv",
     "GOCACHE": "{{TMPDIR}}/factory-cache/go-build"
+  },
+  "retro": {
+    "allow": [
+      "Read(/{{FACTORY_HOME}}/factory/tickets/{{RETRO_TICKET}}.md)",
+      "Read(/{{FACTORY_HOME}}/factory/logs/{{RETRO_TICKET}}*)",
+      "Read(/{{FACTORY_HOME}}/factory/logs/promotion-{{RETRO_TICKET}}*)",
+      "Edit(/{{FACTORY_HOME}}/factory/logs/promotion-{{RETRO_TICKET}}*)",
+      "Bash({{WORKTREE}}/factory/run.sh memcheck)"
+    ],
+    "worktree_writes": [
+      "Edit(/{{ROOT}}/factory/memory/**)",
+      "Edit(/{{ROOT}}/factory/archive/**)"
+    ]
   },
   "local_mode": {
     "deny": [

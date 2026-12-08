@@ -89,7 +89,7 @@ const GIT_HOSTS = {
   gitea: 'Gitea or Forgejo, through its REST API',
 };
 const SCAFFOLD_STANDARD = '.factory-standard.json';
-const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock'];
+const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock'];
 const USAGE_HEADER =
   'ticket_id,session_id,agent,model,input,output,cache_read,cache_create,started,finished,agent_id,cache_create_1h,cost_usd\n';
 const POINTER = ['## Factory', 'This project uses the factory plugin. Read factory/README.md before any factory work.'];
@@ -104,6 +104,7 @@ const COPIES = [
   ['templates/prices.json', 'factory/prices.json'],
   ['templates/session-settings.json', 'factory/session-settings.json'],
   ['templates/standard-check.mjs', 'factory/standard-check.mjs'],
+  ['templates/launchd/factory-watch.plist', 'factory/launchd/factory-watch.plist'],
   ['standards/code-standard.md', 'docs/conventions/code-standard.md'],
   ['templates/rules/code-standard.md', '.claude/rules/code-standard.md'],
 ];

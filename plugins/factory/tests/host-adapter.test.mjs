@@ -216,8 +216,11 @@ test('the pr verbs have no merge, close, approve or delete', () => {
     assert.match(r.stderr, /^usage: factory\/run\.sh pr create/);
   }
   assert.equal(hostState(p).calls.length, 0);
+  // The checkout sync fast-forwards the local default branch to origin. That one local git call merges no PR.
+  const fastForward = "git(['merge', '--ff-only', '--quiet', target])";
   const source = readFileSync(join(plugin, 'templates/run.sh'), 'utf8');
-  assert.doesNotMatch(source, /'merge'|"merge"|set-vote|--status=completed|\/merge\b/, 'no adapter calls a merge');
+  assert.equal(source.split(fastForward).length, 2, 'the checkout sync has exactly one fast-forward call');
+  assert.doesNotMatch(source.replace(fastForward, ''), /'merge'|"merge"|set-vote|--status=completed|\/merge\b/, 'no adapter calls a merge');
 });
 
 test('a PR URL on another host or of another repository is refused before any call', () => {

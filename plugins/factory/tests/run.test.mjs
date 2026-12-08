@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const plugin = join(import.meta.dirname, '..');
 
@@ -12,6 +12,16 @@ const fs = require('fs');
 const args = process.argv.slice(2);
 const id = process.env.FACTORY_TICKET;
 const log = (entry) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(entry) + '\\n');
+// A retro session records what run.sh gave it, and opens the retro PR when FAKE_RETRO_PR names one.
+if (process.env.FACTORY_RETRO === '1') {
+  const git = (...a) => require('child_process').execFileSync('git', a, { encoding: 'utf8' }).trim();
+  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('FACTORY_')));
+  log({ id, retro: true, start: Date.now(), args, cwd: process.cwd(), env, branch: git('branch', '--show-current'), usage: read('factory/usage.csv'), board: read('factory/BOARD.md'), envFile: read('.env'), lock: read(process.env.FACTORY_HOME + '/factory/.retro.lock') });
+  if (process.env.FAKE_RETRO_PR) fs.appendFileSync(process.env.FAKE_PRS, JSON.stringify({ branch: 'factory/' + id, url: process.env.FAKE_RETRO_PR, number: 101, state: 'OPEN' }) + '\\n');
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: args[args.indexOf('--session-id') + 1], total_cost_usd: 0.1 }));
+  process.exit(0);
+}
 log({ id, start: Date.now(), args, cwd: process.cwd(), base: process.env.FACTORY_BASE_REF, local: process.env.FACTORY_LOCAL, session: process.env.FACTORY_SESSION_ID });
 const file0 = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
 const files = process.env['FAKE_FILES_' + id.replace('-', '_')];
@@ -20,8 +30,10 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.
 const file = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
 const outcome = process.env['FAKE_OUTCOME_' + id.replace('-', '_')] || 'pr-open';
 const loops = process.env['FAKE_LOOPS_' + id.replace('-', '_')];
+const reason = process.env['FAKE_REASON_' + id.replace('-', '_')];
 let text = fs.readFileSync(file, 'utf8').replace(/^status:.*$/m, 'status: ' + outcome);
 if (loops) text = text.replace(/^loop_count:.*$/m, 'loop_count: ' + loops);
+if (reason) text = text.replace(/\\n## Needs human\\n[^]*$/, () => '\\n## Needs human\\n' + reason + '\\n');
 if (outcome === 'pr-open') text = text.replace(/^pr:.*$/m, 'pr: https://github.com/acme/pilot/pull/' + Number(id.slice(2)));
 fs.writeFileSync(file, text);
 log({ id, end: Date.now() });
@@ -29,13 +41,29 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: arg
 `;
 
 // run.sh pr view <PR URL> calls gh pr view <number> --repo=github.com/acme/pilot --json=url,state,number.
+// A lookup by branch calls gh pr list --head=<branch>. FAKE_PRS holds one JSON line per PR: { branch, url, number, state }.
+// A PR URL that is not in FAKE_PRS is OPEN, or MERGED when FAKE_MERGED lists it.
 const FAKE_GH = `#!/usr/bin/env node
 const fs = require('fs');
-const [pr, verb, number] = process.argv.slice(2);
-if (pr !== 'pr' || verb !== 'view' || !process.argv.includes('--repo=github.com/acme/pilot')) process.exit(1);
+const args = process.argv.slice(2);
+if (args[0] !== 'pr' || !args.includes('--repo=github.com/acme/pilot')) process.exit(1);
+const prs = fs.existsSync(process.env.FAKE_PRS || '') ? fs.readFileSync(process.env.FAKE_PRS, 'utf8').split('\\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+const shape = ({ url, state, number }) => ({ url, state, number });
+if (args[1] === 'list') {
+  const head = (args.find((a) => a.startsWith('--head=')) || '').slice(7);
+  console.log(JSON.stringify(prs.filter((p) => p.branch === head).map(shape)));
+  process.exit(0);
+}
+if (args[1] !== 'view') process.exit(1);
+const number = Number(args[2]);
+const known = prs.find((p) => p.number === number);
+if (known) {
+  console.log(JSON.stringify(shape(known)));
+  process.exit(0);
+}
 const url = 'https://github.com/acme/pilot/pull/' + number;
 const merged = fs.existsSync(process.env.FAKE_MERGED) ? fs.readFileSync(process.env.FAKE_MERGED, 'utf8').split('\\n') : [];
-console.log(JSON.stringify({ url, number: Number(number), state: merged.includes(url) ? 'MERGED' : 'OPEN' }));
+console.log(JSON.stringify({ url, number, state: merged.includes(url) ? 'MERGED' : 'OPEN' }));
 `;
 
 function run(cmd, args, cwd) {
@@ -78,7 +106,7 @@ function project({ testCommand = 'true', extraConfig = {} } = {}) {
   writeFileSync(join(bin, 'gh'), FAKE_GH);
   chmodSync(join(bin, 'claude'), 0o755);
   chmodSync(join(bin, 'gh'), 0o755);
-  return { base, home, bin, log: join(base, 'calls.jsonl'), merged: join(base, 'merged.txt') };
+  return { base, home, bin, log: join(base, 'calls.jsonl'), merged: join(base, 'merged.txt'), prs: join(base, 'prs.jsonl') };
 }
 
 function ticket(p, id, fields = {}) {
@@ -88,12 +116,29 @@ function ticket(p, id, fields = {}) {
   writeFileSync(join(p.home, 'factory/tickets', `${id}.md`), text);
 }
 
+const factoryEnv = (p, env) => ({ ...process.env, PATH: `${p.bin}:${process.env.PATH}`, FAKE_LOG: p.log, FAKE_MERGED: p.merged, FAKE_PRS: p.prs, FACTORY_WATCH_SECONDS: '1', ...env });
+
 function factory(p, args, env = {}) {
-  return spawnSync(join(p.home, 'factory/run.sh'), args, {
-    cwd: p.home,
-    encoding: 'utf8',
-    env: { ...process.env, PATH: `${p.bin}:${process.env.PATH}`, FAKE_LOG: p.log, FAKE_MERGED: p.merged, FACTORY_WATCH_SECONDS: '1', ...env },
-  });
+  return spawnSync(join(p.home, 'factory/run.sh'), args, { cwd: p.home, encoding: 'utf8', env: factoryEnv(p, env) });
+}
+
+// Starts run.sh without waiting. exited resolves with the status and the output once it ends.
+function startFactory(p, args, env = {}) {
+  const child = spawn(join(p.home, 'factory/run.sh'), args, { cwd: p.home, env: factoryEnv(p, env) });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  const exited = new Promise((done) => child.on('close', (status, signal) => done({ status, signal, stdout, stderr })));
+  return { child, exited };
+}
+
+async function until(check, what, ms = 20000) {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting until ${what}`);
+    await new Promise((done) => setTimeout(done, 50));
+  }
 }
 
 const field = (p, id, key) => readFileSync(join(p.home, 'factory/tickets', `${id}.md`), 'utf8').match(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm'))?.[1];
@@ -376,4 +421,343 @@ test('report groups usage per ticket and agent and compares with the reported se
   assert.match(r.stdout, /Per agent\n[^]*coder[^]*0\.1500/);
   assert.match(r.stdout, /Per line\n[^]*bug[^]*0\.2000/);
   assert.match(r.stdout, /T-001\s+s1\s+0\.2000\s+0\.2000\s+0\.0%/);
+});
+
+// ---------- Unattended mode: run.sh watch and run.sh retro ----------
+
+const watchLog = (p) => (existsSync(join(p.home, 'factory/logs/watch.log')) ? readFileSync(join(p.home, 'factory/logs/watch.log'), 'utf8') : '');
+const mergedTicket = (p, id) => ticket(p, id, { status: 'merged', pr: `https://github.com/acme/pilot/pull/${Number(id.slice(2))}` });
+const USAGE_HEADER = 'ticket_id,session_id,agent,model,input,output,cache_read,cache_create,started,finished,agent_id,cache_create_1h,cost_usd';
+const usageRow = (id, session, agentId, cost) => `${id},${session},coder,claude-opus-5-5,1,2,3,4,a,b,${agentId},0,${cost}`;
+const notifyFile = () => join(realpathSync(tmpdir()), `factory-notify-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+
+// A second clone stands for the git host after a person merged a PR.
+function pushFromClone(p, files, message) {
+  const dir = join(p.base, 'merged-on-host');
+  if (!existsSync(dir)) {
+    run('git', ['clone', '-q', join(p.base, 'origin.git'), dir], p.base);
+    run('git', ['config', 'user.email', 'host@example.com'], dir);
+    run('git', ['config', 'user.name', 'host'], dir);
+  }
+  run('git', ['pull', '-q', '--ff-only'], dir);
+  for (const [rel, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  }
+  run('git', ['add', '-A'], dir);
+  run('git', ['commit', '-q', '-m', message], dir);
+  run('git', ['push', '-q', 'origin', 'main'], dir);
+}
+
+test('a watch tick fills free slots without waiting for running sessions, and a first SIGTERM waits for them', async () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  ticket(p, 'T-001');
+  const w = startFactory(p, ['watch', '--interval', '1'], { FAKE_SLEEP: '4' });
+  await until(() => calls(p).some((c) => c.id === 'T-001' && c.start), 'T-001 starts');
+  assert.equal(readFileSync(join(p.home, 'factory/.watch.lock'), 'utf8').trim(), String(w.child.pid), 'the lock holds the watcher pid');
+  ticket(p, 'T-002');
+  await until(() => calls(p).some((c) => c.id === 'T-002' && c.start), 'T-002 starts on a later tick');
+  assert.ok(!calls(p).some((c) => c.id === 'T-001' && c.end), 'T-002 started while T-001 still ran');
+  w.child.kill('SIGTERM');
+  const r = await w.exited;
+  assert.equal(r.status, 0, r.stderr);
+  for (const id of ['T-001', 'T-002']) assert.equal(field(p, id, 'status'), 'pr-open', `${id} finished after the stop signal`);
+  assert.ok(!existsSync(join(p.home, 'factory/.watch.lock')), 'the lock is released');
+  const log = watchLog(p);
+  assert.match(log, /watch started: pid \d+, every 1 s, 3 slots, auto retro off/);
+  assert.match(log, /SIGTERM: no new work starts\. Waiting for 2 running sessions/);
+  assert.match(log, /watch stopped/);
+  assert.ok(log.split('\n').filter(Boolean).every((line) => line.startsWith('[factory ')), 'one line per event');
+});
+
+test('a second stop signal ends the running sessions, marks their tickets needs-human and releases the lock', async () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  ticket(p, 'T-001');
+  const w = startFactory(p, ['watch', '--interval', '1'], { FAKE_SLEEP: '30' });
+  await until(() => calls(p).some((c) => c.id === 'T-001' && c.start), 'T-001 starts');
+  w.child.kill('SIGINT');
+  await until(() => /SIGINT: no new work starts/.test(watchLog(p)), 'the first signal is logged');
+  w.child.kill('SIGINT');
+  const r = await w.exited;
+  assert.equal(r.status, 130);
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /run\.sh watch was stopped while the session ran/);
+  assert.ok(!calls(p).some((c) => c.id === 'T-001' && c.end), 'the session was ended before it finished');
+  assert.ok(!existsSync(join(p.home, 'factory/.watch.lock')));
+});
+
+test('a merge seen on one tick releases the dependent and marks the other open PR stale', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  ticket(p, 'T-001', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/1' });
+  ticket(p, 'T-002', { depends_on: '[T-001]' });
+  ticket(p, 'T-003', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/3' });
+  const first = factory(p, ['watch', '--once']);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(calls(p).length, 0, 'tick 1: T-002 waits for the merge of T-001');
+  writeFileSync(p.merged, 'https://github.com/acme/pilot/pull/1\n');
+  const second = factory(p, ['watch', '--once']);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.deepEqual(calls(p).filter((c) => c.start).map((c) => c.id).sort(), ['T-002', 'T-003'], 'tick 2 starts the dependent and reruns the stale ticket');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-003.md'), 'utf8'), /stale after T-001 merged/);
+  assert.match(watchLog(p), /T-001 is merged[^]*T-003 is stale after T-001 merged/);
+});
+
+test('the checkout sync fast-forwards the main checkout and keeps the local usage rows', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  const usage = join(p.home, 'factory/usage.csv');
+  writeFileSync(usage, `${USAGE_HEADER}\n${usageRow('T-001', 's1', 'c1', '0.10')}\n`);
+  writeFileSync(join(p.home, 'factory/BOARD.md'), '# Factory board\n');
+  run('git', ['add', 'factory/usage.csv', 'factory/BOARD.md'], p.home);
+  run('git', ['commit', '-q', '-m', 'chore: runtime files'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  // The retro PR a person merged: the usage rows of its time and a memory note.
+  const merged = `${USAGE_HEADER}\n${usageRow('T-001', 's1', 'c1', '0.10')}\n${usageRow('T-002', 's2', 'c2', '0.20')}\n`;
+  pushFromClone(p, { 'factory/usage.csv': merged, 'factory/memory/currency.md': '# Currency\n' }, 'chore(retro): lessons for T-002');
+  // Meanwhile this machine recorded a new session and refreshed the board.
+  writeFileSync(usage, `${USAGE_HEADER}\n${usageRow('T-001', 's1', 'c1', '0.10')}\n${usageRow('T-003', 's3', 'c3', '0.30')}\n`);
+  writeFileSync(join(p.home, 'factory/BOARD.md'), '# Factory board\n\nlocal\n');
+  const r = factory(p, ['watch', '--once']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(run('git', ['rev-parse', 'HEAD'], p.home), run('git', ['rev-parse', 'origin/main'], p.home), 'the main checkout is on origin/main');
+  assert.ok(existsSync(join(p.home, 'factory/memory/currency.md')), 'the merged memory note arrived');
+  const rows = [USAGE_HEADER, usageRow('T-001', 's1', 'c1', '0.10'), usageRow('T-002', 's2', 'c2', '0.20'), usageRow('T-003', 's3', 'c3', '0.30')];
+  assert.deepEqual(readFileSync(usage, 'utf8').trim().split('\n'), rows, 'one header, every row once');
+  assert.match(watchLog(p), /checkout synced: main fast-forwarded to [0-9a-f]{7}, 1 local usage rows added back/);
+  const changed = run('git', ['diff', '--name-only', 'HEAD'], p.home).split('\n').sort();
+  assert.deepEqual(changed, ['factory/BOARD.md', 'factory/usage.csv'], 'only the runtime files differ from HEAD');
+});
+
+test('the checkout sync skips a checkout with another changed tracked file or on another branch, and changes nothing', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  const before = run('git', ['rev-parse', 'HEAD'], p.home);
+  pushFromClone(p, { 'docs/new.md': 'merged\n' }, 'docs: a merged change');
+  writeFileSync(join(p.home, 'README.md'), 'a local edit\n');
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(run('git', ['rev-parse', 'HEAD'], p.home), before, 'no fast-forward');
+  assert.equal(readFileSync(join(p.home, 'README.md'), 'utf8'), 'a local edit\n', 'the local edit stays');
+  assert.equal(run('git', ['stash', 'list'], p.home), '', 'nothing was stashed');
+  assert.match(watchLog(p), /checkout sync skipped: local changes to the tracked files README\.md\. Commit or discard them/);
+  run('git', ['checkout', '--', 'README.md'], p.home);
+  run('git', ['switch', '-q', '-c', 'topic'], p.home);
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(run('git', ['rev-parse', 'HEAD'], p.home), before);
+  assert.match(watchLog(p), /checkout sync skipped: the main checkout is on topic, not main/);
+});
+
+test('the watch lock refuses a second watcher, takes over the lock of a dead one, and watch refuses inside a session', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  const lock = join(p.home, 'factory/.watch.lock');
+  writeFileSync(lock, `${process.pid}\n`);
+  const refused = factory(p, ['watch', '--once']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, new RegExp(`another watcher runs in this checkout, pid ${process.pid}`));
+  assert.equal(readFileSync(lock, 'utf8'), `${process.pid}\n`, 'the live lock stays');
+  ticket(p, 'T-001');
+  for (const mode of ['sequential', 'parallel']) {
+    const beside = factory(p, [mode]);
+    assert.equal(beside.status, 1, mode);
+    assert.match(beside.stderr, /a watcher \(pid \d+\) runs tickets in this checkout/);
+  }
+  assert.equal(calls(p).length, 0, 'no second scheduler starts a ticket next to the watcher');
+  rmSync(join(p.home, 'factory/tickets/T-001.md'));
+  const dead =spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(lock, `${dead}\n`);
+  const taken = factory(p, ['watch', '--once']);
+  assert.equal(taken.status, 0, taken.stderr);
+  assert.match(watchLog(p), new RegExp(`took over the stale watch lock of pid ${dead}`));
+  assert.ok(!existsSync(lock), 'the lock is released at the end');
+  const inSession = factory(p, ['watch', '--once'], { FACTORY_TICKET: 'T-001' });
+  assert.equal(inSession.status, 2);
+  assert.match(inSession.stderr, /watch is for a person/);
+  assert.equal(factory(p, ['retro', 'T-001'], { FACTORY_TICKET: 'T-001' }).status, 2, 'retro too');
+});
+
+test('run.sh retro runs the session in a fresh retro worktree with its own settings, and sets done only when the retro PR exists', () => {
+  const p = project();
+  mergedTicket(p, 'T-001');
+  const usage = `${USAGE_HEADER}\n${usageRow('T-001', 's1', 'c1', '0.10')}\n`;
+  writeFileSync(join(p.home, 'factory/usage.csv'), usage);
+  const tree = join(p.base, 'factory-worktrees/pilot/retro-T-001');
+
+  const failed = factory(p, ['retro', 'T-001']);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'merged', 'no retro PR, so the ticket stays merged');
+  assert.match(failed.stdout, /the retro session ended without a PR \(exit 0\)\. T-001 stays merged/);
+  assert.ok(!existsSync(tree), 'the worktree is removed after a failed retro too');
+  assert.ok(!existsSync(join(p.home, 'factory/.retro.lock')), 'the lock is released');
+
+  const done = factory(p, ['retro', 'T-001'], { FAKE_RETRO_PR: 'https://github.com/acme/pilot/pull/101' });
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'done');
+  assert.ok(!existsSync(tree), 'the worktree is removed');
+  assert.ok(!existsSync(join(p.home, 'factory/.retro.lock')));
+  assert.equal(run('git', ['rev-parse', '--abbrev-ref', 'factory/retro-T-001'], p.home), 'factory/retro-T-001', 'the branch stays for the PR');
+
+  const sessions = calls(p).filter((c) => c.retro);
+  assert.equal(sessions.length, 2);
+  const session = sessions.at(-1);
+  assert.equal(session.cwd, tree);
+  assert.equal(session.branch, 'factory/retro-T-001');
+  assert.deepEqual(
+    [session.env.FACTORY_TICKET, session.env.FACTORY_RETRO, session.env.FACTORY_WORKTREE, session.env.FACTORY_HOME, session.env.FACTORY_LOCAL],
+    ['retro-T-001', '1', tree, p.home, '0'],
+  );
+  assert.equal(session.args[session.args.indexOf('-p') + 1], '/factory:retro T-001');
+  assert.equal(session.args[session.args.indexOf('--max-budget-usd') + 1], '1.00', 'retro_budget_usd');
+  assert.equal(session.args[session.args.indexOf('--settings') + 1], join(p.home, 'factory/logs/retro-T-001.settings.json'));
+  assert.match(session.lock, /^T-001 \d+\n$/, 'run.sh holds the retro lock during the session');
+  assert.equal(session.usage, usage, 'run.sh copied usage.csv into the retro worktree');
+  assert.match(session.board, /## Done \(1\)[^]*\[\[T-001\]\]/, 'and a board that shows the ticket done');
+  assert.equal(session.envFile, 'PORT=3104\nDB_PATH=./data/slot-4.db\n', 'the retro takes the slot after the last ticket slot');
+
+  const settings = JSON.parse(readFileSync(join(p.home, 'factory/logs/retro-T-001.settings.json'), 'utf8'));
+  const { allow, deny } = settings.permissions;
+  assert.ok(allow.includes(`Read(/${p.home}/factory/tickets/T-001.md)`), 'the session reads the merged ticket');
+  assert.ok(allow.includes(`Edit(/${p.home}/factory/logs/promotion-T-001*)`), 'and writes the promotion draft');
+  assert.ok(allow.includes(`Bash(${tree}/factory/run.sh memcheck)`));
+  assert.ok(allow.includes(`Bash(${p.home}/factory/run.sh pr *)`));
+  assert.ok(!deny.includes(`Edit(/${tree}/factory/memory/**)`) && !deny.includes(`Edit(/${tree}/factory/archive/**)`), 'memory and archive writes in R');
+  for (const rule of [`Edit(/${p.home}/factory/memory/**)`, `Edit(/${p.home}/factory/archive/**)`, `Edit(/${tree}/factory/run.sh)`, `Edit(/${tree}/.claude/**)`, `Bash(${p.home}/factory/run.sh retro *)`, `Bash(${p.home}/factory/run.sh watch *)`]) {
+    assert.ok(deny.includes(rule), rule);
+  }
+  assert.equal(settings.sandbox.filesystem.allowWrite[0], tree, 'the retro worktree is the write area');
+  assert.deepEqual(settings.sandbox.filesystem.denyWrite, [join(p.home, 'factory/logs/retro-T-001.settings.json')]);
+
+  const again = factory(p, ['retro', 'T-001']);
+  assert.equal(again.status, 1, 'a done ticket gets no second retro');
+  assert.equal(calls(p).filter((c) => c.retro).length, 2);
+});
+
+test('the watcher starts one retro per merged ticket, waits while a retro PR is open, and auto_retro false starts none', () => {
+  const off = project({ extraConfig: { auto_retro: false } });
+  mergedTicket(off, 'T-001');
+  assert.equal(factory(off, ['watch', '--once']).status, 0);
+  assert.equal(calls(off).filter((c) => c.retro).length, 0, 'auto_retro false starts no retro');
+  assert.equal(field(off, 'T-001', 'status'), 'merged');
+
+  const notifyLog = notifyFile();
+  const p = project({ extraConfig: { notify_command: 'printf "%s|%s|%s\\n" "$FACTORY_EVENT" "$FACTORY_TICKET_ID" "$FACTORY_URL" >> "$NOTIFY_LOG"' } });
+  mergedTicket(p, 'T-001');
+  run('git', ['push', '-q', 'origin', 'main:refs/heads/factory/retro-T-009'], p.home);
+  const pr90 = (state) => `${JSON.stringify({ branch: 'factory/retro-T-009', url: 'https://github.com/acme/pilot/pull/90', number: 90, state })}\n`;
+  writeFileSync(p.prs, pr90('OPEN'));
+  assert.equal(factory(p, ['watch', '--once'], { NOTIFY_LOG: notifyLog }).status, 0);
+  assert.equal(calls(p).filter((c) => c.retro).length, 0, 'an open retro PR holds the next retro back');
+  assert.match(watchLog(p), /auto retro for T-001 waits: factory\/retro-T-009 has the open PR https:\/\/github\.com\/acme\/pilot\/pull\/90/);
+
+  writeFileSync(p.prs, pr90('MERGED'));
+  const r = factory(p, ['watch', '--once'], { NOTIFY_LOG: notifyLog, FAKE_RETRO_PR: 'https://github.com/acme/pilot/pull/101' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(calls(p).filter((c) => c.retro).length, 1, 'the merge of the open retro PR releases the next retro');
+  assert.equal(field(p, 'T-001', 'status'), 'done');
+  assert.match(readFileSync(notifyLog, 'utf8'), /^retro-pr-opened\|T-001\|https:\/\/github\.com\/acme\/pilot\/pull\/101$/m);
+});
+
+test('notify_command gets the event in its environment, never runs a value as a command, and its failure is not fatal', () => {
+  const notifyLog = notifyFile();
+  const command = 'printf "%s|%s|%s|%s|%s\\n" "$FACTORY_EVENT" "$FACTORY_TICKET_ID" "$FACTORY_STATUS" "$FACTORY_REASON" "$FACTORY_URL" >> "$NOTIFY_LOG"; exit 3';
+  const p = project({ extraConfig: { auto_retro: false, notify_command: command } });
+  ticket(p, 'T-001');
+  ticket(p, 'T-002');
+  ticket(p, 'T-003', { loop_count: '3' });
+  const reason = 'tests need a database: $(touch pwned) `touch pwned` "quoted" \'single\'';
+  const r = factory(p, ['watch', '--once'], { NOTIFY_LOG: notifyLog, FAKE_OUTCOME_T_002: 'needs-human', FAKE_REASON_T_002: reason });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(readFileSync(notifyLog, 'utf8').trim().split('\n').sort(), [
+    `needs-human|T-002|needs-human|${reason}|`,
+    'needs-human|T-003|needs-human|the QC gate failed 3 rounds (loop_count 3). Fix the cause, then set loop_count to 0 and status to ready to try again.|',
+    'pr-opened|T-001|pr-open||https://github.com/acme/pilot/pull/1',
+  ]);
+  assert.ok(!existsSync(join(p.home, 'pwned')) && !existsSync(join(p.base, 'pwned')), 'the reason never ran as a command');
+  assert.match(watchLog(p), /notify_command failed for pr-opened T-001: exit 3/);
+});
+
+// The plist subset launchd agents use: dict, array, key, string, integer, true and false.
+function parsePlist(text) {
+  const body = /<plist version="1\.0">([^]*)<\/plist>\s*$/.exec(text.replace(/<!--[^]*?-->/g, ''));
+  assert.ok(body, 'a plist root element');
+  const tokens = [...body[1].matchAll(/<(\/?)(dict|array|key|string|integer|true|false)(\/?)>([^<]*)/g)];
+  let i = 0;
+  const closes = (tag) => assert.deepEqual([tokens[i][1], tokens[i++][2]], ['/', tag]);
+  const value = () => {
+    const [, close, tag, empty, text] = tokens[i++];
+    assert.equal(close, '', `unexpected </${tag}>`);
+    if (tag === 'true' || tag === 'false') {
+      assert.equal(empty, '/');
+      return tag === 'true';
+    }
+    if (tag === 'string' || tag === 'integer') {
+      closes(tag);
+      return tag === 'integer' ? Number(text) : text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+    }
+    if (tag === 'array') {
+      const out = [];
+      while (tokens[i][1] !== '/') out.push(value());
+      closes('array');
+      return out;
+    }
+    assert.equal(tag, 'dict');
+    const out = {};
+    while (tokens[i][1] !== '/') {
+      const [, , keyTag, , key] = tokens[i++];
+      assert.equal(keyTag, 'key');
+      closes('key');
+      out[key] = value();
+    }
+    closes('dict');
+    return out;
+  };
+  const root = value();
+  assert.equal(i, tokens.length, 'one root dict');
+  return root;
+}
+
+test('watch --print-launchd prints a valid launchd plist for this checkout and writes nothing', () => {
+  const p = project();
+  mkdirSync(join(p.home, 'factory/launchd'));
+  copyFileSync(join(plugin, 'templates/launchd/factory-watch.plist'), join(p.home, 'factory/launchd/factory-watch.plist'));
+  const userHome = join(p.base, 'user-home');
+  mkdirSync(userHome);
+  const r = factory(p, ['watch', '--print-launchd', '--interval', '120'], { HOME: userHome });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /\{\{/);
+  const plist = parsePlist(r.stdout);
+  assert.equal(plist.Label, 'com.factory.watch.pilot');
+  assert.equal(plist.WorkingDirectory, p.home);
+  assert.deepEqual(plist.ProgramArguments, [join(p.home, 'factory/run.sh'), 'watch', '--interval', '120']);
+  assert.equal(plist.RunAtLoad, true);
+  assert.equal(plist.KeepAlive, true);
+  assert.equal(plist.StandardOutPath, join(p.home, 'factory/logs/watch.stdout.log'));
+  assert.equal(plist.StandardErrorPath, join(p.home, 'factory/logs/watch.stderr.log'));
+  const path = plist.EnvironmentVariables.PATH.split(':');
+  assert.ok(path.includes(p.bin), 'the folder of claude and gh found at print time');
+  const gitPath = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(path.includes(dirname(gitPath)), 'the folder of git');
+  if (existsSync('/usr/bin/plutil')) {
+    const file = join(p.base, 'agent.plist');
+    writeFileSync(file, r.stdout);
+    const lint = spawnSync('/usr/bin/plutil', ['-lint', file], { encoding: 'utf8' });
+    assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+  }
+  assert.match(r.stderr, /launchctl bootstrap gui\/\$\(id -u\) ~\/Library\/LaunchAgents\/com\.factory\.watch\.pilot\.plist/);
+  assert.match(r.stderr, /launchctl bootout gui\/\$\(id -u\)\/com\.factory\.watch\.pilot/);
+  assert.ok(!existsSync(join(userHome, 'Library')), 'nothing is written into ~/Library');
+  assert.ok(!existsSync(join(p.home, 'factory/.watch.lock')), 'printing takes no lock');
+});
+
+test('ticket sessions may not start the watcher or a retro, even when the project rules allow it', () => {
+  const p = project();
+  mkdirSync(join(p.home, '.claude'));
+  writeFileSync(join(p.home, '.claude/settings.json'), JSON.stringify({ permissions: { allow: ['Bash(factory/run.sh watch *)', 'Bash(npm test)'], deny: [] } }));
+  run('git', ['add', '.claude/settings.json'], p.home);
+  run('git', ['commit', '-q', '-m', 'chore: project rules'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const tree = join(p.base, 'factory-worktrees/pilot/T-001');
+  const { allow, deny } = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8')).permissions;
+  assert.ok(allow.includes('Bash(npm test)'), 'the other project rules travel with the session');
+  assert.ok(!allow.some((rule) => /run\.sh (watch|retro)/.test(rule)), 'the person-only rule stays out');
+  for (const rule of ['Bash(factory/run.sh watch *)', 'Bash(factory/run.sh retro *)', `Bash(${p.home}/factory/run.sh watch)`, `Bash(${tree}/factory/run.sh retro *)`]) assert.ok(deny.includes(rule), rule);
 });

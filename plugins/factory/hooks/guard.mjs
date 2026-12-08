@@ -1,4 +1,4 @@
-// Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket sessions.
+// Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket and retro sessions.
 // Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch.
 // Exit 2 with a reason on stderr blocks the tool call. Exit 0 lets the normal permission rules decide.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -34,10 +34,19 @@ const inside = (path, dir) => path === dir || path.startsWith(dir + sep);
 const worktree = real(process.env.CLAUDE_PROJECT_DIR || cwd);
 const ticketFile = real(`${home}/factory/tickets/${ticket}.md`);
 const logsDir = real(`${home}/factory/logs`);
-const ownLogName = new RegExp(`^${ticket}([-.]|$)`);
+// A retro session that run.sh retro started: FACTORY_TICKET=retro-<id> and FACTORY_RETRO=1. retroOf is that <id>.
+const retroOf = process.env.FACTORY_RETRO === '1' ? /^retro-(T-\d+)$/.exec(ticket ?? '')?.[1] ?? null : null;
+const ownLogName = retroOf ? new RegExp(`^(retro-${retroOf}|promotion-${retroOf})([-.]|$)`) : new RegExp(`^${ticket}([-.]|$)`);
 const tempDirs = [...new Set([tmpdir(), '/tmp', '/private/tmp'])].filter(existsSync).map((d) => realpathSync(d));
 
-const isOwnFile = (path) => path === ticketFile || (dirname(path) === logsDir && ownLogName.test(basename(path)));
+// A retro session has no ticket file of its own: run.sh sets the ticket done after the session.
+const isOwnFile = (path) => (!retroOf && path === ticketFile) || (dirname(path) === logsDir && ownLogName.test(basename(path)));
+
+// The factory state a retro session writes in its own worktree: memory notes and the archive copy of its ticket.
+function isRetroWrite(target) {
+  if (!retroOf) return false;
+  return inside(target, resolve(worktree, 'factory/memory')) || target === resolve(worktree, 'factory/archive', `${retroOf}.md`);
+}
 
 function checkWriteTarget(path, { allowTemp = false } = {}) {
   if (path === '/dev/null') return;
@@ -45,8 +54,25 @@ function checkWriteTarget(path, { allowTemp = false } = {}) {
   if (isOwnFile(target)) return;
   if (allowTemp && tempDirs.some((dir) => inside(target, dir))) return;
   if (!inside(target, worktree)) deny(`${target} is outside the worktree ${worktree}.`);
-  if (inside(target, resolve(worktree, 'factory'))) {
-    deny(`${target} is factory state. A ticket session writes only its own ticket file and log files.`);
+  if (inside(target, resolve(worktree, 'factory')) && !isRetroWrite(target)) {
+    deny(
+      retroOf
+        ? `${target} is factory state. A retro session writes factory/memory/ and factory/archive/${retroOf}.md in its worktree, and its own log files.`
+        : `${target} is factory state. A ticket session writes only its own ticket file and log files.`,
+    );
+  }
+}
+
+// run.sh watch and run.sh retro start sessions. Only a person starts them, never a session.
+const PERSON_ONLY = new Set(['watch', 'retro']);
+
+function checkPersonOnly(command) {
+  if (/(\$\(|`)[^)`]*\brun\.sh['"]?\s+['"]?(watch|retro)\b/.test(command)) deny('a session never starts run.sh watch or run.sh retro. A person runs them.');
+  for (const segment of segments(command)) {
+    const ws = words(expand(segment));
+    for (let i = 0; i < ws.length - 1; i++) {
+      if (basename(ws[i]) === 'run.sh' && PERSON_ONLY.has(ws[i + 1])) deny(`a session never starts \`run.sh ${ws[i + 1]}\`. A person runs it.`);
+    }
   }
 }
 
@@ -410,6 +436,7 @@ if (mode === 'bash') {
   const command = input.tool_input?.command ?? '';
   const agent = String(input.agent_type ?? '').split(':').pop();
   if (agent === 'qa') checkQa(command);
+  checkPersonOnly(command);
   for (const segment of segments(command)) checkSegment(segment);
   checkHostAccess(command);
   checkRemoteCommand(command);
