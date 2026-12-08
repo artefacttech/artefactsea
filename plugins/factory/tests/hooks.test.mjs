@@ -2,14 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
 const plugin = join(import.meta.dirname, '..');
 const guard = join(plugin, 'hooks/guard.sh');
 const usage = join(plugin, 'hooks/usage.sh');
 
-function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budget = '3.00' } = {}) {
+function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budget = '3.00', commands = {}, extra = {} } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'factory-test-')));
   const home = join(base, 'main');
   const worktree = join(base, 'worktree');
@@ -19,6 +19,8 @@ function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budge
   config.commands.test = testCommand;
   config.commands.lint = lintCommand;
   config.sandbox = sandbox;
+  Object.assign(config.commands, commands);
+  Object.assign(config, extra);
   writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config));
   copyFileSync(join(plugin, 'templates/prices.json'), join(home, 'factory/prices.json'));
   const ticket = readFileSync(join(plugin, 'templates/ticket.md'), 'utf8')
@@ -29,10 +31,13 @@ function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budge
   return { base, home, worktree };
 }
 
+// Every hook call has a hard timeout, so a hanging hook fails its test instead of the run.
 function hook(script, mode, payload, f, env = {}) {
   return spawnSync(script, [mode], {
     input: JSON.stringify({ cwd: f.worktree, session_id: 'session-1', ...payload }),
     encoding: 'utf8',
+    timeout: 60000,
+    killSignal: 'SIGKILL',
     env: {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
@@ -134,6 +139,16 @@ test('a session never starts run.sh watch or run.sh retro', () => {
   for (const command of [`${f.home}/factory/run.sh board`, 'grep -n "run.sh watch" README.md']) assert.equal(bash(f, command).status, 0, command);
 });
 
+test('a session never runs run.sh resume or run.sh split: it cannot raise its own budget or reset its own gate rounds', () => {
+  const f = factory();
+  for (const command of [`${f.home}/factory/run.sh resume T-001 --budget 50`, 'factory/run.sh resume T-001 --reset-loops', `${f.home}/factory/run.sh split T-001 --criteria AC2`, 'echo "$(factory/run.sh resume T-001)"']) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /a session never starts/);
+  }
+  assert.equal(bash(f, `${f.home}/factory/run.sh pr view factory/T-001`).status, 0);
+});
+
 test('scope guard follows a symlink that points out of the worktree', () => {
   const f = factory();
   mkdirSync(join(f.base, 'outside'));
@@ -175,6 +190,123 @@ test('qa may run the configured lint command', () => {
   const f = factory({ testCommand: 'npm test', lintCommand: 'make lint' });
   for (const command of ['make lint', 'make lint 2>&1']) assert.equal(bash(f, command, 'factory:qa').status, 0, command);
   assert.equal(bash(f, 'make deploy', 'factory:qa').status, 2);
+});
+
+const MONOREPO = {
+  test: 'npm test',
+  test_fast: 'npm run test:pure -w backend',
+  test_targeted: ['npm run test:pure -w backend -- *', 'Bash(npm run test:unit -w frontend -- *)'],
+  typecheck: ['npm run typecheck -w backend', 'npm run typecheck -w frontend'],
+};
+
+test('qa may run the fast, targeted and typecheck commands of config.json, and nothing else', () => {
+  const f = factory({ commands: MONOREPO });
+  const allowed = [
+    'npm test',
+    'npm run test:pure -w backend',
+    'npm run test:pure -w backend -- test/rewrite/rewrite.test.ts',
+    'npm run test:unit -w frontend -- src/workbook.test.ts',
+    'npm run typecheck -w frontend',
+    'npm run typecheck -w backend 2>&1 | tail -20',
+  ];
+  for (const command of allowed) assert.equal(bash(f, command, 'factory:qa').status, 0, command);
+  for (const command of ['npm run test:pure -w gateway', 'npm run build -w backend', 'npm run test:unit -w frontend; rm -rf src']) {
+    assert.equal(bash(f, command, 'factory:qa').status, 2, command);
+  }
+});
+
+test('the commit guard runs commands.test_fast when it is set, and commands.test otherwise', () => {
+  const fast = factory({ testCommand: 'echo "full suite ran" && exit 1', commands: { test_fast: 'echo "fast suite ran"' } });
+  assert.equal(bash(fast, 'git commit -m "feat: add date filter"').status, 0, 'the fast command passes, so the slow red suite does not block the commit');
+  const red = factory({ testCommand: 'true', commands: { test_fast: 'echo "fast-red: 1 failing" && exit 1' } });
+  const blocked = bash(red, 'git commit -m "feat: add date filter"');
+  assert.equal(blocked.status, 2);
+  assert.match(blocked.stderr, /the test command `echo "fast-red: 1 failing" && exit 1` failed, so the commit is blocked[^]*fast-red: 1 failing/);
+  const none = factory({ testCommand: 'echo "2 failing" && exit 1', commands: { test_fast: '' } });
+  assert.match(bash(none, 'git commit -m "feat: add date filter"').stderr, /2 failing/, 'an empty test_fast falls back to commands.test');
+});
+
+test('the read guard keeps a session out of other projects: Read, Grep, Glob and Bash reads outside its folders are denied', () => {
+  const f = factory();
+  const plugin = join(f.base, 'plugin');
+  mkdirSync(join(plugin, 'skills'), { recursive: true });
+  // A real-looking folder of another client on the same machine. It need not exist.
+  const other = join(homedir(), 'data', 'other-client');
+  const read = (tool, input, env = {}) => hook(guard, 'read', { tool_name: tool, tool_input: input }, f, { CLAUDE_PLUGIN_ROOT: plugin, ...env });
+  const allowed = [
+    ['Read', { file_path: join(f.worktree, 'src/a.js') }],
+    ['Read', { file_path: join(f.home, 'factory/tickets/T-001.md') }],
+    ['Read', { file_path: join(f.home, 'factory/memory/currency.md') }],
+    ['Read', { file_path: join(f.home, 'factory/logs/T-001-round1.diff') }],
+    ['Read', { file_path: join(plugin, 'skills/ticket/SKILL.md') }],
+    ['Read', { file_path: join(homedir(), '.claude/plugins/cache/artefactsea/factory/1.3.0/skills/ticket/SKILL.md') }],
+    ['Read', { file_path: '/tmp/factory-scratch.txt' }],
+    ['Read', { file_path: '/usr/include/stdio.h' }],
+    ['Read', { file_path: '/etc/hosts' }],
+    ['Read', { file_path: join(homedir(), '.npm/_cacache/index-v5/aa') }],
+    ['Grep', { pattern: 'createInvoice' }],
+    ['Grep', { pattern: 'createInvoice', path: join(f.worktree, 'src') }],
+    ['Glob', { pattern: 'src/**/*.ts' }],
+    ['Glob', { pattern: `${f.worktree}/src/**/*.ts` }],
+  ];
+  for (const [tool, input] of allowed) assert.equal(read(tool, input).status, 0, `${tool} ${JSON.stringify(input)}`);
+  const denied = [
+    ['Read', { file_path: join(other, 'src/invoice.ts') }],
+    ['Read', { file_path: '~/data/other-client/.env' }],
+    ['Grep', { pattern: 'createInvoice', path: join(homedir(), 'data') }],
+    ['Glob', { pattern: `${homedir()}/data/**/*.sql` }],
+    ['Glob', { pattern: 'invoice*', path: other }],
+  ];
+  for (const [tool, input] of denied) {
+    const result = read(tool, input);
+    assert.equal(result.status, 2, `${tool} ${JSON.stringify(input)}`);
+    assert.match(result.stderr, /outside the folders this session may read/);
+  }
+
+  const shellOk = [
+    'grep -rn "/Users/someone/data" src',
+    'cat src/a.js && head -n 5 src/a.js',
+    `ls ${f.home}/factory/memory`,
+    'find . -name "*.ts" -not -path "./node_modules/*"',
+    'wc -l /dev/null',
+    `diff src/a.js ${f.home}/factory/logs/T-001-round1.diff`,
+    'rg -e /api/v1 src',
+    "awk -F : '/root/ {print $1}' src/a.js",
+    'ls ~/.npm',
+  ];
+  for (const command of shellOk) assert.equal(bash(f, command).status, 0, command);
+  const shellDenied = [
+    `grep -rln "createInvoice" ${homedir()}/data/`,
+    'rg createInvoice ~/data',
+    `cat ${other}/.env`,
+    `find ${homedir()}/data -name "*.sql"`,
+    'ls ~',
+    `head -n 3 < ${other}/notes.md`,
+    `cp ${other}/secret.txt src/`,
+    `diff src/a.js ${other}/src/a.js`,
+    `sed -n 1,5p ${other}/a.js`,
+    `grep -f ${other}/patterns.txt src`,
+    `time cat ${other}/a.js`,
+    `npm test && tail -n 20 ${other}/server.log`,
+  ];
+  for (const command of shellDenied) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /outside the folders this session may read/, command);
+  }
+
+  // A link in the worktree that points out of it does not open a way out.
+  symlinkSync(homedir(), join(f.worktree, 'home-link'));
+  assert.equal(read('Read', { file_path: join(f.worktree, 'home-link/.profile') }).status, 2);
+  assert.equal(bash(f, 'cat home-link/.profile').status, 2);
+
+  // The main checkout's own source is not the ticket's. It is denied wherever the test folder is not a temp folder.
+  if (!f.base.startsWith(realpathSync('/tmp'))) assert.equal(read('Read', { file_path: join(f.home, 'src/a.js') }).status, 2);
+
+  // read_roots in config.json opens a folder the project needs.
+  const g = factory({ extra: { read_roots: [other] } });
+  assert.equal(hook(guard, 'read', { tool_name: 'Read', tool_input: { file_path: join(other, 'src/invoice.ts') } }, g).status, 0);
+  assert.equal(bash(g, `cat ${other}/src/invoice.ts`).status, 0);
 });
 
 test('with the sandbox on, push and run.sh pr commands must run alone so they leave the sandbox', () => {

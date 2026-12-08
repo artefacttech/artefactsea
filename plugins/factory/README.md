@@ -417,12 +417,12 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 ### What still needs a person
 
 - Merging every PR: ticket PRs, retro PRs, seed PRs and promotion PRs. The watcher never merges.
-- Tickets in `needs-human`. Read the reason, act on it and set `status: ready`. The next tick picks the ticket up.
+- Tickets in `needs-human`. `factory/run.sh inbox` lists them with the commands that answer them, and `factory/run.sh resume` sends a ticket back. The next tick picks it up.
 - Seed approvals. `/factory:seed` runs in an interactive session, and its PR waits for a person. Retros wait while it is open.
 - A retro that ended without a PR, or whose PR was closed. Fix the cause and run `factory/run.sh retro <id>`, or set the ticket `done`.
 - Local changes to tracked files in the main checkout. They block the sync until you commit or discard them.
 - A merged change to `factory/run.sh`. The log asks for a restart of the watcher. `launchctl kickstart -k gui/$(id -u)/com.factory.watch.<folder>` restarts the agent. `factory/config.json` needs no restart: each tick reads it.
-- Local-mode tickets. Their PR body is a file, so no merge check sees them.
+- Local-mode merges. `factory/run.sh review <id>` prints the merge commands. The person runs them, and the next tick sees the merge.
 - `factory/run.sh cleanup` after retro PRs merge. The watcher removes no ticket worktree.
 
 ### Limits
@@ -435,6 +435,79 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 - Today's spend counts what `usage.csv` holds. A session that runs while the day turns counts on the day of its last activity.
 - `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks and watcher state live in `factory/.sessions/` and the lock files, which sessions cannot write.
 - The loop ran only against the fake `claude`, the fake host CLIs and the fake REST servers of the tests. See the CHANGELOG for what a live run must still prove.
+
+## Answering the factory
+
+A person keeps tickets moving with four commands. Nobody edits ticket YAML, sets an environment variable or runs git to answer the factory. `/factory:inbox` runs the same commands from a claude session and asks before each one. `resume` and `split` refuse to run inside a factory session, and the guard and the session rules deny them there: a session never raises its own budget or resets its own gate rounds.
+
+### inbox
+
+```
+factory/run.sh inbox [--json]
+```
+
+It runs the merge check, then lists what waits for a person:
+
+| kind | What it is | Its commands |
+|---|---|---|
+| `needs-human` | A ticket that stopped. A reason in the form `Question: ... Recommended: ... Other options: ...` is split into `question`, `recommended` and `options`. An older free-text reason stays whole in `reason`, with no question made up | The `factory/run.sh` commands the reason names in backticks, then the resume the ticket needs: `--budget` when the budget ran out, `--reset-loops --note` after 3 failed gate rounds, `--note` otherwise |
+| `review` | An open PR, on the host or in local mode | `factory/run.sh review <id>` |
+| `blocked` | A ready or stale ticket whose dependencies are not merged. `reason` names them with their status | `review` for a dependency with an open PR |
+| `cap` | Today's spend reached `daily_budget_usd` | None. Raise the key in `factory/config.json` |
+
+With `--json` it prints `{"items":[...],"health":{...}}`. Each item has the keys `kind`, `ticket`, `title`, `status`, `line`, `question`, `recommended`, `options`, `reason`, `pr`, `cost_usd`, `budget_usd`, `loop_count`, `gate` and `actions`, in that order. `gate` reads `R<round> <reviewer>/<security>/<qa>/<po>`, for example `R1 PASS/PASS/FAIL/-`. Each action is `{"label","command"}`. A value in angle brackets, such as `<your answer>`, is for the person to fill in. `health` holds what `run.sh status` shows. Log lines go to stderr, so stdout holds only the JSON.
+
+### resume
+
+```
+factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
+```
+
+- It takes a ticket in `needs-human`, `ready` or `stale`, and a `pr-open` ticket with a `--note` that says what to change. That is the review comment of local mode.
+- It sets `ready`, or `stale` when the ticket has a PR and its branch lacks the base, so `run.sh` rebases it first.
+- `--budget` sets `budget_usd`. `--add-budget` adds to it. It refuses a budget at or under the cost so far, and `loop_count` 3 without `--reset-loops`, and names the command that works.
+- It resets `lost_sessions`, writes the Work log lines `- person <time>: <note>` and `- run.sh <time>: resumed by a person [<key>]: <changes>`, and replaces the reason under "Needs human" with `Resolved <time>: see the Work log.`
+- The next session reads the note first and acts on it, for example by answering the findings of the last gate round.
+- The same call twice changes nothing the second time. It only reads git.
+
+### split
+
+```
+factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason "Question: ... Recommended: ... Other options: ..."]
+```
+
+It moves those acceptance criteria into a new ticket and prints the new id. The new ticket depends on the source, has the line `small` unless told, no expected files, and the budget of its line from `budgets_usd`. Its criteria are numbered from AC1 and name their old id. `--status needs-human` needs a `--reason` in the attention form. The source keeps at least one criterion and gets a Work log line. The same call twice prints the same id.
+
+### review
+
+```
+factory/run.sh review <id>
+```
+
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and the merge commands. The person runs them. `run.sh` never merges. For a host PR it prints the URL and the gate summary.
+
+### Local-mode merges
+
+The merge check sees a local PR as merged when the branch `factory/<id>` is in the base: `origin/<base>` after a fetch, or the local base branch when the repository has no origin. Then it sets `merged`, releases the tickets that wait for it, and marks the other open PRs `stale`, as for a host PR. A `pr:` value in quotes counts the same as one without.
+
+### The init branch
+
+While the default branch has no `factory/run.sh` but the local branch `factory/init` has it, the init PR is not merged yet. Tickets then start from `factory/init`, so their worktrees hold the factory files. `run.sh` logs it once per run, and `run.sh status` shows it in the `base` row. Once the default branch has `factory/run.sh`, tickets start from it again. `FACTORY_BASE_BRANCH` turns the fallback off.
+
+### Fast and full tests
+
+| Key in `commands` | Default | Used by |
+|---|---|---|
+| `test` | none | qa in the gate, the baseline check of a fresh worktree |
+| `test_fast` | `test` | the coder while it works, and the commit guard |
+| `test_targeted` | `[]` | Permission patterns such as `npm run test:pure -w backend -- *` for one file or one workspace |
+| `typecheck` | `""` | A command or a list of commands |
+
+Ticket sessions may run each of them, alone or with arguments. qa may run them too.
+
+### Read guard
+
+A ticket or retro session reads only its worktree, `factory/` in the main checkout, the plugin, the temp folder, package and toolchain caches in the home folder such as `~/.npm` and `~/go/pkg/mod`, and system folders such as `/usr` and `/etc`. The guard checks the Read, Grep and Glob tools, and the file operands of Bash commands that read: `cat`, `head`, `tail`, `less`, `ls`, `wc`, `diff`, `grep`, `rg`, `find`, `sed`, `awk`, `cp` sources, input redirects and more. It resolves links, so a link in the worktree that points out of it opens no way out. A project that needs another folder, such as a library next to it, lists it in `read_roots` in `factory/config.json`. The guard reads command text. A script that opens a file itself, such as `node -e`, is not checked.
 
 ## Watching the agents
 
@@ -546,7 +619,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Trust | Not covered | `run.sh` copies the project's rules into each session's `--settings` | Headless sessions in an untrusted folder ignore project allow rules |
 | Force push | All force pushes denied | `git push --force-with-lease origin factory/*` allowed | A stale ticket must update its PR after a rebase |
 | Gate agents | Review the diff | Read `factory/logs/<id>-round<N>.diff` | They have no Bash, so they cannot run `git diff` |
-| qa | "Run the test command" | Bash, limited by `guard.sh` to the test and lint commands and read-only commands | Agent tool lists cannot narrow Bash |
+| qa | "Run the test command" | Bash, limited by `guard.sh` to the test, fast test, targeted test, typecheck and lint commands and read-only commands | Agent tool lists cannot narrow Bash |
 | Project files | B2.2 | Adds `factory/config.json`, `factory/session-settings.json`, `factory/audits/` | Scripts need the commands; B7.6 writes audits |
 | Hooks | `guard.sh`, `usage.sh` | Same entry points, logic in `guard.mjs` and `usage.mjs` | Hook input is JSON; Node is already required |
 | usage.csv | 10 columns | Adds `agent_id`, `cache_create_1h`, `cost_usd` | Reruns replace their row; 1-hour cache writes cost more |

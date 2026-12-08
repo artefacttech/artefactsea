@@ -111,7 +111,7 @@ They only read files. They do not run inside a factory session.
 
 The default budget per ticket is feature {{BUDGET_FEATURE}} USD, small {{BUDGET_SMALL}} USD and bug {{BUDGET_BUG}} USD. Change the defaults in `factory/config.json` and a single ticket in its `budget_usd`.
 
-A ticket over its budget stops with `needs-human` and the reason "budget reached". Raise `budget_usd` and set `status: ready` to continue.
+A ticket over its budget stops with `needs-human` and the reason "budget reached". Run `factory/run.sh resume <id> --budget <usd>` to continue.
 
 ## Token use and prices
 
@@ -146,12 +146,12 @@ Check the draft for client names and project details before you open that PR. Th
 
 ## Troubleshooting
 
-- **`needs-human`.** Read the ticket's "Needs human" section and `factory/logs/<id>.log`. Fix the cause, then set `status: ready`.
+- **`needs-human`.** Run `factory/run.sh inbox`. It shows the question and the commands that answer it. `factory/run.sh resume <id> --note "<your answer>"` sends the ticket back, and `factory/run.sh split <id> --criteria AC<n>` moves criteria to a new ticket.
   - Red baseline: fix the default branch first.
   - Budget reached: raise `budget_usd`.
   - Gate failed 3 rounds: split the ticket or correct its criteria.
 - **`stale`.** Run `factory/run.sh sequential`. It rebases the ticket, reruns the gate and updates the PR.
-- **Changes after review.** Leave comments on the PR, set `status: ready` in the ticket, and run `factory/run.sh sequential`. The coder answers the comments, the gate runs again, and the same PR updates.
+- **Changes after review.** Leave comments on the PR, or run `factory/run.sh resume <id> --note "<what to change>"`, which also works in local mode. The coder answers them, the gate runs again, and the same PR updates. `factory/run.sh review <id>` shows a PR with its gate and, in local mode, the merge commands you run.
 - **`factory/run.sh pr` exits 2.** It prints the cause: a missing CLI, a missing sign-in, or no git credential for the host. Fix it, then run `factory/run.sh pr view <default branch>` until it exits 0 or 1.
 - **A permission prompt or denial in a headless run.** Open `claude` once in the project root and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's allow rules.
 - **Pulling after a retro.** A running watcher pulls on its own. Without one, `factory/usage.csv` and `factory/BOARD.md` change during runs: pull with `git pull --autostash`.

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+A person answers the factory with commands. Before, continuing a needs-human ticket meant hand-editing its YAML, a local merge was never seen, and a session could read other projects on the machine.
+
+- New `factory/run.sh inbox [--json]`: needs-human tickets with their reason split into question, recommended action and options, open PRs to review, tickets that wait for a merge, and the daily cap, each with the commands that answer it. `--json` prints `{"items":[...],"health":{...}}`, the contract `/factory:inbox` reads. The README section "Answering the factory" lists the keys.
+- New `factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]`. It sets `ready`, or `stale` when the PR's base moved, applies the budget, resets `lost_sessions`, writes the note to the Work log as `- person <time>: <note>` and marks the reason resolved. It refuses a budget at or under the cost and `loop_count` 3 without `--reset-loops`. A `pr-open` ticket with a note goes back for changes, which gives local mode a review path. The same call twice changes nothing. It only reads git.
+- New `factory/run.sh split <id> --criteria AC2[,AC3]`: moves criteria into a new ticket that depends on the source and prints its id.
+- New `factory/run.sh review <id>`: the PR description, the gate per round, the diffstat, and the diff, worktree and merge commands a person runs. `run.sh` never merges.
+- The merge check sees local-mode merges: `factory/<id>` in `origin/<base>` after a fetch, or in the local base branch without an origin. Dependents start and other open PRs go stale, as for a host PR. Quoted `pr:` values work everywhere.
+- While the default branch has no `factory/run.sh` and the local `factory/init` branch has it, tickets start from `factory/init`. `run.sh status` shows the base. Nobody needs `FACTORY_BASE_BRANCH`.
+- New config keys `commands.test_fast` (default `commands.test`), `commands.test_targeted` (permission patterns, default `[]`) and `commands.typecheck` (a string or a list). The coder and the commit guard use the fast command, qa and the gate the full one. Sessions and qa may run all of them.
+- Read guard. A new `Read|Grep|Glob` hook and the Bash guard deny reads outside the worktree, `factory/` of the main checkout, the plugin, the temp folder, toolchain caches and system folders. New config key `read_roots` adds folders.
+- Every needs-human reason `run.sh` and the usage hook write names the `resume` or `split` command. The `ticket` skill asks for the same, reads a person's note first, and names the fast test command to the coder.
+- `run.sh top` shows `local` in the PR column for a local PR, and calls an agent whose launch it cannot see `agent?`, never `general-purpose`.
+- `resume` and `split` are for a person: the session rules and the guard deny them in sessions.
+
+What a live run must still prove: a real session that reads a person note and answers the findings of the previous round; `run.sh resume` and `split` on a real bmmb ticket; a local merge on bmmb seen by `run.sh watch --local`; the read guard against a real session that tries `grep -r` outside its worktree, and no false denial during a full ticket run on a TypeScript monorepo; the targeted test rules accepted by Claude Code's permission matcher.
+
 ## 1.3.0 (2026-12-09)
 
 The factory runs unattended. Before, `run.sh` stopped at "no startable ticket left", and after each merge a person reran it, ran `/factory:retro` with hand-made permissions, and pulled the main checkout past the modified `BOARD.md` and `usage.csv`.

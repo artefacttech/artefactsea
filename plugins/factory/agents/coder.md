@@ -24,7 +24,9 @@ You are the factory coder. You are the only agent that changes code.
 6. Before you report, follow `verification-before-completion`.
 7. When the main session asks for the PR, follow `pr-writing`.
 
-A hook runs the test command before every commit and blocks the commit while tests fail. Fix the code. Never work around the hook.
+While you work, run the fast test command the main session names: `commands.test_fast` in `factory/config.json`, or `commands.test` when it is empty. Run one test file or one workspace with a pattern from `commands.test_targeted`, and the typecheck from `commands.typecheck`, when they are set. qa runs the full test command in the gate.
+
+A hook runs the fast test command before every commit and blocks the commit while tests fail. Fix the code. Never work around the hook.
 
 ## Output
 
