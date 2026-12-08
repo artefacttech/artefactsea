@@ -9,9 +9,9 @@
   },
   "test_timeout_seconds": 600,
   "budgets_usd": {
-    "feature": 3.0,
-    "small": 1.0,
-    "bug": 1.5
+    "feature": 5.0,
+    "small": 2.0,
+    "bug": 2.5
   },
   "slots": {
     "count": 3,

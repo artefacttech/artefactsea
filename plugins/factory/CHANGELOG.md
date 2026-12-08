@@ -7,6 +7,8 @@
 - `/factory:scaffold`: the standard's repository layout for TypeScript and Python, with Java and Go as drafts.
 - The reviewer gains `standard-review` for the judgement checks.
 - In `gate` mode the commit guard checks commit titles against the standard.
+- Default budgets rise to small 2.00, bug 2.50 and feature 5.00 USD. On the pilot, small tickets cost 0.90 to 1.50 USD, and the 1.00 USD default stopped one while it opened its PR.
+- Projects and ticket sessions set `attribution` to empty, so commits and PRs carry no Claude attribution line.
 - `/factory:init` now requires the trust step: untrusted folders load neither `CLAUDE.md` nor `.claude/rules/` in headless sessions.
 
 ## 1.0.0 (2026-12-08)

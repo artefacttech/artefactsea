@@ -40,7 +40,7 @@ Read the repository. Do not guess. Show the user this table with the values, and
 | Source file count | `git ls-files`, counted by source extension |
 | Existing knowledge | `.claude/`, `CLAUDE.md`, `AGENTS.md`, `docs/adr/`, `CONTEXT.md` |
 | Web UI | Yes when the product serves pages or has a frontend framework |
-| Budget per line in USD | Defaults: feature 3.00, small 1.00, bug 1.50 |
+| Budget per line in USD | Defaults: feature 5.00, small 2.00, bug 2.50. Measured on the pilot: small tickets cost 0.90 to 1.50 USD, the feature 2.36 USD |
 | Documents to seed | Ask the user. They go to `factory/seeds/` for `/factory:seed` |
 | Outside marketplace allowed | Ask the user. No means vendor mode |
 
