@@ -59,7 +59,7 @@ const TREE = [
   'factory/archive/.gitkeep',
   'factory/seeds/.gitkeep',
 ];
-const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', '.env'];
+const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', '.env'];
 // Copies that keep run-time placeholders: run.sh fills them per ticket session, and per print of the launchd agent.
 const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json', 'factory/launchd/factory-watch.plist']);
 
@@ -344,6 +344,34 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   const again = run(root, { facts: null, args: ['--mode', 'upgrade'] });
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(new Set(Object.values(again.verbs)), new Set(['kept']));
+});
+
+test('--mode upgrade appends the runtime lines an older .gitignore lacks and adds the 1.3 config keys', () => {
+  const root = repo();
+  init(root);
+  const config = readJson(root, 'factory/config.json');
+  delete config.daily_budget_usd;
+  delete config.telemetry;
+  config.notify_command = 'printf kept';
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
+  // A 1.2 project: no watch lock, no session records. factory/logs/ is ignored, so the event log needs no own line.
+  const old = 'node_modules/\n# factory\nfactory/tickets/T-*.md\nfactory/logs/\nfactory/.retro.lock\n';
+  writeFileSync(join(root, '.gitignore'), old);
+  const r = run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.verbs['.gitignore'], 'updated');
+  assert.equal(read(root, '.gitignore'), `${old}\nfactory/.watch.lock\nfactory/.sessions/\n`);
+  const upgraded = readJson(root, 'factory/config.json');
+  assert.equal(upgraded.daily_budget_usd, 25);
+  assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
+  assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
+  assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
+  assert.equal(run(root, { facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
+
+  // Without factory/logs/ in .gitignore, the event log gets its own line.
+  writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
+  run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(read(root, '.gitignore'), 'node_modules/\n\n# factory\nfactory/.retro.lock\nfactory/.watch.lock\nfactory/.sessions/\nfactory/logs/events.jsonl\n');
 });
 
 test('init records a self-hosted git host and its base URL', () => {

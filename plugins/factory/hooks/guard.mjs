@@ -457,7 +457,11 @@ if (mode === 'agent') {
     const file = resolve(home, 'factory/tickets', `${ticket}.md`);
     const loops = Number(/^loop_count:[ \t]*(\d+)/m.exec(existsSync(file) ? readFileSync(file, 'utf8') : '')?.[1] ?? 0);
     if (loops >= GATE_ROUNDS) {
-      deny(`loop_count is ${loops}: the QC gate failed ${GATE_ROUNDS} rounds. Launch no coder. Set status needs-human with the reason "the QC gate failed ${GATE_ROUNDS} rounds" and stop.`);
+      deny(
+        `loop_count is ${loops}: the QC gate failed ${GATE_ROUNDS} rounds. Launch no coder. Set status needs-human with the reason ` +
+          `"Question: the QC gate failed ${GATE_ROUNDS} rounds. <the open blocker and major findings>. Can the coder fix them at all? ` +
+          `Recommended: <your advice>. Other options: <alternatives>." and stop.`,
+      );
     }
   }
   process.exit(0);

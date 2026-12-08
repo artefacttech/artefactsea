@@ -209,11 +209,13 @@ function updateTicket(rows) {
   const overBudget = budget > 0 && total > budget && OPEN_STATUSES.has(getField(text, 'status'));
   if (overBudget) {
     text = setField(text, 'status', 'needs-human');
+    // The attention form every needs-human reason has: Question, Recommended, Other options, on one line.
     text = setSection(
       text,
       'Needs human',
-      `budget reached: cost_usd ${total.toFixed(4)} passed budget_usd ${budget} at ${new Date().toISOString()}. ` +
-        'Raise budget_usd and set status to ready to continue.',
+      `Question: budget reached: cost_usd ${total.toFixed(4)} passed budget_usd ${budget} at ${new Date().toISOString()}. Should the ticket get more budget? ` +
+        'Recommended: Raise budget_usd in the ticket, then set status to ready. The next session resumes from the first unfinished step. ' +
+        'Other options: Split the remaining work into a new ticket, or close the PR and set the ticket done.',
     );
   }
   writeAtomic(file, text);

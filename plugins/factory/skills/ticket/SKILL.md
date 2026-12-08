@@ -28,14 +28,15 @@ Run `printenv | grep ^FACTORY_`.
 3. Act on `status`:
    - `needs-human`, `merged`, `done` or `pr-open`: stop and reply with the status.
    - `stale`: go to section 8.
-   - `ready` with a URL in `pr`: a person sent the PR back with review comments. Go to section 9.
+   - `ready` with a URL in `pr`: the PR came back with feedback. Go to section 9.
    - `ready` or `running`: set `running`, refresh the board with `<FACTORY_HOME value>/factory/run.sh board` (no quotes around the path: the sandbox lets this exact command run outside it), and continue.
 4. Resume work instead of repeating it. When the Timestamps table or the Work log shows finished steps, or `git log --oneline "$FACTORY_BASE_REF"..HEAD` shows commits, continue from the first step that has no end time.
 
 ## 3. Rules for every step
 
 - Before each step, read `status` in `T`. Stop when it is `needs-human`. The usage hook sets it when the ticket reaches its budget.
-- When the session budget is too low for the next step, set `needs-human` with the reason "budget reached", name the next step, and stop.
+- Every needs-human reason is one line under "Needs human" in this form: `Question: <what a person must decide, with the facts>. Recommended: <the action you advise>. Other options: <the alternatives>.` `run.sh` sends that line to `notify_command` as `FACTORY_REASON`.
+- When the session budget is too low for the next step, set `needs-human` with the reason "Question: budget reached before <next step>. Should the ticket get more budget? Recommended: Raise budget_usd and set status to ready. Other options: Split the remaining work into a new ticket." Then stop.
 - The usage hook writes a Timestamps row for every agent: the start time when the agent launches and the end time when it returns. Do not write agent rows yourself. Add rows only for your own steps, `rebase` and `pr`, with times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - Launch agents with the Agent tool by their plugin names: `factory:architect`, `factory:planner`, `factory:coder`, `factory:reviewer`, `factory:security`, `factory:qa`, `factory:po`.
 - Every agent prompt names the ticket id, the absolute path of `T`, the absolute path of `W`, and the task. Gate prompts also name the round number and the absolute path of `D(N)`.
@@ -52,7 +53,7 @@ Read `line` in `T`.
 - **small**: launch the coder: "Build ticket T test first."
 - **bug**: launch the coder: "Reproduce the bug in T with a failing test. Commit it with a message that starts with test(red):. Then fix the bug in a second commit."
 
-When the coder reports blocked, set `needs-human` with its report as the reason, refresh the board, and stop.
+When the coder reports blocked, set `needs-human` with the reason "Question: the coder is blocked: <its report in one sentence>. <what a person must decide>? Recommended: <your advice>. Other options: <alternatives>." Refresh the board and stop.
 
 ## 5. QC gate
 
@@ -70,7 +71,7 @@ When the coder reports blocked, set `needs-human` with its report as the reason,
 On any FAIL or REJECT:
 
 1. Increase `loop_count` by 1.
-2. When `loop_count` is 3, set `needs-human`. The reason is "the QC gate failed 3 rounds", followed by the open blocker and major findings. Refresh the board and stop.
+2. When `loop_count` is 3, set `needs-human` with the reason "Question: the QC gate failed 3 rounds. <the open blocker and major findings>. Can the coder fix them at all? Recommended: <your advice>. Other options: <alternatives>." Refresh the board and stop. A PR feedback round from `run.sh` counts as a failed round too: `run.sh` raised `loop_count` for it.
 3. Otherwise set `running` and launch the coder: "Answer the findings of round N in T with receiving-code-review."
 4. Return to section 5 for the next round.
 
@@ -88,25 +89,33 @@ On any FAIL or REJECT:
 The base branch moved: another PR merged after this ticket's PR opened, or the base moved during the last session. `run.sh` already rebased the branch onto the base, outside the sandbox. Its Work log line says whether the rebase finished or stopped on conflicts. Never fetch, start or abort a rebase yourself.
 
 1. Set `running`. Refresh the board.
-2. Run `git status`. When it reports a rebase in progress, launch the coder: "A rebase of factory/<id> onto <FACTORY_BASE_REF value> stopped on conflicts in <files from the Work log>. Resolve them so both sides' changes survive, stage the files, run `git rebase --continue` until the rebase finishes, and run the test command." When the coder cannot resolve them, set `needs-human` with the reason "rebase conflicts" and stop. When no rebase is in progress, go to step 3.
-3. Run the full gate (section 5). On a fail, follow section 6.
-4. On a pass, launch the coder: "Push the rebased branch of T with pr-writing. The ticket was rebased." pr-writing pushes with `--force-with-lease` when a PR exists and opens one when none does. Write the URL it returns into `pr`.
-5. Set `pr-open`. Refresh the board. Run `board_sync.sh` as in section 7.
+2. Run `git status`. When it reports a rebase in progress, launch the coder: "A rebase of factory/<id> onto <FACTORY_BASE_REF value> stopped on conflicts in <files from the Work log>. Resolve them so both sides' changes survive, stage the files, run `git rebase --continue` until the rebase finishes, and run the test command." When the coder cannot resolve them, set `needs-human` with the reason "Question: rebase conflicts in <files> that the coder could not resolve. Which side wins? Recommended: <your advice>. Other options: <alternatives>." and stop. When no rebase is in progress, go to step 3.
+3. When the last `### Feedback round N` block under "PR feedback" has `- CI:` or `- Comment` lines and the Work log has no `### Responses to PR feedback round N` block, answer them with section 9 steps 3 and 4 first. A conflict arrives here with those lines when the host reported them in the same round.
+4. Run the full gate (section 5). On a fail, follow section 6.
+5. On a pass, launch the coder: "Push the rebased branch of T with pr-writing. The ticket was rebased." pr-writing pushes with `--force-with-lease` when a PR exists and opens one when none does. Write the URL it returns into `pr`.
+6. Set `pr-open`. Refresh the board. Run `board_sync.sh` as in section 7.
 
-## 9. Review comments
+## 9. PR feedback
 
-A person reviewed the open PR, left comments on it, and set the ticket back to `ready`.
+`run.sh watch` reads every open PR on each tick. A failed check, a new unresolved review comment or a conflict the host reports makes it write a `### Feedback round N` block under "PR feedback", raise `loop_count`, and set the ticket back to `ready`, or to `stale` on a conflict. Each line of the round is one item:
+
+- `- CI: <check> failed. Log: <link>`: a CI check of the PR head failed.
+- `- Comment [author] file:line: <text>`: an unresolved review comment. Its next lines are indented two spaces.
+- `- Conflict: ...`: the branch conflicts with the base. `run.sh` set `stale` and rebases the branch before the session, so section 8 handles it.
+
+`run.sh` never sends the same item twice, and the round already counts in `loop_count`. Never edit "PR feedback", `ci` or `feedback_fp`.
 
 1. Set `running`. Refresh the board.
-2. Run `<FACTORY_HOME value>/factory/run.sh pr comments <pr value>` on its own, without quotes around the path. It prints one block per comment: `[author] file:line` or `[author]`, then the text. Copy the output under a new `### Review comments <date -u +%Y-%m-%d>` block at the end of the Work log. When it prints nothing, set `needs-human` with the reason "the PR came back without review comments" and stop.
-3. Launch the coder: "Answer the review comments in the last `### Review comments` block of the Work log in T with receiving-code-review."
-4. Run the full gate (section 5). On a fail, follow section 6.
-5. On a pass, follow section 7. pr-writing finds the open PR, pushes the branch and returns the same URL.
+2. N is the number of the last `### Feedback round N` block. When there is no such block, or the Work log already has a `### Responses to PR feedback round N` block, no round is open: a person sent the PR back by hand. Then run `<FACTORY_HOME value>/factory/run.sh pr comments <pr value>` on its own, without quotes around the path. It prints one block per comment: `[author] file:line` or `[author]`, then the text. Copy the output under a new `### Review comments <date -u +%Y-%m-%d>` block at the end of the Work log, and answer it with step 4. When it prints nothing, set `needs-human` with the reason "Question: the PR came back without feedback. What should change? Recommended: Write the change you want as a PR comment, then set status to ready. Other options: Set status to pr-open to leave the PR as it is." and stop.
+3. When the round has `- CI:` lines, the CI failures go to the coder with the failing check names and links: "The CI checks <names> failed on the PR of T. Their logs: <links>. Reproduce each failure in W with the test, lint or build command and fix it test-first." The coder cannot open the links: the sandbox blocks the git host. It works from the check names and the local commands.
+4. When the round has `- Comment` lines, or step 2 copied review comments, the comments go through receiving-code-review: "Answer the comments of PR feedback round N in T with receiving-code-review." For copied review comments, name the last `### Review comments` block instead. When the round has both kinds, send both instructions in one coder launch. The coder records one line per CI check and per comment under `### Responses to PR feedback round N` in the Work log.
+5. Run the full gate (section 5). On a fail, follow section 6.
+6. On a pass, follow section 7. pr-writing finds the open PR, pushes the branch and returns the same URL.
 
 ## Never
 
 - Never merge a PR or a branch.
-- Never call the git host with `gh`, `glab`, `az`, `tea` or `curl`. `<FACTORY_HOME value>/factory/run.sh pr` is the only way: `create`, `view` and `comments`.
+- Never call the git host with `gh`, `glab`, `az`, `tea` or `curl`. `<FACTORY_HOME value>/factory/run.sh pr` is the only way: `create`, `view`, `checks` and `comments`.
 - Never push the default branch.
 - Never change code yourself. Send the coder.
 - Never edit the Usage table, `tokens_total` or `cost_usd`.

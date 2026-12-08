@@ -1,0 +1,261 @@
+{
+  "uid": "factory-sessions",
+  "title": "Factory sessions",
+  "description": "Claude Code telemetry of factory ticket and retro sessions, by the factory.project, factory.ticket, factory.line and factory.kind attributes that run.sh sets.",
+  "tags": [
+    "factory",
+    "claude-code"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Sessions",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 6,
+        "h": 6,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum by (factory_kind) (max_over_time({__name__=~\"claude_code_session_count(_total)?\"}[$__range]))",
+          "legendFormat": "{{factory_kind}}",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Commits",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 6,
+        "h": 6,
+        "x": 6,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum(max_over_time({__name__=~\"claude_code_commit_count(_total)?\"}[$__range]))",
+          "legendFormat": "commits",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Pull requests",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 6,
+        "h": 6,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum(max_over_time({__name__=~\"claude_code_pull_request_count(_total)?\"}[$__range]))",
+          "legendFormat": "pull requests",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Tokens",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 6,
+        "h": 6,
+        "x": 18,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum by (type) (max_over_time({__name__=~\"claude_code_token_usage(_tokens)?(_total)?\"}[$__range]))",
+          "legendFormat": "{{type}}",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Cost per ticket",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 9,
+        "x": 0,
+        "y": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sort_desc(sum by (factory_ticket) (max_over_time({__name__=~\"claude_code_cost_usage(_USD)?(_total)?\"}[$__range])))",
+          "legendFormat": "{{factory_ticket}}",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "title": "Cost per agent",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 9,
+        "x": 12,
+        "y": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sort_desc(sum by (agent_name) (max_over_time({__name__=~\"claude_code_cost_usage(_USD)?(_total)?\"}[$__range])))",
+          "legendFormat": "{{agent_name}}",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "description": "Plugin agent names arrive as \"custom\" unless telemetry.log_tool_details is true in factory/config.json."
+    },
+    {
+      "id": 7,
+      "title": "Cost per day",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum(max_over_time({__name__=~\"claude_code_cost_usage(_USD)?(_total)?\"}[1d]))",
+          "legendFormat": "USD per day",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "interval": "1d"
+    },
+    {
+      "id": 8,
+      "title": "Tool permission decisions",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "factory-prometheus"
+      },
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "factory-prometheus"
+          },
+          "expr": "sum by (decision, source) (max_over_time({__name__=~\"claude_code_code_edit_tool_decision(_total)?\"}[$__range]))",
+          "legendFormat": "{{decision}} {{source}}",
+          "instant": true
+        }
+      ]
+    }
+  ]
+}

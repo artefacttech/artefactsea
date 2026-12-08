@@ -257,6 +257,7 @@ test('a fourth coder round is denied once the gate failed 3 rounds', () => {
   const denied = launch('factory:coder');
   assert.equal(denied.status, 2);
   assert.match(denied.stderr, /the QC gate failed 3 rounds/);
+  assert.match(denied.stderr, /"Question: the QC gate failed 3 rounds\. [^"]* Recommended: [^"]* Other options: [^"]*"/, 'the reason it asks for has the attention form');
   for (const type of ['factory:reviewer', 'factory:qa', 'general-purpose']) assert.equal(launch(type).status, 0, type);
 });
 
@@ -431,5 +432,5 @@ test('usage stops the ticket when its cost passes the budget', () => {
   const ticket = readFileSync(join(f.home, 'factory/tickets/T-001.md'), 'utf8');
   assert.match(ticket, /^status: needs-human$/m);
   assert.match(ticket, /^cost_usd: 0\.0204$/m, 'the sidechain line is not counted for the main session');
-  assert.match(ticket, /## Needs human\nbudget reached: cost_usd 0\.0204 passed budget_usd 0\.001/);
+  assert.match(ticket, /## Needs human\nQuestion: budget reached: cost_usd 0\.0204 passed budget_usd 0\.001 at \S+ Should the ticket get more budget\? Recommended: \S.* Other options: \S.*\n/);
 });

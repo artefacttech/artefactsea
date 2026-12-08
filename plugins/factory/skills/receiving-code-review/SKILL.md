@@ -8,7 +8,7 @@ user-invocable: false
 
 A gate finding is a claim about the code. Check the claim before you act on it. Technical correctness counts. Agreement does not.
 
-The main session runs this skill through the coder after a gate round fails, or after a person sent the PR back with review comments. After a failed round the main session has already raised `loop_count`. You change code, commit, and write the Work log and `files_changed`. You never write Gate results, `loop_count`, `status` or `pr`.
+The main session runs this skill through the coder after a gate round fails, after `run.sh` wrote a PR feedback round, or after a person sent the PR back with review comments. After a failed round the main session has already raised `loop_count`. You change code, commit, and write the Work log and `files_changed`. You never write Gate results, `loop_count`, `status` or `pr`.
 
 ## Inputs
 
@@ -17,6 +17,7 @@ The main session runs this skill through the coder after a gate round fails, or 
 - Acceptance criteria, Knowledge used, Architecture note and Plan in the same ticket.
 - Earlier `### Responses to round <N>` blocks in the Work log.
 - After a review, the last `### Review comments <date>` block in the Work log. The main session copied it from `factory/run.sh pr comments`. Each comment is a finding from a person: `[author] file:line` or `[author]`, then the text. Comments that an earlier `### Responses to review comments` block answered are done. Answer the others.
+- After PR feedback, the last `### Feedback round <N>` block under "PR feedback". `run.sh` wrote it from the open PR. Each `- Comment [author] file:line:` line is an unresolved review comment and a finding from a person. Its next lines, indented two spaces, belong to it. `run.sh` sends each comment once, so every comment in the round is new.
 - The `repo-conventions` skill for the test, lint and commit rules.
 
 The main session also passes the findings in its prompt. The ticket is the record. When the two differ, use the ticket.
@@ -103,7 +104,9 @@ Add one block at the end of the Work log:
 - [po] major AC2: escalated. AC2 asks for CSV export. The Architecture note excludes export from this ticket. A person must choose.
 ```
 
-For review comments, name the block `### Responses to review comments <date>` and start each line with `[author] file:line` as the comment shows it.
+For review comments, name the block `### Responses to review comments <date>` and start each line with `[author] file:line` as the comment shows it. For a PR feedback round, name it `### Responses to PR feedback round <N>`, and give each `- CI:` line of the round one response line too, starting with `[CI] <check name>`.
+
+A `- CI:` line is a `blocker` finding: a check of the PR failed on the host. You cannot open its log link from the sandbox. Run the test, lint or build command that matches the check name in the worktree. When the failure reproduces, fix it test-first. When it does not, answer `unclear`, write the commands you ran and their result, and change nothing for it.
 
 - Write one line per finding. The number of lines equals the number of findings in the round.
 - Start each line with the finding's agent, severity and location, copied unchanged.

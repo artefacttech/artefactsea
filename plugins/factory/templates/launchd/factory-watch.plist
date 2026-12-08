@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The launchd agent for factory/run.sh watch. The print-launchd option of run.sh watch fills the placeholders. -->
+<!-- The launchd agent for factory/run.sh watch. The print-launchd option of run.sh watch fills the placeholders.
+     ExitTimeOut: on a stop, launchd sends SIGTERM and waits 900 seconds before SIGKILL. The watcher starts no new work
+     and waits for its sessions. A session still running after that keeps running, and the next watcher adopts it. -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
@@ -22,6 +24,8 @@
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>60</integer>
+	<key>ExitTimeOut</key>
+	<integer>900</integer>
 	<key>StandardOutPath</key>
 	<string>{{LOGS}}/watch.stdout.log</string>
 	<key>StandardErrorPath</key>
