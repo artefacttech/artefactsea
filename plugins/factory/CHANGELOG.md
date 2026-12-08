@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.3 (2026-12-08)
+
+Fixes from the first real retro, on the pilot's T-003.
+
+- The retro commit title is `chore(retro): lessons and regression tests for <id>`. The old `retro(<id>): ...` broke the code standard's commit rule: no `retro` type and no upper-case scope.
+- `retro-notes` keeps only lessons an agent can act on during a ticket. Advice for the person, such as merge order, goes in the retro PR body. A cost line needs a cause inside the ticket.
+
 ## 1.1.2 (2026-12-08)
 
 Fixes from the first real post-merge run on the pilot, where both tickets stopped for a human.

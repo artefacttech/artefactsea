@@ -52,7 +52,7 @@ Collect candidates from these places:
 - repeated fix attempts on one failure in the Work log;
 - knowledge an agent lacked and had to discover.
 
-Keep a candidate only when it changes how future tickets are split, planned, built or checked. Drop one-off slips. Drop facts that `repo-conventions`, an ADR or `CONTEXT.md` already states. Never write secrets, credentials or customer data.
+Keep a candidate only when it changes how future tickets are split, planned, built or checked, and an agent can act on it during a ticket. Advice for the person, such as the order to merge PRs in, goes in the retro PR body, not in memory. Drop one-off slips. Drop facts that `repo-conventions`, an ADR or `CONTEXT.md` already states. Never write secrets, credentials or customer data.
 
 ## 4. Write each lesson as a rule line
 
@@ -110,7 +110,7 @@ sources: [T-002, T-007]
 
 1. Sum the `cost USD` column of the Usage table per agent. One agent can have several rows. The main session counts as an agent.
 2. Divide each sum by the total of all rows.
-3. When one agent's share is above 50%, write one rule line in the `cost` note. Name the agent, its share, the ticket line, the cause and the change for next time. Find the cause in the Work log, the Timestamps and `loop_count`.
+3. When one agent's share is above 50%, write one rule line in the `cost` note. Name the agent, its share, the ticket line, the cause and the change for next time. The change must be one an agent makes during a ticket, such as a smaller plan step or fewer test runs. When the cause lies outside the ticket, such as a rebase after another merge, write no cost line and name the cause in the retro PR body. Find the cause in the Work log, the Timestamps and `loop_count`.
 4. Example: `- On bug tickets, run the single failing test file between fix attempts: the coder used 68% of the cost and ran the full 6-minute suite 9 times. Learned in [[T-005]].`
 5. When `cost.md` is missing, create it and add `- [[cost]]: agents that used most of a ticket's cost, and how to cut it` to `INDEX.md`.
 

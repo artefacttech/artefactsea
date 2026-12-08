@@ -28,7 +28,7 @@ The retro works in its own worktree, so the main checkout and its runtime files 
    - Run `factory/run.sh board` in the main checkout and copy `factory/BOARD.md` into R.
 8. **Check links.** Run `R/factory/run.sh memcheck`. Fix every error before you go on.
 9. **Open the PR.**
-   - In R, commit the tests, `factory/memory/`, `factory/archive/<id>.md`, `factory/usage.csv` and `factory/BOARD.md`. Use the message `retro(<id>): regression tests and lessons`.
+   - In R, commit the tests, `factory/memory/`, `factory/archive/<id>.md`, `factory/usage.csv` and `factory/BOARD.md`. Use the title `chore(retro): lessons and regression tests for <id>`. It meets the code standard's commit rule: an allowed type, a lower-case scope, at most 72 characters.
    - Push with `git push -u origin factory/retro-<id>`.
    - Open the PR with `gh pr create --base <default_branch>` (`glab mr create` on GitLab). The body lists the tests, the new rule lines and the promotion drafts.
    - Remove the retro worktree with `git worktree remove ../factory-worktrees/<repository folder name>/retro-<id>`. The branch stays for the PR.
