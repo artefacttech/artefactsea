@@ -1,5 +1,5 @@
 // Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket sessions.
-// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command.
+// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch.
 // Exit 2 with a reason on stderr blocks the tool call. Exit 0 lets the normal permission rules decide.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve, sep } from 'node:path';
@@ -354,6 +354,22 @@ if (mode === 'bash') {
   if (isCommit(command)) {
     checkCommitTitle(command);
     if (!commitMessage(command)?.startsWith('test(red):')) runTests();
+  }
+  process.exit(0);
+}
+
+// The QC gate stops after 3 failed rounds (ticket skill, section 6). The main session counts the rounds in
+// loop_count. This hook keeps a fourth coder round from starting even when the session does not act on the count.
+const GATE_ROUNDS = 3;
+
+if (mode === 'agent') {
+  const type = String(input.tool_input?.subagent_type ?? '').split(':').pop();
+  if (type === 'coder') {
+    const file = resolve(home, 'factory/tickets', `${ticket}.md`);
+    const loops = Number(/^loop_count:[ \t]*(\d+)/m.exec(existsSync(file) ? readFileSync(file, 'utf8') : '')?.[1] ?? 0);
+    if (loops >= GATE_ROUNDS) {
+      deny(`loop_count is ${loops}: the QC gate failed ${GATE_ROUNDS} rounds. Launch no coder. Set status needs-human with the reason "the QC gate failed ${GATE_ROUNDS} rounds" and stop.`);
+    }
   }
   process.exit(0);
 }

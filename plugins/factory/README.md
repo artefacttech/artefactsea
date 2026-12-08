@@ -118,7 +118,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Trust | Not covered | `run.sh` copies the project's rules into each session's `--settings` | Headless sessions in an untrusted folder ignore project allow rules |
 | Force push | All force pushes denied | `git push --force-with-lease origin factory/*` allowed | A stale ticket must update its PR after a rebase |
 | Gate agents | Review the diff | Read `factory/logs/<id>-round<N>.diff` | They have no Bash, so they cannot run `git diff` |
-| qa | "Run the test command" | Bash, limited by `guard.sh` to the test command and read-only commands | Agent tool lists cannot narrow Bash |
+| qa | "Run the test command" | Bash, limited by `guard.sh` to the test and lint commands and read-only commands | Agent tool lists cannot narrow Bash |
 | Project files | B2.2 | Adds `factory/config.json`, `factory/session-settings.json`, `factory/audits/` | Scripts need the commands; B7.6 writes audits |
 | Hooks | `guard.sh`, `usage.sh` | Same entry points, logic in `guard.mjs` and `usage.mjs` | Hook input is JSON; Node is already required |
 | usage.csv | 10 columns | Adds `agent_id`, `cache_create_1h`, `cost_usd` | Reruns replace their row; 1-hour cache writes cost more |
@@ -136,6 +136,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | CodeGraph tools in agents | Tool names | `mcp__codegraph__*` | One rule covers all 8 tools and survives renames between versions |
 | Secret files | `.env*` denied except the worktree's own env file | That env file is denied too | Agents never need it; tests load it through the test command |
 | Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only GitHub and the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
+| Gate round limit | The main session sets `needs-human` when `loop_count` reaches 3 (B6) | Also enforced in code: the guard hook denies a fourth coder launch, and `run.sh` stops a session that ends at `loop_count` 3 and refuses to restart such a ticket | The model counted the rounds itself, and no proof run reached 3, because the coder stops early on a failure it cannot fix |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
 

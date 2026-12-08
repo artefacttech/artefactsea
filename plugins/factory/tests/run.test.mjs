@@ -19,7 +19,9 @@ if (files) fs.writeFileSync(file0, fs.readFileSync(file0, 'utf8').replace(/^file
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_SLEEP || 0) * 1000);
 const file = process.env.FACTORY_HOME + '/factory/tickets/' + id + '.md';
 const outcome = process.env['FAKE_OUTCOME_' + id.replace('-', '_')] || 'pr-open';
+const loops = process.env['FAKE_LOOPS_' + id.replace('-', '_')];
 let text = fs.readFileSync(file, 'utf8').replace(/^status:.*$/m, 'status: ' + outcome);
+if (loops) text = text.replace(/^loop_count:.*$/m, 'loop_count: ' + loops);
 if (outcome === 'pr-open') text = text.replace(/^pr:.*$/m, 'pr: https://github.com/acme/pilot/pull/' + Number(id.slice(2)));
 fs.writeFileSync(file, text);
 log({ id, end: Date.now() });
@@ -216,6 +218,23 @@ test('run.sh leaves a conflicted rebase for the session and names the files', ()
   assert.equal(calls(p).filter((c) => c.start).length, 2);
 });
 
+test('run.sh stops a ticket whose session ends after the third failed gate round', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential'], { FAKE_OUTCOME_T_001: 'qc-gate', FAKE_LOOPS_T_001: '3' }).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /the QC gate failed 3 rounds \(loop_count 3\)/);
+});
+
+test('run.sh refuses to restart a ticket at loop_count 3', () => {
+  const p = project();
+  ticket(p, 'T-001', { loop_count: '3' });
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.equal(calls(p).filter((c) => c.start).length, 0, 'no session starts');
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human');
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /set loop_count to 0 and status to ready/);
+});
+
 test('parallel runs three tickets at once and starts the fourth when a slot frees', () => {
   const p = project();
   for (const id of ['T-001', 'T-002', 'T-003', 'T-004']) ticket(p, id);
@@ -318,6 +337,17 @@ test('memcheck passes on linked notes and fails on a broken link or a missing in
   assert.equal(r.status, 1);
   assert.match(r.stderr, /links \[\[missing-note\]\]/);
   assert.match(r.stderr, /testing\.md is missing from INDEX\.md/);
+});
+
+test('memcheck accepts board links to runtime tickets that a fresh checkout lacks, and nothing else', () => {
+  const p = project();
+  writeFileSync(join(p.home, 'factory/BOARD.md'), '# Board\n\n- [[T-099]] waiting\n');
+  assert.equal(factory(p, ['memcheck']).status, 0, 'a retro worktree has no T-099.md');
+  writeFileSync(join(p.home, 'factory/BOARD.md'), '# Board\n\n- [[T-099]] waiting, see [[missing-note]]\n');
+  assert.match(factory(p, ['memcheck']).stderr, /BOARD\.md links \[\[missing-note\]\]/);
+  writeFileSync(join(p.home, 'factory/memory/INDEX.md'), '- [[currency]]: rounding\n');
+  writeFileSync(join(p.home, 'factory/memory/currency.md'), '# Currency\n\n- Learned in [[T-099]].\n');
+  assert.match(factory(p, ['memcheck']).stderr, /currency\.md links \[\[T-099\]\]/, 'a memory note must link an existing ticket');
 });
 
 test('report groups usage per ticket and agent and compares with the reported session cost', () => {
