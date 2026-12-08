@@ -240,6 +240,7 @@ function prepare(ticket, slot, local) {
     const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
     if (!r.ok) return needsHuman(ticket, `worktree set-up failed: ${tail(r, 5)}`), null;
   }
+  if (!fresh && ticket.status === 'stale' && !rebaseStale(ticket, dir)) return null;
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
   const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
@@ -261,6 +262,26 @@ function prepare(ticket, slot, local) {
   }
   update(ticket, { branch, worktree: dir, port, database: `slot-${slot}`, local_mode: local });
   return dir;
+}
+
+// A stale branch must move onto the new base. The rebase writes every file the base changed, .claude/ included,
+// which the session's sandbox may not write, so run.sh rebases before the session and leaves only conflicts to it.
+function rebaseStale(ticket, dir) {
+  const ref = baseRef();
+  if (git(['merge-base', '--is-ancestor', ref, 'HEAD'], dir).ok) return true;
+  const r = git(['rebase', ref], dir);
+  if (r.ok) {
+    update(ticket, {}, { workLog: `- run.sh ${stamp()}: rebased onto ${ref}.` });
+    return true;
+  }
+  const conflicts = git(['diff', '--name-only', '--diff-filter=U'], dir).out.split('\n').filter(Boolean);
+  if (conflicts.length) {
+    update(ticket, {}, { workLog: `- run.sh ${stamp()}: the rebase onto ${ref} stopped on conflicts in ${conflicts.join(', ')}.` });
+    return true;
+  }
+  git(['rebase', '--abort'], dir);
+  needsHuman(ticket, `the rebase of a stale ticket onto ${ref} failed in ${dir}:\n${tail(r, 5)}`);
+  return false;
 }
 
 const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
@@ -302,6 +323,8 @@ function sessionSettings(ticket, dir, local) {
       if (sandbox.filesystem?.[key]) sandbox.filesystem[key] = [...new Set(sandbox.filesystem[key].map(realPath))];
     }
     allow.push(`Read(/${TICKETS}/**)`);
+    // Tests that start a server need to listen on localhost, which the macOS sandbox blocks by default.
+    if (config.sandbox_local_binding !== false) sandbox.network = { ...sandbox.network, allowLocalBinding: true };
   }
   const file = join(LOGS, `${ticket.id}.settings.json`);
   const session = { permissions: { allow: [...new Set(allow)], deny: [...new Set(deny)] } };
@@ -344,6 +367,7 @@ function launch(ticket, dir, local) {
     FACTORY_BASE_BRANCH: baseBranch(),
     FACTORY_BASE_REF: baseRef(),
     FACTORY_LOCAL: local ? '1' : '0',
+    GIT_EDITOR: 'true',
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
     CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS || '7200000',

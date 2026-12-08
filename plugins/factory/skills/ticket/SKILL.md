@@ -75,8 +75,8 @@ On any FAIL or REJECT:
 
 ## 7. Rebase and PR
 
-1. Run `git fetch origin`. When `git merge-base --is-ancestor "$FACTORY_BASE_REF" HEAD` succeeds, the branch is current. Skip to step 3.
-2. Otherwise launch the coder: "Rebase factory/<id> onto $FACTORY_BASE_REF (give the value), resolve any conflicts, and run the test command." After a clean rebase, run the full gate once more (section 5). When the coder reports that the rebase failed twice, set `needs-human` with the reason "rebase failed twice" and stop.
+1. `run.sh` fetched the base branch before the session. Never run `git fetch`, `git pull` or `git rebase` in a session: inside the sandbox they cannot reach a private repository or write `.claude/`. When `git merge-base --is-ancestor <FACTORY_BASE_REF value> HEAD` succeeds, the branch is current. Skip to step 3.
+2. Otherwise the base moved during the session. Set `stale`, add the Work log line `base moved during the session`, refresh the board and end the session. `run.sh` rebases the branch outside the sandbox and starts the ticket again in section 8.
 3. When `FACTORY_LOCAL` is `0`, launch the coder: "Open the PR for T with pr-writing." Write the URL it returns into `pr`.
 4. When `FACTORY_LOCAL` is `1`, launch the coder: "Write the PR description for T with pr-writing in local mode." Set `pr` to `local: factory/logs/<id>-pr.md`.
 5. Set `pr-open`. Refresh the board. Run `<FACTORY_HOME value>/factory/integrations/board_sync.sh <id>`, without quotes.
@@ -84,12 +84,12 @@ On any FAIL or REJECT:
 
 ## 8. Stale ticket
 
-Another PR merged after this ticket's PR opened.
+The base branch moved: another PR merged after this ticket's PR opened, or the base moved during the last session. `run.sh` already rebased the branch onto the base, outside the sandbox. Its Work log line says whether the rebase finished or stopped on conflicts. Never fetch, start or abort a rebase yourself.
 
 1. Set `running`. Refresh the board.
-2. Launch the coder: "Rebase factory/<id> onto $FACTORY_BASE_REF (give the value), resolve any conflicts, and run the test command."
+2. Run `git status`. When it reports a rebase in progress, launch the coder: "A rebase of factory/<id> onto <FACTORY_BASE_REF value> stopped on conflicts in <files from the Work log>. Resolve them so both sides' changes survive, stage the files, run `git rebase --continue` until the rebase finishes, and run the test command." When the coder cannot resolve them, set `needs-human` with the reason "rebase conflicts" and stop. When no rebase is in progress, go to step 3.
 3. Run the full gate (section 5). On a fail, follow section 6.
-4. On a pass, launch the coder: "Push the rebased branch of T with pr-writing. The ticket was rebased after its PR opened." The PR link stays the same.
+4. On a pass, launch the coder: "Push the rebased branch of T with pr-writing. The ticket was rebased." pr-writing pushes with `--force-with-lease` when a PR exists and opens one when none does. Write the URL it returns into `pr`.
 5. Set `pr-open`. Refresh the board. Run `board_sync.sh` as in section 7.
 
 ## Never

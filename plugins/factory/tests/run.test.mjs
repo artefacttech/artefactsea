@@ -135,6 +135,7 @@ test('ticket sessions get the Bash sandbox with this ticket\'s paths filled in',
   assert.deepEqual(sandbox.filesystem.denyWrite, [file], 'the session cannot rewrite its own settings');
   for (const host of ['github.com', 'api.github.com', 'registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
   assert.equal(sandbox.network.strictAllowlist, true);
+  assert.equal(sandbox.network.allowLocalBinding, true, 'tests that start a server can listen on localhost');
   assert.deepEqual(sandbox.excludedCommands.slice(0, 2), [`${p.home}/factory/run.sh board`, `${p.home}/factory/integrations/board_sync.sh T-001`]);
   assert.ok(sandbox.excludedCommands.includes('gh pr create *'), 'gh cannot read its credentials inside the sandbox');
   const addDirs = first.args.flatMap((arg, i) => (arg === '--add-dir' ? [first.args[i + 1]] : []));
@@ -177,6 +178,42 @@ test('a merge marks the ticket merged, makes open PRs stale, and releases the de
   assert.match(readFileSync(join(p.home, 'factory/tickets/T-003.md'), 'utf8'), /stale after T-001 merged/);
   assert.equal(field(p, 'T-003', 'budget_usd'), '2.50', 'the stale ticket gets the 1.50 USD rework allowance on top of its 1.00');
   assert.equal(field(p, 'T-002', 'budget_usd'), '1.00', 'a ticket that was not stale keeps its budget');
+});
+
+function staleTicket({ conflict }) {
+  const p = project();
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const tree = join(p.base, 'factory-worktrees/pilot/T-001');
+  writeFileSync(join(tree, conflict ? 'README.md' : 'ticket.txt'), 'ticket change\n');
+  run('git', ['add', '-A'], tree);
+  run('git', ['commit', '-q', '-m', 'fix: ticket change'], tree);
+  mkdirSync(join(p.home, '.claude/rules'), { recursive: true });
+  writeFileSync(join(p.home, '.claude/rules/standard.md'), 'rule\n');
+  writeFileSync(join(p.home, 'README.md'), 'main change\n');
+  run('git', ['add', '.claude', 'README.md'], p.home);
+  run('git', ['commit', '-q', '-m', 'chore: change main'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  const file = join(p.home, 'factory/tickets/T-001.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^status:.*$/m, 'status: stale'));
+  assert.equal(factory(p, ['sequential']).status, 0);
+  return { p, tree, ticketText: readFileSync(file, 'utf8') };
+}
+
+test('run.sh rebases a stale ticket onto the new base before its session, .claude files included', () => {
+  const { p, tree, ticketText } = staleTicket({ conflict: false });
+  assert.equal(spawnSync('git', ['merge-base', '--is-ancestor', 'origin/main', 'HEAD'], { cwd: tree }).status, 0, 'the branch sits on the new base');
+  assert.equal(readFileSync(join(tree, '.claude/rules/standard.md'), 'utf8'), 'rule\n');
+  assert.equal(run('git', ['log', '-1', '--format=%s'], tree), 'fix: ticket change', 'the ticket commit is replayed on top');
+  assert.match(ticketText, /rebased onto origin\/main\./);
+  assert.equal(calls(p).filter((c) => c.start).length, 2, 'the session still runs to rerun the gate and push');
+});
+
+test('run.sh leaves a conflicted rebase for the session and names the files', () => {
+  const { p, tree, ticketText } = staleTicket({ conflict: true });
+  assert.match(ticketText, /the rebase onto origin\/main stopped on conflicts in README\.md\./);
+  assert.ok(existsSync(run('git', ['rev-parse', '--path-format=absolute', '--git-path', 'rebase-merge'], tree)), 'the rebase is still in progress');
+  assert.equal(calls(p).filter((c) => c.start).length, 2);
 });
 
 test('parallel runs three tickets at once and starts the fourth when a slot frees', () => {
