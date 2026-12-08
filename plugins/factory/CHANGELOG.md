@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New `/factory:inbox`: one conversation for everything that waits on a person. Before, a person read the ticket's YAML, decided, edited it by hand, rebased the branch and reran a script. The inbox reads `factory/run.sh inbox --json` and takes the items most urgent first: needs-human, review, blocked, cap. For each it shows at most five plain lines with the cost against the budget, asks with AskUserQuestion with the advice first, and carries out the answer only through `run.sh doctor --fix`, `split`, `resume` and `review`. It never merges, pushes, rebases or commits, and never edits a ticket file. The README section "The inbox" has an example from the T-002 proof run.
+- `/factory:new` and `ticket-splitting` check every acceptance criterion against what the environment can test, from the commands in `factory/config.json` and `factory/logs/doctor.json`. A criterion that needs a browser, a device, a manual sign-off, an external system or a service the test command does not start is flagged before any ticket is written. The user keeps it with a named command, moves it to a follow-up ticket marked `needs-human`, or drops it. `/factory:new` now confirms the split before it writes the files.
+- New `tests/skills.test.mjs`: static checks of every skill's frontmatter, the inbox's runner verbs and flags, its pre-approved tools, the commands it must never give, and the intake check.
+
+What a live run must still prove: `/factory:inbox` in a real terminal against the real `run.sh inbox`, `resume`, `split`, `review` and `doctor` output, on a case like T-002; the skill's `allowed-tools` letting those commands run without a permission prompt; and `/factory:new` flagging a browser criterion on a real request.
+
 ## 1.3.0 (2026-12-09)
 
 The factory runs unattended. Before, `run.sh` stopped at "no startable ticket left", and after each merge a person reran it, ran `/factory:retro` with hand-made permissions, and pulled the main checkout past the modified `BOARD.md` and `usage.csv`.

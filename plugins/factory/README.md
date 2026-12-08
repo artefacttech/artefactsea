@@ -514,6 +514,73 @@ Without tmux, `monitor` prints one line with the install command and runs `top`.
 - Today's spend counts the `usage.csv` rows that finished today, local time.
 - The tests ran `top`, `follow` and `monitor` against recorded logs and a fake `tmux`. See the CHANGELOG for what a live run must still prove.
 
+## The inbox
+
+When the factory stops for a person, `/factory:inbox` settles it in one conversation. Before, the person read the ticket's YAML, decided, edited the ticket by hand, rebased the branch and reran `run.sh`.
+
+```
+/factory:inbox            every item that waits for you
+/factory:inbox T-002      one ticket
+```
+
+- It runs `factory/run.sh inbox --json` and takes the items most urgent first: tickets that need a person, PRs to review, blocked tickets, then spending caps.
+- For each item it shows at most five plain lines: what happened, why, the question, the factory's advice, and the cost against the budget. It asks one question with the AskUserQuestion tool. The advice comes first. The person can also type an answer or a question.
+- It carries out the answer only through `factory/run.sh`. `doctor --fix` repairs an environment cause, after the card showed what it changes. `split` moves criteria that no command can test into a new ticket. `resume` gives the ticket a budget and a note that tells the next session what to do. `review` prints the review pack and the merge command. The person merges.
+- It never merges, pushes, rebases or commits, and never edits a ticket file. `tests/skills.test.mjs` checks the skill text for this.
+- At the end it runs `factory/run.sh status`. A running watcher picks up the resumed tickets at its next tick. Without one, it tells the person to start `factory/run.sh watch` in a terminal.
+- With nothing waiting, it says so and shows the health block.
+
+### Example
+
+T-002 stopped with "budget reached". qa had failed in round 1 for two reasons. The sandbox could not read a TLS test key committed in the repository, so the test command failed. AC3 asked for a browser check that no command runs.
+
+```
+> /factory:inbox
+
+1 item waits for you: 1 needs a decision.
+Checking the environment first. This runs the project's commands and takes a few minutes.
+
+T-002 "Show the upload status on the dashboard" stopped: budget reached.
+Why: qa failed in round 1. The tests could not read test/helpers/tls/localhost.key in the sandbox, and AC3 needs a browser check that no command runs.
+Question: should the ticket get more budget?
+Advice: let sessions read committed test keys, move AC3 to its own ticket, resume at 5 USD.
+Spent: 1.87 of 3.00 USD, gate round 1 of 3.
+
+T-002: how should the factory go on?
+  1. Fix, split, resume (Recommended)
+     doctor --fix lets sessions read committed test keys. AC3 moves to a new ticket that waits for you. T-002 resumes at 5 USD.
+  2. Resume at 5 USD only
+     The key stays unreadable, so qa fails again.
+  3. Leave it for now
+  4. Other: type your answer
+
+> 1
+
+doctor: sessions can read the committed test key test/helpers/tls/localhost.key.
+split: T-005 holds AC3 and waits for you. It depends on T-002.
+resume: T-002 is ready at 5.00 USD.
+
+The watcher picks up the resumed tickets at its next tick.
+```
+
+The commands behind answer 1:
+
+```
+factory/run.sh doctor --fix
+factory/run.sh split T-002 --criteria AC3 --title "Upload status shows in the browser" --status needs-human --reason "Question: AC3 needs a browser, and no command runs browser tests. How should it be checked? Recommended: Add a browser test command that starts the app per slot, then set the ticket ready. Other options: Check it by hand after T-002 merges and close the ticket."
+factory/run.sh resume T-002 --budget 5 --note "doctor fixed the test key read. AC3 moved to T-005. Cover the page wiring with component tests, then rerun the QC gate."
+```
+
+### Untestable criteria at intake
+
+`/factory:new` checks every acceptance criterion against what the environment can test before it writes a ticket. It reads the commands in `factory/config.json` and, when it exists, `factory/logs/doctor.json`. A criterion that needs a browser, a device, a manual sign-off, an external system or a service the test command does not start is flagged in the confirmation step. The person keeps it and names the command that tests it, moves it to a follow-up ticket marked `needs-human`, or drops it. The follow-up ticket carries a `Question: ... Recommended: ... Other options: ...` line and shows up in the inbox. T-002's browser criterion would have been flagged there, before any budget went into it.
+
+### Limits
+
+- The inbox needs the runner commands `inbox`, `resume`, `split`, `review` and `doctor`. With an older `run.sh`, it asks for `/factory:init --upgrade`.
+- A ticket that a split creates waits for the next inbox, so one pass asks nothing twice.
+- The tests check the skill text, not a live conversation. See the CHANGELOG for what a live run must still prove.
+
 ## Models
 
 | Tier | Model | Agents |
