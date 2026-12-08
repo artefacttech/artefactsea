@@ -1,6 +1,6 @@
 ---
 name: ticket-splitting
-description: Splits one request into factory tickets as vertical slices. Classifies each ticket as feature, small or bug, writes 2 to 5 testable acceptance criteria, fills files_expected, depends_on and exclusive, and copies matching memory rules and ADR links into "Knowledge used". Use in /factory:new, after it reads memory, CONTEXT.md and repo-conventions, and before it writes the ticket files.
+description: Splits one request into factory tickets as vertical slices. Classifies each ticket as feature, small or bug, writes 2 to 5 testable acceptance criteria, flags every criterion that no configured command can check, fills files_expected, depends_on and exclusive, and copies matching memory rules and ADR links into "Knowledge used". Use in /factory:new, after it reads memory, CONTEXT.md and repo-conventions, and before it writes the ticket files.
 user-invocable: false
 ---
 
@@ -13,7 +13,7 @@ The output is ticket content. `/factory:new` writes it into files from `factory/
 ## Inputs
 
 - The request. It is the user's words, or a request text from `/factory:grill-me`.
-- What `/factory:new` already read: `factory/memory/INDEX.md`, at most 5 matching notes, `CONTEXT.md` and the `repo-conventions` skill.
+- What `/factory:new` already read: `factory/memory/INDEX.md`, at most 5 matching notes, `CONTEXT.md`, the `repo-conventions` skill, `factory/config.json` and, when it exists, `factory/logs/doctor.json`.
 - The repository: the code, the ADR folder named in `repo-conventions`, and the open tickets in `factory/tickets/`.
 
 Read no further memory notes. The 5 notes are the memory budget for one request.
@@ -34,7 +34,7 @@ When CodeGraph is installed, explore through its tools first. It is installed wh
 
 Without CodeGraph, search the repository with Grep and Glob for the routes, functions, types and domain terms the request names. Read the matching files.
 
-Read the ADRs that touch the area. When a ticket would contradict an ADR, tell the user in step 10. Never override an ADR silently.
+Read the ADRs that touch the area. When a ticket would contradict an ADR, tell the user in step 11. Never override an ADR silently.
 
 Look for prefactoring: make the change easy, then make the easy change. A prefactor that several tickets need becomes its own ticket, first in the order.
 
@@ -84,7 +84,23 @@ An interface is anything other code or users depend on: a public function or typ
 - A bug ticket has one criterion stating that the reproduction steps now give the expected result.
 - Keep criteria free of code. One exception: a snippet from a prototype that states a decision more precisely than prose, such as a schema, a type or a state machine. Trim it to the decision and note that it came from a prototype.
 
-### 7. Set depends_on
+### 7. Check what the environment can test
+
+The qa agent runs only the commands in `factory/config.json`, inside the sandbox, with the services that the test command or `slot_setup_command` starts. A criterion that none of them can check fails the gate every round and burns the budget. Find such criteria now, before a ticket is written.
+
+1. Learn what can run. Read `commands` and `slot_setup_command` in `factory/config.json`. Read `factory/logs/doctor.json` when it exists: it lists the commands that passed on this machine, the services that started and the tools that exist. Trust it over guesses. Without it, read what the commands run, such as the scripts in `package.json`, a Makefile or the CI files.
+2. For each criterion, name the command that would check it. A unit, component or integration test that the test command runs counts.
+3. Flag the criterion when no command can check it because it needs one of these:
+   - **A browser**: a page, a click, a screen, a layout or a visible change, and no command runs browser tests (Playwright, Cypress, WebDriver or similar) against a running app. A component test that the test command runs can check the wiring: rewrite the criterion to what that test observes, and flag the rest.
+   - **A device**: a phone, a tablet, a printer, a scanner, or a specific operating system or hardware.
+   - **A manual sign-off**: a person approves copy, a design, legal text, or that something looks right.
+   - **An external system**: a third-party API, a payment provider, email or SMS delivery, or a partner's server. Sessions reach only the package registries. A test against a fake or a recorded response counts: rewrite the criterion to the fake.
+   - **A service the test command does not start**: a database, a queue, a cache or another app that neither the test command nor `slot_setup_command` starts, and that `doctor.json` does not report as started.
+4. For each flagged criterion, recommend one choice. **Keep** when a command could test it once configured: name that command. **Move** to a follow-up ticket marked `needs-human` when no command can. **Drop** when the request does not need it.
+
+Never hand back a criterion that no command can check without flagging it.
+
+### 8. Set depends_on
 
 - Two tickets share a file in `files_expected`: the later ticket in the order depends on the earlier one.
 - A ticket needs another ticket's result, such as a table, an endpoint or a function: it depends on that ticket.
@@ -92,7 +108,7 @@ An interface is anything other code or users depend on: a public function or typ
 - Keep only real gates. Remove an edge when the ticket could start without the other ticket.
 - Order the tickets blockers first. The first ticket has no dependency. No cycle is allowed.
 
-### 8. Set exclusive
+### 9. Set exclusive
 
 Set `exclusive: true` when the ticket does any of these:
 
@@ -102,7 +118,7 @@ Set `exclusive: true` when the ticket does any of these:
 
 Otherwise set `exclusive: false`. The dispatcher runs one exclusive ticket at a time.
 
-### 9. Fill Knowledge used
+### 10. Fill Knowledge used
 
 - From the notes `/factory:new` read, copy each rule that applies to this ticket. Write the note link and the rule line: `[[currency]]: Convert SGD and USD receipts to IDR at the rate on the receipt date.`
 - For each ADR that touches the ticket's area, write its repository path and a one-line summary.
@@ -110,15 +126,16 @@ Otherwise set `exclusive: false`. The dispatcher runs one exclusive ticket at a 
 - Copy only what applies. The architect, planner, coder and gate agents read memory only through this section. A rule left out is invisible to them.
 - Write `- None` when nothing applies.
 
-### 10. Review the split with the user
+### 11. Review the split with the user
 
-`/factory:new` prints the ticket table and asks the user to confirm. Put these questions to the user with the table:
+`/factory:new` prints the ticket table and asks the user to confirm before it writes any ticket file. Put these questions to the user with the table:
 
 - Is the granularity right, or is it too coarse or too fine?
 - Is each `depends_on` a real gate?
 - Should any tickets merge or split?
+- For each criterion flagged in step 7: keep it with a named command, move it to a follow-up ticket marked `needs-human`, or drop it?
 
-Name every ADR conflict from step 2. Apply the user's corrections to the ticket files and show the table again. Repeat until the user confirms.
+Name every ADR conflict from step 2. Apply the user's corrections to the drafts and show the table again. Repeat until the user confirms.
 
 ## Output
 
@@ -145,6 +162,16 @@ Delivers: <the end-to-end behaviour, seen from the user's side>
 - docs/adr/0003-currency.md: amounts are stored in IDR, with the original currency beside them.
 ```
 
+After the tickets, return the criteria that step 7 flagged, one line each, in ticket order:
+
+```markdown
+## Criteria no agent can check
+- 2 AC3: needs a browser. No command runs browser tests. Recommended: move.
+- 3 AC1: needs a payment provider. No test fakes it. Recommended: keep with `npm run test:contract`.
+```
+
+Write `- None` when step 7 flagged nothing. This list goes to `/factory:new`, not into a ticket file.
+
 The skill writes no other field and no other section. It opens no issue, creates no branch or worktree, and starts no ticket.
 
 ## Provenance
@@ -154,4 +181,4 @@ The skill writes no other field and no other section. It opens no issue, creates
 - Commit: `b2fb44151ea2afdfc7a15b5928eff495285e2dc4` (default branch `main`)
 - Licence: MIT. The licence text is in the plugin's `licenses/mattpocock-skills-LICENSE`.
 - Date copied: 2026-12-08
-- Changes: Kept the method: gather context, explore the code, prefactor first, tracer-bullet vertical slices, blocking edges, expand and contract for wide refactors, and a review of the split with the user. Replaced the output: ticket content for `/factory:new` instead of tracker issues or `.scratch/` files. Removed the `/setup-matt-pocock-skills` prerequisite, the fetch of issues and URLs, publishing to GitHub or another tracker, triage labels, sub-issues, the frontier dispatch note, and the shared integration branch. Added the factory rules from FACTORY_BUILD.md B6.3: line classification, 2 to 5 testable criteria, `files_expected` from CodeGraph or search, `depends_on`, `exclusive` and "Knowledge used".
+- Changes: Kept the method: gather context, explore the code, prefactor first, tracer-bullet vertical slices, blocking edges, expand and contract for wide refactors, and a review of the split with the user. Replaced the output: ticket content for `/factory:new` instead of tracker issues or `.scratch/` files. Removed the `/setup-matt-pocock-skills` prerequisite, the fetch of issues and URLs, publishing to GitHub or another tracker, triage labels, sub-issues, the frontier dispatch note, and the shared integration branch. Added the factory rules from FACTORY_BUILD.md B6.3: line classification, 2 to 5 testable criteria, `files_expected` from CodeGraph or search, `depends_on`, `exclusive` and "Knowledge used". Added step 7, the check of each criterion against the commands the environment can run, from the T-002 proof run, where a browser criterion with no command failed the gate.
