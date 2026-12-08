@@ -216,7 +216,10 @@ function syncMerges() {
   git(['fetch', 'origin', '--quiet']);
   for (const t of tickets()) {
     if (!t.archived && t.status === 'pr-open' && /^https?:\/\//.test(t.pr || '')) {
-      update(t, { status: 'stale' }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged.` });
+      // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
+      const extra = Number(config.stale_rework_usd ?? 1.5);
+      const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
+      update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
       say(`${t.id} is stale after ${merged.join(', ')} merged`);
     }
   }

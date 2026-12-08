@@ -9,7 +9,7 @@ const plugin = join(import.meta.dirname, '..');
 const guard = join(plugin, 'hooks/guard.sh');
 const usage = join(plugin, 'hooks/usage.sh');
 
-function factory({ testCommand = 'true', budget = '3.00' } = {}) {
+function factory({ testCommand = 'true', lintCommand = '', sandbox = true, budget = '3.00' } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'factory-test-')));
   const home = join(base, 'main');
   const worktree = join(base, 'worktree');
@@ -17,6 +17,8 @@ function factory({ testCommand = 'true', budget = '3.00' } = {}) {
   for (const dir of ['factory/memory', 'src']) mkdirSync(join(worktree, dir), { recursive: true });
   const config = JSON.parse(readFileSync(join(plugin, 'templates/config.json'), 'utf8'));
   config.commands.test = testCommand;
+  config.commands.lint = lintCommand;
+  config.sandbox = sandbox;
   writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config));
   copyFileSync(join(plugin, 'templates/prices.json'), join(home, 'factory/prices.json'));
   const ticket = readFileSync(join(plugin, 'templates/ticket.md'), 'utf8')
@@ -109,6 +111,42 @@ test('qa may run only the test command and read-only commands', () => {
   for (const command of ['npm install left-pad', 'rm -rf src', 'npm test > out.txt', 'echo $(whoami)', 'find . -delete', 'git commit -m x', 'node -e 1']) {
     assert.equal(bash(f, command, 'factory:qa').status, 2, command);
   }
+});
+
+test('qa may run the configured lint command', () => {
+  const f = factory({ testCommand: 'npm test', lintCommand: 'make lint' });
+  for (const command of ['make lint', 'make lint 2>&1']) assert.equal(bash(f, command, 'factory:qa').status, 0, command);
+  assert.equal(bash(f, 'make deploy', 'factory:qa').status, 2);
+});
+
+test('with the sandbox on, push and gh commands must run alone so they leave the sandbox', () => {
+  const f = factory();
+  const alone = [
+    'git push -u origin factory/T-001',
+    'git push --force-with-lease origin factory/T-001',
+    'gh pr view factory/T-001 --json url',
+    'gh pr create --base main --head factory/T-001 --title "fix: x" --body-file /tmp/b.md',
+    'grep -rn "gh pr create" docs',
+  ];
+  for (const command of alone) assert.equal(bash(f, command).status, 0, command);
+  const compound = [
+    'gh pr create --base main --head factory/T-001 --title t --body-file b.md 2>&1; echo "exit $?"',
+    'which gh; gh pr view factory/T-001 --json url,state',
+    'git fetch origin && git push -u origin factory/T-001',
+    'gh pr view factory/T-001 --json url | cat',
+    'GH_DEBUG=1 gh pr view factory/T-001',
+    'URL=$(gh pr create --base main --head factory/T-001 --title t --body-file b.md)',
+  ];
+  for (const command of compound) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /as a command on its own/);
+  }
+});
+
+test('with the sandbox off, compound push and gh commands are allowed', () => {
+  const f = factory({ sandbox: false });
+  assert.equal(bash(f, 'which gh; gh pr view factory/T-001 --json url').status, 0);
 });
 
 test('commit guard blocks a commit while tests fail', () => {

@@ -13,6 +13,7 @@
     "small": 2.0,
     "bug": 2.5
   },
+  "stale_rework_usd": 1.5,
   "slots": {
     "count": 3,
     "base_port": 3101

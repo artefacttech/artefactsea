@@ -175,6 +175,8 @@ test('a merge marks the ticket merged, makes open PRs stale, and releases the de
   assert.equal(field(p, 'T-001', 'status'), 'merged');
   assert.deepEqual(calls(p).filter((c) => c.start).map((c) => c.id).sort(), ['T-002', 'T-003'], 'the dependent and the stale ticket both run');
   assert.match(readFileSync(join(p.home, 'factory/tickets/T-003.md'), 'utf8'), /stale after T-001 merged/);
+  assert.equal(field(p, 'T-003', 'budget_usd'), '2.50', 'the stale ticket gets the 1.50 USD rework allowance on top of its 1.00');
+  assert.equal(field(p, 'T-002', 'budget_usd'), '1.00', 'a ticket that was not stale keeps its budget');
 });
 
 test('parallel runs three tickets at once and starts the fourth when a slot frees', () => {

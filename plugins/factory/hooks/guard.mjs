@@ -213,21 +213,45 @@ const QA_COMMANDS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'f
 const QA_GIT = new Set(['status', 'diff', 'log', 'show', 'rev-parse']);
 
 function checkQa(command) {
-  const testCommand = config().commands?.test;
+  const allowed = [config().commands?.test, config().commands?.lint].filter(Boolean);
   if (/\$\(|`/.test(command)) deny('qa may not use command substitution.');
   for (const segment of segments(command)) {
     const { plain, files } = splitRedirects(words(expand(segment)));
     if (files.some((f) => f !== '/dev/null')) deny('qa may not write files. Remove the redirect.');
     const ws = withoutEnvAssignments(plain);
     const line = ws.join(' ');
-    if (testCommand && (line === testCommand || line.startsWith(`${testCommand} `))) continue;
+    if (allowed.some((c) => line === c || line.startsWith(`${c} `))) continue;
     const [name, ...rest] = ws;
     if (name === 'git' && QA_GIT.has(rest.find((w) => !w.startsWith('-')))) continue;
     if (name === 'find' && rest.some((w) => /^-(exec|execdir|ok|okdir|delete|fprint)/.test(w))) {
       deny('qa may not run find with -exec, -ok or -delete.');
     }
     if (QA_COMMANDS.has(name)) continue;
-    deny(`qa may run only the test command and read-only commands. Blocked: ${segment}`);
+    deny(`qa may run only the test command, the lint command and read-only commands. Blocked: ${segment}`);
+  }
+}
+
+function isRemoteCommand(ws) {
+  const [name, ...rest] = ws;
+  return name === 'gh' || (name === 'git' && rest.find((w) => !w.startsWith('-')) === 'push');
+}
+
+// The sandbox lets only a bare push or gh command out (excludedCommands in session-settings.json).
+// Inside it, git and gh cannot read the GitHub login, so a compound command fails.
+function checkRemoteCommand(command) {
+  if (config().sandbox === false) return;
+  const parts = segments(command);
+  for (const segment of parts) {
+    const raw = words(segment);
+    const ws = withoutEnvAssignments(raw);
+    const nested = /(\$\(|`)\s*(gh|git\s+push)\s/.test(segment);
+    if (!nested && !isRemoteCommand(ws)) continue;
+    if (nested || parts.length > 1 || ws.length !== raw.length) {
+      deny(
+        `run \`${segment}\` as a command on its own, with no other command, ";", "&&", "|", variable assignment or "$(...)" around it. ` +
+          'Only a bare git push or gh command runs outside the sandbox, where it can use the GitHub login.',
+      );
+    }
   }
 }
 
@@ -326,6 +350,7 @@ if (mode === 'bash') {
   const agent = String(input.agent_type ?? '').split(':').pop();
   if (agent === 'qa') checkQa(command);
   for (const segment of segments(command)) checkSegment(segment);
+  checkRemoteCommand(command);
   if (isCommit(command)) {
     checkCommitTitle(command);
     if (!commitMessage(command)?.startsWith('test(red):')) runTests();

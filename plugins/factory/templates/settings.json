@@ -38,6 +38,7 @@
       "Bash(echo *)",
       "Bash(node factory/standard-check.mjs)",
       "Bash(node factory/standard-check.mjs *)",
+      "Bash(make check-standard)",
       "mcp__codegraph__*"
     ],
     "deny": [
