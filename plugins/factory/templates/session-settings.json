@@ -35,6 +35,50 @@
     "commit": "",
     "pr": ""
   },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": false,
+    "excludedCommands": [
+      "{{FACTORY_HOME}}/factory/run.sh board",
+      "{{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}}",
+      "git push origin factory/*",
+      "git push -u origin factory/*",
+      "git push --force-with-lease origin factory/*",
+      "gh pr create *",
+      "gh pr view *"
+    ],
+    "filesystem": {
+      "allowWrite": [
+        "{{WORKTREE}}",
+        "{{FACTORY_HOME}}/factory/tickets/{{TICKET}}.md",
+        "{{FACTORY_HOME}}/factory/logs",
+        "{{TMPDIR}}",
+        "/tmp"
+      ],
+      "denyWrite": [
+        "{{FACTORY_HOME}}/factory/logs/{{TICKET}}.settings.json"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "github.com",
+        "api.github.com",
+        "registry.npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "proxy.golang.org",
+        "sum.golang.org"
+      ],
+      "strictAllowlist": true
+    }
+  },
+  "sandbox_env": {
+    "npm_config_cache": "{{TMPDIR}}/factory-cache/npm",
+    "UV_CACHE_DIR": "{{TMPDIR}}/factory-cache/uv",
+    "GOCACHE": "{{TMPDIR}}/factory-cache/go-build"
+  },
   "local_mode": {
     "deny": [
       "Bash(git push)",

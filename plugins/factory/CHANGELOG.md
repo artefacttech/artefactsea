@@ -10,6 +10,8 @@
 - Default budgets rise to small 2.00, bug 2.50 and feature 5.00 USD. On the pilot, small tickets cost 0.90 to 1.50 USD, and the 1.00 USD default stopped one while it opened its PR.
 - Projects and ticket sessions set `attribution` to empty, so commits and PRs carry no Claude attribution line.
 - `/factory:init` now requires the trust step: untrusted folders load neither `CLAUDE.md` nor `.claude/rules/` in headless sessions.
+- Ticket sessions run Bash in Claude Code's sandbox. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only GitHub and the npm, PyPI and Go registries, and cannot retry outside the sandbox. Push and PR commands run outside it. `"sandbox": false` in `factory/config.json` turns it off. While it is on, the tickets folder is no longer a working directory of the session, and the npm, uv and Go build caches move to the temp folder.
+- `factory/run.sh sequential` refreshes `BOARD.md` while a session runs, because a sandboxed session cannot.
 
 ## 1.0.0 (2026-12-08)
 

@@ -28,7 +28,7 @@ Run `printenv | grep ^FACTORY_`.
 3. Act on `status`:
    - `needs-human`, `merged`, `done` or `pr-open`: stop and reply with the status.
    - `stale`: go to section 8.
-   - `ready` or `running`: set `running`, refresh the board with `"$FACTORY_HOME/factory/run.sh" board`, and continue.
+   - `ready` or `running`: set `running`, refresh the board with `<FACTORY_HOME value>/factory/run.sh board` (no quotes around the path: the sandbox lets this exact command run outside it), and continue.
 4. Resume work instead of repeating it. When the Timestamps table or the Work log shows finished steps, or `git log --oneline "$FACTORY_BASE_REF"..HEAD` shows commits, continue from the first step that has no end time.
 
 ## 3. Rules for every step
@@ -79,7 +79,7 @@ On any FAIL or REJECT:
 2. Otherwise launch the coder: "Rebase factory/<id> onto $FACTORY_BASE_REF (give the value), resolve any conflicts, and run the test command." After a clean rebase, run the full gate once more (section 5). When the coder reports that the rebase failed twice, set `needs-human` with the reason "rebase failed twice" and stop.
 3. When `FACTORY_LOCAL` is `0`, launch the coder: "Open the PR for T with pr-writing." Write the URL it returns into `pr`.
 4. When `FACTORY_LOCAL` is `1`, launch the coder: "Write the PR description for T with pr-writing in local mode." Set `pr` to `local: factory/logs/<id>-pr.md`.
-5. Set `pr-open`. Refresh the board. Run `"$FACTORY_HOME/factory/integrations/board_sync.sh" <id>`.
+5. Set `pr-open`. Refresh the board. Run `<FACTORY_HOME value>/factory/integrations/board_sync.sh <id>`, without quotes.
 6. Reply with the status, the PR link, the loop count and the round count.
 
 ## 8. Stale ticket

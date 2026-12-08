@@ -22,6 +22,7 @@
   "slot_setup_command": "",
   "slot_teardown_command": "",
   "main_model": "claude-sonnet-5-5",
+  "sandbox": true,
   "standard": {
     "mode": "report",
     "branch_exempt": ["factory/*", "promote/*", "dependabot/*", "renovate/*"],

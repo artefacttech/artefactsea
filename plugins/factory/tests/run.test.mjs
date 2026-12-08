@@ -117,6 +117,43 @@ test('sequential runs a ready ticket in its own worktree with the factory flags,
   assert.match(board, /## To Do \(1\)\n\n[^]*\[\[T-002\]\]/);
 });
 
+test('ticket sessions get the Bash sandbox with this ticket\'s paths filled in', () => {
+  const p = project();
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const [first] = calls(p).filter((c) => c.start);
+  const file = join(p.home, 'factory/logs/T-001.settings.json');
+  const text = readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /\{\{/, 'every placeholder is filled');
+  const { sandbox, permissions, env } = JSON.parse(text);
+  assert.equal(sandbox.enabled, true);
+  assert.equal(env.npm_config_cache, join(realpathSync(tmpdir()), 'factory-cache/npm'), 'package caches move out of the home folder');
+  assert.equal(sandbox.failIfUnavailable, true, 'no silent fallback to unsandboxed commands');
+  assert.equal(sandbox.allowUnsandboxedCommands, false, 'dangerouslyDisableSandbox is ignored');
+  assert.equal(sandbox.autoAllowBashIfSandboxed, false, 'the permission rules still decide which commands run');
+  assert.deepEqual(sandbox.filesystem.allowWrite, [first.cwd, join(p.home, 'factory/tickets/T-001.md'), join(p.home, 'factory/logs'), ...new Set([realpathSync(tmpdir()), realpathSync('/tmp')])]);
+  assert.deepEqual(sandbox.filesystem.denyWrite, [file], 'the session cannot rewrite its own settings');
+  for (const host of ['github.com', 'api.github.com', 'registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
+  assert.equal(sandbox.network.strictAllowlist, true);
+  assert.deepEqual(sandbox.excludedCommands.slice(0, 2), [`${p.home}/factory/run.sh board`, `${p.home}/factory/integrations/board_sync.sh T-001`]);
+  assert.ok(sandbox.excludedCommands.includes('gh pr create *'), 'gh cannot read its credentials inside the sandbox');
+  const addDirs = first.args.flatMap((arg, i) => (arg === '--add-dir' ? [first.args[i + 1]] : []));
+  assert.deepEqual(addDirs, [join(p.home, 'factory/logs')], 'the tickets folder is not a working directory, so commands cannot write other tickets');
+  assert.ok(permissions.allow.includes(`Read(/${join(p.home, 'factory/tickets')}/**)`), 'the other tickets stay readable');
+});
+
+test('"sandbox": false in config.json leaves the sandbox out of the session settings', () => {
+  const p = project({ extraConfig: { sandbox: false } });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const settings = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8'));
+  assert.equal(settings.sandbox, undefined);
+  assert.equal(settings.env, undefined);
+  const [first] = calls(p).filter((c) => c.start);
+  const addDirs = first.args.flatMap((arg, i) => (arg === '--add-dir' ? [first.args[i + 1]] : []));
+  assert.deepEqual(addDirs, [join(p.home, 'factory/tickets'), join(p.home, 'factory/logs')]);
+});
+
 test('local mode denies push and PR creation in the session settings', () => {
   const p = project();
   ticket(p, 'T-001');
