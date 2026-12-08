@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+The factory adapts to any repository and code host. Before, `/factory:init` was a long question and answer with a permission prompt per step, it assumed one test command, one branch and a known host, and on the first real monorepo it committed nothing under an ignored `.claude/`, baked a platform package into the shared install command, hid a committed test key, and wandered off to repair a red baseline.
+
+- New `templates/doctor.mjs`, copied to `factory/doctor.mjs` and run as `factory/run.sh doctor`. It detects stacks, workspaces, scripts, CI files, versions, env examples, compose services, the integration branch, the code host, `.gitignore` effects and secret files; verifies install, typecheck, lint and tests per workspace in a fresh worktree with timings; diagnoses failures from a table of known patterns and asks Sonnet (at most 0.30 USD) only about the rest; applies safe local fixes with `--fix` and writes repository changes as `factory/logs/doctor-proposed.patch`; proposes commands, slots, timeout and budgets; and decides host or local mode with the reason. `--quick` runs only the cheap checks. `--json` holds every fact, measurement, proposal and question. The README section "Doctor" describes it.
+- A self-hosted host with an unknown name is found by probing the unauthenticated version endpoints of GitLab, Gitea and Forgejo, Bitbucket Data Center, GitHub Enterprise and Azure DevOps Server.
+- `/factory:init` runs in one pass: the doctor first, one confirmation screen with every fact, measurement, proposed command, the mode, the proposed repository changes and the few real questions, one answer, then render and one commit on `factory/init` from the integration branch. The skill pre-approves its own commands. It never edits `package.json`, lockfiles, CI or source, and lists every repository change it made or proposes.
+- `render.mjs --doctor <doctor.json>` takes the doctor's proposals and the person's answers. It writes `commands.test_fast`, allow rules for the fast and targeted test commands, deny rules for untracked secret files, the accepted `.gitignore` negations before the runtime lines, `factory/.machine.json` with this machine's fixes (git-ignored), and the code standard baseline on an existing repository.
+- A template deny rule that would hide a tracked file, such as `Read(**/*.key)` over a committed TLS fixture, is dropped at init and never added back by `--upgrade`.
+- New config keys `commands.test_fast` (empty) and `context7` (`enabled: false`, `api_key_env: ""`). When Context7 is on, `.mcp.json` gets its server pinned to `@upstash/context7-mcp@4.9.8`, with the key only from the named environment variable. Each query's text leaves the machine.
+- `factory/run.sh` hands the verb `doctor` to `factory/doctor.mjs`.
+
 ## 1.3.0 (2026-12-09)
 
 The factory runs unattended. Before, `run.sh` stopped at "no startable ticket left", and after each merge a person reran it, ran `/factory:retro` with hand-made permissions, and pulled the main checkout past the modified `BOARD.md` and `usage.csv`.

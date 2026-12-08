@@ -63,6 +63,112 @@ FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequentia
 
 `run.sh` passes `--plugin-dir` to each ticket session and allows reads in that folder.
 
+## Doctor
+
+The doctor answers one question: is this repository ready for the factory on this machine? It assumes nothing about the code host, the layout, the branch names or the toolchain. It detects them, verifies them, and asks a person only what it could not find out.
+
+`/factory:init` runs it from the plugin before any factory file exists. After the install it is `factory/run.sh doctor`:
+
+```
+factory/run.sh doctor                 # every phase, a readable report
+factory/run.sh doctor --json          # the same as one JSON object
+factory/run.sh doctor --fix           # also applies the safe fixes, after printing each
+factory/run.sh doctor --quick         # only the cheap checks, for a watch loop
+factory/run.sh doctor --no-verify     # detect only: no install, no test run
+```
+
+Other options: `--root <repo>`, `--base <branch or commit>`, `--timeout <seconds per step>` (default 1200), `--no-ai`, `--no-save`, `--out <file>`. Exit 0 means no check failed, 1 that a check failed, 2 a usage error.
+
+### What it does, in order
+
+1. **Detect**, from files and git only. Package managers and workspaces (npm, pnpm, yarn, bun, pip, poetry, uv, pipenv, pdm, Go, Cargo, Maven, Gradle, make) and each workspace's scripts. The team's CI files (`.gitlab-ci.yml` and its local includes and components, `.github/workflows`, Gitea and Forgejo workflows, `Jenkinsfile`, `bitbucket-pipelines.yml`, `azure-pipelines.yml`) as the ground truth for commands, versions and services. Wanted runtime versions (`.nvmrc`, `.node-version`, `.tool-versions`, `engines`, `.python-version`, `requires-python`, `go.mod`, CI images and setup actions). `.env.example` keys. Compose services and the ports they publish. Lockfile entries this platform lacks. The integration branch: `origin/HEAD`, else the one of `main`, `master`, `develop`, `dev`, `trunk` with the latest merge, and whether factory files are on it. The code host. `.gitignore` effects on every path the factory commits. Tracked and untracked files that match secret patterns. Source files and lines, CPU cores, memory and free disk.
+2. **Verify**, in a fresh git worktree of the integration branch, never in the person's checkout: install, then per workspace typecheck, lint, fast tests and full tests, each timed. It names a script that cannot fail (`|| true`, `|| :`, `exit 0`, a lint that passes while printing errors) and a red baseline with its failing tests (vitest, jest, node:test, pytest, go test, cargo test, surefire, tsc and mypy files).
+3. **Diagnose** each failure from a table of known patterns. Only an unmatched failure goes to `claude -p` with Sonnet and a 0.30 USD cap, with the output tail and the unit's manifest, test config and CI files. `--no-ai` skips it.
+4. **Fix** with `--fix`: only safe, local and reversible fixes, each printed with its undo. Then the failed step runs again. Repository changes go to `factory/logs/doctor-proposed.patch` and are never applied. The doctor never stashes, resets, checks out or edits a tracked file.
+5. **Size** the proposals from the measurements.
+6. **Decide the mode** and say why.
+
+### The checks
+
+| Check | Fails when |
+|---|---|
+| `git.base` | no integration branch is found (a guess is a warning) |
+| `git.factory` | the checkout has factory files that the integration branch lacks |
+| `git.dirty` | warning only: the person has uncommitted changes, which the doctor leaves alone |
+| `stack.*`, `ci` | unknown when nothing is found; a CI file it cannot read is a warning |
+| `versions.*` | the runtime is missing or misses a wanted version; a CI-only difference is a warning |
+| `lockfile.*` | the lockfile has no package of an optional dependency for this platform |
+| `docker`, `services.*` | Docker is missing or down while compose or CI services need it; a stopped service is a warning |
+| `gitignore` | the team's `.gitignore` ignores a path the factory commits |
+| `settings.deny.*` | a deny rule in `.claude/settings.json` hides a tracked file |
+| `secrets` | warning only: tracked files match a secret pattern and stay readable as fixtures |
+| `disk` | under 2 GB free (a warning under 10 GB) |
+| `host`, `host.adapter`, `host.login` | the host is unknown, the adapter cannot read the remote, or the CLI or credential is not signed in |
+| `tools.*` | git, node 18+, claude, a package manager or the host CLI is missing |
+| `verify.*` | an install, typecheck, lint or test step fails or times out |
+| `cannot-fail.*` | a lint, typecheck or test script cannot fail |
+
+### Known failures
+
+| Pattern | Cause | Fix |
+|---|---|---|
+| platform binary | an optional dependency's package for this platform is missing (`Cannot find module`, `Unable to resolve`, sharp, esbuild) | safe: `npm install --no-save <package>@<version from the lockfile>`, kept in `factory/.machine.json` |
+| docker down | the Docker daemon is not running | safe on macOS: `open -a Docker` |
+| refused port | the tests reach a port nobody listens on | safe when a compose file publishes it: `docker compose -f <file> up -d <service>`; otherwise start the service or give each slot its own |
+| database missing | the server runs but the test database does not exist | config: `slot_setup_command` |
+| port in use | `EADDRINUSE` | manual: find the process with `lsof` |
+| runtime version | engines, `go.mod` or `requires-python` reject this runtime | manual: install the wanted version |
+| missing env | a required variable is not set in the fresh worktree | config: a `slot_env` line |
+| lockfile sync | the lockfile does not match the manifest | repository: update the lockfile on a fix branch |
+| playwright browsers | the browsers are not installed | safe: `npx playwright install chromium` |
+| sandbox block | `Operation not permitted` | manual: `allowWrite` or `sandbox_env` |
+| disk full | `ENOSPC` | manual |
+| host login | the host CLI or credential is not signed in | manual: sign in, or local mode |
+| missing tool | `command not found` | manual: install the tool |
+| network | the registry or a host is unreachable | manual |
+| python module, module missing | a dependency is not installed or not declared | manual, or repository |
+
+### Proposals
+
+- `commands.test_fast` joins each workspace's fast suite: a script named `test:pure`, `test:unit`, `test:fast`, `test:quick` or `unit`, or a full suite that passed in under 60 seconds. Coding and commits use it.
+- `commands.test` joins the full suites that passed: the root test script first, then each workspace suite the root script does not already run. The gate uses it. A red suite is quarantined: it stays out, and the confirmation screen asks whether to install with it quarantined or to fix it first.
+- `commands.lint` and `commands.build` (the root build script, or every typecheck) keep only steps that passed and can fail.
+- Targeted test commands: each workspace's test and typecheck commands. Init allows each alone and with arguments, so agents run one file instead of the whole suite.
+- `slots.count`: a third of the CPU cores and a quarter of the memory in GB, at most 4, and at most 2 when any suite takes over 30 seconds. On the first real monorepo two 45-second frontend suites in parallel slots made timing-sensitive tests flake.
+- `test_timeout_seconds`: three times the measured `commands.test`, rounded up to a minute, from 300 to 3600.
+- `budgets_usd`: the template budgets times 1 up to 20 000 source lines, 1.3 up to 100 000, 1.6 up to 300 000, and 2 above.
+- A service the tests need on a port gets a per-slot proposal: its own container on port `1<app port>` (3101 becomes 13101), the CI setup steps (migrations) after it, and a `slot_env` line with the URL.
+- Secrets: a deny rule covers only untracked secret files and secret folders. A tracked file that matches a secret pattern is a fixture. Init drops every template deny rule that would hide a tracked file, and `--upgrade` never adds it back.
+- `.gitignore`: for each factory path the team's rules ignore, negation lines that re-include each ignored parent folder, ignore its other content again, and re-include the file. Git cannot re-include a file inside an ignored folder, so the order matters. The doctor checks the result with `git check-ignore` before it proposes it.
+
+### This machine only
+
+A fix that holds only for this machine, such as a platform package the lockfile lacks, goes to `factory/.machine.json`:
+
+```json
+{ "platform": "darwin-arm64", "after_install": ["npm install --no-save @typescript/typescript-darwin-arm64@7.0.2"] }
+```
+
+Git ignores the file. Shared config never holds a platform fix. `run.sh` must run `after_install` in each fresh worktree after the install command; until it does, the install command of a ticket worktree fails the same way, and the doctor's report names the fix.
+
+### Mode
+
+Host mode needs two things: the git host adapter reads the origin remote (`factory/run.sh pr repo`, or the same rules before init), and the host CLI or the git credential is signed in. Anything else is local mode, with the reason in the report and in `factory/README.md`. A host name it does not know is probed at the unauthenticated version endpoints of GitLab, Gitea and Forgejo, Bitbucket Data Center, GitHub Enterprise and Azure DevOps Server.
+
+### Output
+
+The report has one line per check with its fix, then the proposals, the proposed repository changes, the mode and the questions. `--json` prints one object with every fact, check, step (time, exit, output tail, diagnosis, failing tests), fix, proposal and question. It is saved to `factory/logs/doctor.json` when `factory/` exists, with the step logs next to it. `proposals.facts` is the input of `render.mjs --doctor`.
+
+### Context7
+
+`/factory:init` can turn on the Context7 MCP server for library docs. It is off by default: `"context7": {"enabled": false, "api_key_env": ""}` in `factory/config.json`. When it is on, `.mcp.json` gets the server pinned to one version, and its key comes only from the environment variable that `api_key_env` names. The text of each docs query leaves the machine for context7.com. Never put code, client names or secrets in a query.
+
+### Limits
+
+- The AI fallback, the host probes against real servers, `--fix` on a real Docker and the Playwright install were tested with fakes and a local HTTP server only.
+- The YAML reader covers what CI and compose files use. It does not resolve GitLab `!reference` tags or remote includes. The report lists remote includes as not readable.
+- Windows is not tested.
+
 ## Code standard (1.1.0)
 
 The plugin enforces a code standard: monorepo by default, a single-service variant, language profiles, and pass/fail checks.

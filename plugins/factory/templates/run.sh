@@ -31,6 +31,7 @@ command -v node >/dev/null 2>&1 || {
 # top, follow and monitor show the agents at work. factory/monitor.mjs holds them: they need the terminal on stdin.
 case "$1" in
   top | follow | monitor) exec node "$(dirname "$0")/monitor.mjs" "$@" ;;
+  doctor) exec node "$(dirname "$0")/doctor.mjs" "$@" ;;
 esac
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
