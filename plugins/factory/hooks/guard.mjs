@@ -1,10 +1,11 @@
 // Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket and retro sessions.
 // Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch.
+// Mode "read": Read, Grep and Glob. Bash commands that read files get the same read check in mode "bash".
 // Exit 2 with a reason on stderr blocks the tool call. Exit 0 lets the normal permission rules decide.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 
 const mode = process.argv[2];
 const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
@@ -63,11 +64,12 @@ function checkWriteTarget(path, { allowTemp = false } = {}) {
   }
 }
 
-// run.sh watch and run.sh retro start sessions. Only a person starts them, never a session.
-const PERSON_ONLY = new Set(['watch', 'retro']);
+// run.sh watch and run.sh retro start sessions. run.sh resume and run.sh split answer a needs-human ticket: they raise
+// budgets and reset gate rounds. Only a person runs them, never a session.
+const PERSON_ONLY = new Set(['watch', 'retro', 'resume', 'split']);
 
 function checkPersonOnly(command) {
-  if (/(\$\(|`)[^)`]*\brun\.sh['"]?\s+['"]?(watch|retro)\b/.test(command)) deny('a session never starts run.sh watch or run.sh retro. A person runs them.');
+  if (/(\$\(|`)[^)`]*\brun\.sh['"]?\s+['"]?(watch|retro|resume|split)\b/.test(command)) deny('a session never starts run.sh watch, retro, resume or split. A person runs them.');
   for (const segment of segments(command)) {
     const ws = words(expand(segment));
     for (let i = 0; i < ws.length - 1; i++) {
@@ -228,32 +230,165 @@ function checkSegment(segment) {
       deny(`${name} into ${target} leaves the worktree ${worktree}.`);
     }
   };
-  if (name === 'cd' && rest[0]) checkDir(rest[0]);
+  if ((name === 'cd' || name === 'pushd') && rest[0]) checkDir(rest[0]);
+  for (const target of readTargets(ws)) checkReadTarget(target, `\`${segment.length > 80 ? `${segment.slice(0, 77)}...` : segment}\``);
   if (name === 'git') {
     const at = rest.indexOf('-C');
     if (at >= 0 && rest[at + 1]) checkDir(rest[at + 1]);
   }
 }
 
+// ---------- Read guard ----------
+// A session reads what its ticket needs and nothing else on the machine: its worktree, the factory folder of the main
+// checkout (tickets, logs, memory, archive), the plugin, the temp folder, package and toolchain caches in the home
+// folder, system folders, and the folders read_roots in factory/config.json names. Other projects stay unread.
+
+const SYSTEM_DIRS = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libexec', '/etc', '/opt', '/dev', '/proc', '/sys', '/nix', '/snap', '/System', '/Library', '/Applications'];
+// Caches every project shares, below the home folder. They hold packages and toolchains, no project's own files.
+const TOOLCHAIN_DIRS = ['.npm', '.nvm', '.volta', '.fnm', '.bun', '.deno', '.yarn', '.pnpm-store', '.local/share/pnpm', 'Library/pnpm', '.cache', 'go/pkg/mod', '.m2', '.gradle', '.cargo', '.rustup', '.pyenv', '.rbenv', '.sdkman', '.asdf', '.local/share/mise', 'sdk', '.jdks', '.dotnet', '.nuget', '.claude/plugins'];
+const userHome = () => process.env.HOME || homedir();
+
+function readConfig() {
+  try {
+    return JSON.parse(readFileSync(`${home}/factory/config.json`, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+let readRootList = null;
+function readRoots() {
+  if (readRootList) return readRootList;
+  const extra = (Array.isArray(readConfig().read_roots) ? readConfig().read_roots : []).map((dir) => resolve(home, String(dir)));
+  readRootList = [
+    worktree,
+    `${home}/factory`,
+    ...tempDirs,
+    ...SYSTEM_DIRS,
+    ...TOOLCHAIN_DIRS.map((dir) => resolve(userHome(), dir)),
+    process.env.CLAUDE_PLUGIN_ROOT,
+    process.env.FACTORY_PLUGIN_DIR,
+    ...extra,
+  ]
+    .filter(Boolean)
+    .map((dir) => real(dir));
+  return readRootList;
+}
+
+function checkReadTarget(path, what) {
+  if (!path) return;
+  const target = real(path);
+  if (readRoots().some((root) => inside(target, root))) return;
+  deny(
+    `${what} would read ${target}, outside the folders this session may read: the worktree ${worktree}, ${home}/factory, ` +
+      'the plugin, the temp folder, toolchain caches and system folders. Read the worktree copy instead. ' +
+      'A project that needs another folder lists it in read_roots in factory/config.json.',
+  );
+}
+
+// Commands that read every operand, commands whose first operand is a pattern or a program, commands that read all
+// operands but the last, and prefixes that run the next word as the command.
+const READ_ALL = new Set(['cat', 'head', 'tail', 'less', 'more', 'ls', 'wc', 'diff', 'cmp', 'comm', 'tree', 'stat', 'file', 'du', 'bat', 'nl', 'sort', 'uniq', 'tac', 'strings', 'xxd', 'od', 'hexdump', 'cut', 'paste', 'readlink', 'realpath', 'md5', 'md5sum', 'shasum', 'sha1sum', 'sha256sum', 'source', '.']);
+const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk', 'gawk', 'jq', 'yq', 'fd']);
+const COPY_SOURCES = new Set(['cp', 'rsync', 'install', 'ln', 'scp']);
+const WRAPPERS = new Set(['time', 'nice', 'nohup', 'command', 'builtin', 'exec', 'env', 'xargs']);
+
+// The operands of a pattern-first command that name files: past the pattern, unless -e or -f gave it. A -f value is a file.
+function patternCommandFiles(name, args) {
+  const files = [];
+  const operands = [];
+  let given = false;
+  for (let i = 0; i < args.length; i++) {
+    const w = args[i];
+    if (w === '--') {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (/^(-e|--regexp|--expression)$/.test(w)) {
+      given = true;
+      i++;
+    } else if (/^(--regexp|--expression)=|^-e./.test(w)) given = true;
+    else if (/^(-f|--file|--from-file)$/.test(w)) {
+      given = true;
+      if (args[i + 1] !== undefined) files.push(args[++i]);
+    } else if (/^(--file|--from-file)=/.test(w)) {
+      given = true;
+      files.push(w.slice(w.indexOf('=') + 1));
+    } else if ((name === 'awk' || name === 'gawk') && /^-[Fv]$/.test(w)) i++;
+    else if (!w.startsWith('-')) operands.push(w);
+  }
+  return [...files, ...(given ? operands : operands.slice(1))];
+}
+
+// The files a Bash segment reads by name: input redirects and the file operands of the commands above.
+function readTargets(ws) {
+  const targets = [];
+  const plain = [];
+  for (let i = 0; i < ws.length; i++) {
+    if (ws[i] === '<') {
+      if (ws[i + 1] !== undefined) targets.push(ws[++i]);
+    } else if (/^<[^<(]/.test(ws[i])) targets.push(ws[i].slice(1));
+    else plain.push(ws[i]);
+  }
+  let rest = withoutEnvAssignments(splitRedirects(plain).plain);
+  while (rest.length && WRAPPERS.has(basename(rest[0]))) {
+    rest = rest.slice(1);
+    while (rest.length && (rest[0].startsWith('-') || /^[A-Za-z_]\w*=/.test(rest[0]))) rest = rest.slice(1);
+  }
+  const [command, ...args] = rest;
+  const name = basename(command ?? '');
+  const operands = args.filter((w) => !w.startsWith('-'));
+  if (READ_ALL.has(name)) targets.push(...operands);
+  else if (COPY_SOURCES.has(name)) targets.push(...operands.slice(0, -1));
+  else if (PATTERN_FIRST.has(name)) targets.push(...patternCommandFiles(name, args));
+  else if (name === 'find') {
+    for (const w of args) {
+      if (/^[-(!)]/.test(w)) break;
+      targets.push(w);
+    }
+  }
+  return targets;
+}
+
+// The fixed folder in front of the first wildcard of a Glob pattern.
+function globBase(pattern) {
+  const parts = pattern.split('/');
+  const at = parts.findIndex((part) => /[*?[{]/.test(part));
+  return (at < 0 ? parts : parts.slice(0, at)).join('/') || '/';
+}
+
+const expandHome = (path) => (path === '~' || path.startsWith('~/') ? `${userHome()}${path.slice(1)}` : path);
+
 const QA_COMMANDS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'find', 'pwd', 'date', 'echo', 'diff', 'cd']);
 const QA_GIT = new Set(['status', 'diff', 'log', 'show', 'rev-parse']);
 
+const listOf = (value) => (Array.isArray(value) ? value : [value]).map((v) => String(v ?? '').trim()).filter(Boolean);
+
+// A permission pattern such as "npm run test:pure -w backend -- *" or "Bash(npx vitest run *)" against a command line.
+function matchesPattern(line, pattern) {
+  const body = /^Bash\(([^]*)\)$/.exec(pattern)?.[1] ?? pattern;
+  if (body.endsWith(':*')) return line === body.slice(0, -2) || line.startsWith(`${body.slice(0, -2)} `);
+  return new RegExp(`^${body.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`).test(line);
+}
+
 function checkQa(command) {
-  const allowed = [config().commands?.test, config().commands?.lint].filter(Boolean);
+  const c = config().commands ?? {};
+  const allowed = [...listOf(c.test), ...listOf(c.test_fast), ...listOf(c.lint), ...listOf(c.typecheck)];
+  const targeted = listOf(c.test_targeted);
   if (/\$\(|`/.test(command)) deny('qa may not use command substitution.');
   for (const segment of segments(command)) {
     const { plain, files } = splitRedirects(words(expand(segment)));
     if (files.some((f) => f !== '/dev/null')) deny('qa may not write files. Remove the redirect.');
     const ws = withoutEnvAssignments(plain);
     const line = ws.join(' ');
-    if (allowed.some((c) => line === c || line.startsWith(`${c} `))) continue;
+    if (allowed.some((c) => line === c || line.startsWith(`${c} `)) || targeted.some((p) => matchesPattern(line, p))) continue;
     const [name, ...rest] = ws;
     if (name === 'git' && QA_GIT.has(rest.find((w) => !w.startsWith('-')))) continue;
     if (name === 'find' && rest.some((w) => /^-(exec|execdir|ok|okdir|delete|fprint)/.test(w))) {
       deny('qa may not run find with -exec, -ok or -delete.');
     }
     if (QA_COMMANDS.has(name)) continue;
-    deny(`qa may run only the test command, the lint command and read-only commands. Blocked: ${segment}`);
+    deny(`qa may run only the test, fast test, targeted test, typecheck and lint commands and read-only commands. Blocked: ${segment}`);
   }
 }
 
@@ -405,9 +540,10 @@ function checkCommitTitle(command) {
   if (problem) deny(`the commit title breaks the code standard: ${problem}. Title: "${title}"`);
 }
 
+// The commit guard runs commands.test_fast, or commands.test when no fast command is set. The gate runs the full one.
 function runTests() {
   const settings = config();
-  const testCommand = settings.commands?.test;
+  const testCommand = String(settings.commands?.test_fast || settings.commands?.test || '').trim();
   if (!testCommand) deny('factory/config.json has no test command, so the commit cannot be checked.');
   const seconds = Math.min(Number(settings.test_timeout_seconds) || 600, 840);
   const run = spawnSync('/bin/sh', ['-c', testCommand], {
@@ -429,6 +565,15 @@ function runTests() {
 if (mode === 'scope') {
   const path = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
   if (path) checkWriteTarget(path);
+  process.exit(0);
+}
+
+if (mode === 'read') {
+  const ti = input.tool_input ?? {};
+  const tool = String(input.tool_name || 'Read');
+  for (const key of ['file_path', 'notebook_path', 'path']) if (ti[key]) checkReadTarget(expandHome(String(ti[key])), tool);
+  const pattern = expandHome(String(ti.pattern ?? ''));
+  if (tool === 'Glob' && isAbsolute(pattern)) checkReadTarget(globBase(pattern), tool);
   process.exit(0);
 }
 
