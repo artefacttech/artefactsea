@@ -387,3 +387,27 @@ test('run.sh top, follow and monitor reach monitor.mjs, and refuse inside a fact
   assert.equal(run(['follow', '../x']).status, 2, 'an id is no path');
   assert.equal(run(['follow', 'T-404']).status, 1, 'an unknown ticket');
 });
+
+test('the PR column shows "local" for a local PR, without the quotes a session may write, and no agent is labelled general-purpose', () => {
+  const home = project();
+  ticket(home, 'T-001', { status: 'pr-open', pr: '"local: factory/logs/T-001-pr.md"' });
+  ticket(home, 'T-002', { status: 'pr-open', pr: "'https://github.com/acme/pilot/pull/2'" });
+  const frame = monitor(home, ['top', '--once', '--width', '200']);
+  assert.equal(frame.status, 0, frame.stderr);
+  const lines = frame.stdout.split('\n');
+  assert.match(lines.find((line) => /^1 +T-001 /.test(line)), / local$/, 'a local PR reads "local"');
+  assert.match(lines.find((line) => /^2 +T-002 /.test(line)), / https:\/\/github\.com\/acme\/pilot\/pull\/2$/, 'the quotes are gone');
+
+  // A subagent whose launch is not in the log, and a launch without an agent type.
+  const state = newState();
+  const items = feed(state, [ev.init(), ev.tool(1, 'x1', 'Read', { file_path: 'src/a.js' }, 'unseen-launch')]);
+  assert.deepEqual(currentAgent(state), { key: 'unseen-launch', name: 'agent?', others: 0 });
+  items.push(...feed(state, [ev.tool(2, 'a9', 'Agent', { description: 'Look around', prompt: 'Look around.' })]));
+  assert.equal(currentAgent(state).name, 'agent?');
+  // The owning launch names the agent: a task id that a task_started event tied to a factory launch.
+  const owned = newState();
+  items.push(...feed(owned, [ev.init(), ev.agent(1, 'a1', 'coder', 'Build T-001'), ev.started(1, 'a1', 'coder'), ev.tool(2, 'c1', 'Bash', { command: 'ls' }, 'task-a1')]));
+  assert.equal(items.at(-1).agent, 'coder', 'the event of the task is the coder');
+  assert.equal(currentAgent(owned).name, 'coder');
+  assert.ok(!JSON.stringify(items).includes('general-purpose'), 'no agent is called general-purpose');
+});

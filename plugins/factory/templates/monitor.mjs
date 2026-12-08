@@ -144,7 +144,10 @@ export function newState({ home = '', testCommand = '' } = {}) {
   };
 }
 
-const shortName = (type) => String(type || 'general-purpose').split(':').pop();
+// A launch without an agent type, or a subagent whose launch is not in the log, is "agent?": a guess such as
+// general-purpose would name an agent the factory never launched.
+const UNKNOWN_AGENT = 'agent?';
+const shortName = (type) => (type ? String(type).split(':').pop() : UNKNOWN_AGENT);
 const nameOf = (state, key) => (key === 'main' ? 'main' : state.agents.get(key)?.name ?? 'agent');
 const contentOf = (message) => (Array.isArray(message?.content) ? message.content : []);
 const timeOf = (event) => {
@@ -162,10 +165,11 @@ function shortPath(value, state) {
   return home && path.startsWith(`${home}/`) ? `~/${path.slice(home.length + 1)}` : path;
 }
 
+// testCommand is the project's test command, or a list of them: commands.test and commands.test_fast.
 export function isTestRun(command, testCommand = '') {
   const text = String(command ?? '');
-  const own = String(testCommand ?? '').trim();
-  return (own.length > 2 && text.includes(own)) || TEST_RUN.test(text);
+  const own = (Array.isArray(testCommand) ? testCommand : [testCommand]).map((c) => String(c ?? '').trim());
+  return own.some((c) => c.length > 2 && text.includes(c)) || TEST_RUN.test(text);
 }
 
 // A tool call in plain words: "Bash: npm test", "Read src/routes.js".
@@ -202,10 +206,19 @@ export function describeCall(name, input = {}, state = {}) {
 }
 
 // A subagent whose launch is not in the log, such as in a log from an older Claude Code, gets an entry on first sight.
+// Its name comes from the owning launch when one is known: a task id of a task_started event, or a tool call whose
+// input names the agent type. Otherwise from the event, else "agent?".
 function agentFor(state, key, event) {
   let agent = state.agents.get(key);
+  const owning = agent ? null : state.agents.get(state.tasks.get(key));
+  if (owning) {
+    state.agents.set(key, owning);
+    return owning;
+  }
   if (!agent) {
-    agent = { key, name: shortName(event?.subagent_type), task: '', started: state.time, done: false, background: false, parent: 'main' };
+    const owner = state.calls.get(key);
+    const type = event?.subagent_type || owner?.subagent_type;
+    agent = { key, name: shortName(type), task: '', started: state.time, done: false, background: false, parent: owner?.key ?? 'main' };
     state.agents.set(key, agent);
     state.order.push(key);
   }
@@ -301,7 +314,8 @@ function onAssistant(state, event, key, item) {
         continue;
       }
       const text = describeCall(block.name, input, state);
-      state.calls.set(block.id, { key, name: block.name, text, test: block.name === 'Bash' && isTestRun(input.command, state.testCommand) });
+      const subagentType = typeof input.subagent_type === 'string' ? input.subagent_type : '';
+      state.calls.set(block.id, { key, name: block.name, text, test: block.name === 'Bash' && isTestRun(input.command, state.testCommand), subagent_type: subagentType });
       state.actions.set(key, { text, time: state.time, call: block.id });
       items.push(item(who, 'tool', text));
     } else if (block?.type === 'text' && String(block.text ?? '').trim()) {
@@ -511,10 +525,15 @@ function parseTicket(file) {
   if (text.startsWith('---\n') && end > 0) {
     for (const line of text.slice(4, end).split('\n')) {
       const match = /^([a-z_]+):[ \t]*(.*)$/.exec(line);
-      if (match) fields[match[1]] = match[2].trim();
+      if (match) fields[match[1]] = unquote(match[2].trim());
     }
   }
   return { ...fields, id: fields.id || basename(file, '.md'), text };
+}
+
+// A YAML scalar without its quotes. A session may write pr: "local: factory/logs/T-001-pr.md".
+function unquote(value) {
+  return value.length > 1 && /^"[^]*"$|^'[^]*'$/.test(value) ? value.slice(1, -1) : value;
 }
 
 function listTickets(dir) {
@@ -651,9 +670,10 @@ export function paths(home = process.env.FACTORY_HOME || resolve(dirname(SCRIPT)
 
 export function context(home) {
   const p = paths(home);
-  let testCommand = '';
+  let testCommand = [];
   try {
-    testCommand = String(JSON.parse(readFileSync(p.config, 'utf8')).commands?.test ?? '');
+    const commands = JSON.parse(readFileSync(p.config, 'utf8')).commands ?? {};
+    testCommand = [commands.test, commands.test_fast].map((c) => String(c ?? '')).filter(Boolean);
   } catch {}
   return { paths: p, testCommand, readers: new Map(), spent: null };
 }
@@ -736,6 +756,8 @@ function fit(segments, width, paint) {
 }
 
 const prNumber = (pr) => /(\d+)\/?$/.exec(pr)?.[1];
+// A local-mode PR is a description file, "local: factory/logs/<id>-pr.md". The PR column shows "local".
+const isLocalPr = (pr) => /^local:/.test(pr);
 
 const COLUMNS = [
   { key: 'n', title: '#' },
@@ -767,7 +789,7 @@ function cells(row, index, prShort) {
     cost,
     gate: row.gate ? String(row.gate) : '-',
     line: row.line,
-    pr: prShort && row.pr ? `#${prNumber(row.pr) ?? row.pr}` : row.pr,
+    pr: isLocalPr(row.pr) ? 'local' : prShort && row.pr ? `#${prNumber(row.pr) ?? row.pr}` : row.pr,
   };
 }
 
