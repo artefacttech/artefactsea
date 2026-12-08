@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.2 (2026-12-08)
+
+Fixes from the first real post-merge run on the pilot, where both tickets stopped for a human.
+
+- `run.sh` rebases a stale ticket onto the base branch before its session, outside the sandbox. Inside the sandbox the rebase could not write the `.claude/` files the base changed, and `git fetch` could not reach a private repository. A rebase that stops on conflicts stays in progress, and the Work log names the files for the coder. Sessions no longer fetch or rebase: when the base moves during a session, the session marks the ticket stale.
+- Ticket sessions may listen on localhost (`allowLocalBinding`), so tests that start a server no longer hang on macOS. `"sandbox_local_binding": false` in `factory/config.json` turns it off.
+- Sessions run with `GIT_EDITOR=true`, so `git rebase --continue` never waits for an editor.
+
 ## 1.1.1 (2026-12-08)
 
 Fixes from the first post-merge proof run (dependency release, stale rebase, gate limit) in a throwaway repository.
