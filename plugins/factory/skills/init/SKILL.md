@@ -52,47 +52,46 @@ Run `git switch -c factory/init`.
 
 ### 4. Write the project tree
 
-1. **`.claude/settings.json`.** Read `${CLAUDE_PLUGIN_ROOT}/templates/settings.json`.
-   - Replace `{{TEST_COMMAND}}`, `{{LINT_COMMAND}}`, `{{BUILD_COMMAND}}`, `{{INSTALL_COMMAND}}` and `{{DEFAULT_BRANCH}}`.
-   - Drop every rule whose command is empty.
-   - Drop every deny rule that matches one of the project's own commands, for example `Bash(npx *)` when the test command starts with `npx`. Record each dropped rule as an assumption.
-   - Merge into the existing file: union the allow and deny lists without duplicates, keep every other key, and add `enabledPlugins` and `extraKnownMarketplaces`.
-2. **`.claude/skills/repo-conventions/SKILL.md`** from `${CLAUDE_PLUGIN_ROOT}/templates/repo-conventions.md`. Fill every `{{...}}`. Delete the placeholder comment. Keep the block between `<!-- codegraph:start -->` and `<!-- codegraph:end -->` only when CodeGraph is installed.
-3. **`factory/config.json`** from `templates/config.json`. Fill `git_host`, `default_branch` and the four commands. Set `budgets_usd`, a free port range in `slots.base_port`, the `env_file` the app and tests read, and `slot_env` lines with `{port}` and `{slot}`, for example `PORT={port}` and `DB_PATH=./data/slot-{slot}.db`. When tests need a database server, set `slot_setup_command` to create the slot's database and `slot_teardown_command` to drop it, for example `createdb app_test_{slot}` and `dropdb --if-exists app_test_{slot}`. Leave both empty for a file database inside the worktree.
-4. **Copies from `${CLAUDE_PLUGIN_ROOT}/templates/`:**
-   - `run.sh` to `factory/run.sh`, with `{{VERSION}}` replaced by the plugin version. Run `chmod +x factory/run.sh`.
-   - `ticket.md` to `factory/tickets/_TEMPLATE.md`.
-   - `prices.json` to `factory/prices.json`.
-   - `session-settings.json` to `factory/session-settings.json`.
-   - `integrations/board_sync.sh` and `integrations/jira.md` to `factory/integrations/`. Run `chmod +x` on `board_sync.sh`.
-5. **`factory/README.md`** from `templates/factory-README.md`. Fill the facts, the assumptions and the CodeGraph decision.
-6. **`factory/VERSION`** with the plugin version on one line.
-7. **Empty state:**
-   - `factory/memory/INDEX.md`, empty.
-   - `factory/archive/.gitkeep` and `factory/seeds/.gitkeep`.
-   - `factory/usage.csv` with one header line: `ticket_id,session_id,agent,model,input,output,cache_read,cache_create,started,finished,agent_id,cache_create_1h,cost_usd`.
-8. **`docs/adr/` and `CONTEXT.md`**, only when they are missing:
-   - `docs/adr/README.md`: `# Architecture decisions` and the line "One file per decision: NNNN-title.md."
-   - `CONTEXT.md`: `# Context` and the line "The domain language of this product. One term per line: the term and its meaning."
-9. **`.gitignore`.** Add each missing line: `factory/tickets/T-*.md`, `factory/logs/`, `factory/.obsidian/`, `factory/.usage.lock/`, `factory/.retro.lock`, the `env_file` from `factory/config.json`, and `.codegraph/` when CodeGraph is installed.
-10. **Code standard.**
-   - Copy `${CLAUDE_PLUGIN_ROOT}/standards/code-standard.md` to `docs/conventions/code-standard.md`, `${CLAUDE_PLUGIN_ROOT}/templates/rules/code-standard.md` to `.claude/rules/code-standard.md`, and `${CLAUDE_PLUGIN_ROOT}/templates/standard-check.mjs` to `factory/standard-check.mjs`.
-   - When the repository has `.factory-standard.json` (written by `/factory:scaffold`), copy its block into `standard` in `factory/config.json` and delete the file. The mode is then `gate`.
-   - Otherwise keep `mode: report`. Fill a command in `standard.commands` only when the repository has a matching task, for example `make lint` when the Makefile has a `lint` target. Leave the others empty: an empty command is reported as "not configured".
-   - Run `node factory/standard-check.mjs` once and copy its summary into the "Code standard" section of `factory/README.md`.
-11. Run `factory/run.sh board`.
+`${CLAUDE_PLUGIN_ROOT}/templates/init/render.mjs` writes the files of steps 4 to 6. You write only the facts file.
+
+1. Read the comment at the top of `render.mjs`. It defines the facts file: every key, its type and its default.
+2. Run `mkdir -p factory/logs`. Write the confirmed facts of step 2 to `factory/logs/init-facts.json`. Follow these rules:
+   - `commands` holds all four commands. Use `""` for a command the project lacks.
+   - `slots.base_port` starts a free port range. `env_file` is the file the app and tests read. `slot_env` holds lines with `{port}` and `{slot}`, for example `PORT={port}` and `DB_PATH=./data/slot-{slot}.db`.
+   - When tests need a database server, set `slot_setup_command` to create the slot's database and `slot_teardown_command` to drop it, for example `createdb app_test_{slot}` and `dropdb --if-exists app_test_{slot}`. Leave both empty for a file database inside the worktree.
+   - `standard_commands` gets a command only when the repository has a matching task, for example `make lint` when the Makefile has a `lint` target. Leave the others empty: an empty command is reported as "not configured". A repository with `.factory-standard.json` needs none.
+   - `budgets_usd` holds the budgets the user confirmed.
+   - Leave out `codegraph` to follow the 300-file rule of step 5. Set it only when the user decided otherwise.
+   - `vendor` is `true` in vendor mode.
+   - `assumptions` holds every assumption, one string each.
+3. Run `node "${CLAUDE_PLUGIN_ROOT}/templates/init/render.mjs" --root . --facts factory/logs/init-facts.json`.
+   - Exit 2 is a facts problem. Each problem prints as one `render: facts:` line. Correct the file and run again. Nothing was written.
+   - Exit 1 means a step failed. Show the error and stop.
+4. Show the user the printed lines. Each file prints as `created`, `updated`, `merged`, `kept` or `deleted`. The script never overwrites a project file, so a `kept` file keeps the project's content.
+
+`render.mjs` does the following. It never branches, commits, pushes or runs the test command.
+
+1. **`.claude/settings.json`** from `templates/settings.json`, with the commands and the default branch. It drops every rule whose command is empty. It drops every deny rule that would block a project command, for example `Bash(npx *)` when the test command starts with `npx`, and records the drop as an assumption. It merges into the existing file: it unions the allow and deny lists, keeps every other key, and adds `enabledPlugins`, `extraKnownMarketplaces` and `attribution`.
+2. **`.claude/skills/repo-conventions/SKILL.md`** from `templates/repo-conventions.md`, with every placeholder filled and the placeholder comment removed. The CodeGraph section stays only when CodeGraph is on.
+3. **`factory/config.json`** from `templates/config.json`, with the facts.
+4. **Copies:** `factory/run.sh` with the plugin version, `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`, `factory/integrations/board_sync.sh` and `factory/integrations/jira.md`. `run.sh` and `board_sync.sh` are executable.
+5. **`factory/README.md`** with the facts table, the assumptions, the CodeGraph decision and the first standard check.
+6. **`factory/VERSION`** with the plugin version.
+7. **Empty state:** `factory/memory/INDEX.md`, `factory/archive/.gitkeep`, `factory/seeds/.gitkeep`, and `factory/usage.csv` with its header line.
+8. **`docs/adr/README.md` and `CONTEXT.md`**, only when the folder in `adr_path` and the file in `context_path` are missing.
+9. **`.gitignore`:** each missing line of `factory/tickets/T-*.md`, `factory/logs/`, `factory/.obsidian/`, `factory/.usage.lock/`, `factory/.retro.lock`, the `env_file`, and `.codegraph/` when CodeGraph is on.
+10. **Code standard.** It copies `docs/conventions/code-standard.md`, `.claude/rules/code-standard.md` and `factory/standard-check.mjs`. When the repository has `.factory-standard.json` (written by `/factory:scaffold`), its block becomes `standard` in `factory/config.json` with mode `gate`, and the file is deleted. Otherwise the mode is `report` with the `standard_commands` of the facts. It runs `node factory/standard-check.mjs` once and writes the summary into the "Code standard" section of `factory/README.md`.
+11. It runs `factory/run.sh board`.
 
 ### 5. CodeGraph
 
-- Over 300 source files:
-  - Copy `${CLAUDE_PLUGIN_ROOT}/templates/mcp.json` into `.mcp.json`. When `.mcp.json` exists, add the `codegraph` server to its `mcpServers`.
-  - Set `codegraph: true` in `factory/config.json`.
-  - Run `codegraph_index_command` from `factory/config.json` in the root. The first run downloads about 300 MB.
-- Otherwise write in `factory/README.md`: "CodeGraph skipped: N source files, under 300."
+- CodeGraph is on over 300 source files, unless the facts say otherwise.
+- When it is on, `render.mjs` adds the `codegraph` server of `templates/mcp.json` to `.mcp.json` and sets `codegraph: true` in `factory/config.json`. It never runs the indexer. Run `codegraph_index_command` from `factory/config.json` in the root. The first run downloads about 300 MB.
+- When it is off, `render.mjs` writes "CodeGraph skipped: N source files, under 300." into `factory/README.md`.
 
 ### 6. CLAUDE.md
 
-Add at most 5 lines. Create the file when it is missing.
+`render.mjs` adds at most 3 lines to `CLAUDE.md`. It creates the file when it is missing.
 
 ```
 ## Factory
@@ -100,7 +99,7 @@ This project uses the factory plugin. Read factory/README.md before any factory 
 @AGENTS.md
 ```
 
-Keep the `@AGENTS.md` line only when `AGENTS.md` exists and `CLAUDE.md` does not import it yet.
+It adds the first two lines only when `CLAUDE.md` does not mention `factory/README.md` yet. It adds `@AGENTS.md` only when `AGENTS.md` exists and `CLAUDE.md` does not import it yet.
 
 ### 7. Commit and push
 
@@ -132,11 +131,11 @@ Tell the user to merge `factory/init` first, then the smoke test PRs. GitHub mov
 2. Show the entries of `${CLAUDE_PLUGIN_ROOT}/CHANGELOG.md` between the two versions.
 3. Run `git fetch origin` and `git switch -c factory/upgrade-<version> origin/<default branch>`.
 4. In a vendored project, replace `vendor/claude-plugins/` with the new version first (section D step 1).
-5. Refresh from the templates: `factory/run.sh` (with the version), `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`, `factory/standard-check.mjs`, `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. Refresh `factory/integrations/board_sync.sh` only while it is still the placeholder.
-6. Merge new permission rules into `.claude/settings.json` as in A4.1. Add rules. Never remove a rule the team added.
-7. Add to `factory/config.json` every key the template has and the file lacks. Change no existing value. A project upgraded from 1.0.0 gets the `standard` block in `report` mode.
-8. Leave `factory/memory/`, tickets, `factory/archive/`, `factory/usage.csv`, `factory/BOARD.md` and the `repo-conventions` skill untouched.
-9. When `factory/memory.md` exists, split it into topic notes as FACTORY_BUILD.md B6.6 describes, write `factory/memory/INDEX.md`, run `factory/run.sh memcheck`, and delete `factory/memory.md`.
+5. Run `node "${CLAUDE_PLUGIN_ROOT}/templates/init/render.mjs" --root . --mode upgrade`. It takes no facts file: it reads the commands and the default branch from `factory/config.json`. Show the user the printed lines. Exit 1 or 2 means it stopped: show the error and stop. The script refreshes `factory/run.sh` (with the version), `factory/tickets/_TEMPLATE.md`, `factory/prices.json`, `factory/session-settings.json`, `factory/standard-check.mjs`, `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. It refreshes `factory/integrations/board_sync.sh` only while it is still the placeholder.
+6. The script merges new permission rules into `.claude/settings.json` as in A4.1. It adds rules. It never removes a rule the team added.
+7. The script adds to `factory/config.json` every key the template has and the file lacks. It changes no existing value. A project upgraded from 1.0.0 gets the `standard` block in `report` mode.
+8. The script leaves `factory/memory/`, tickets, `factory/archive/`, `factory/usage.csv`, `factory/BOARD.md`, `factory/README.md` and the `repo-conventions` skill untouched. Leave them untouched too.
+9. When the script prints `factory/memory.md exists`, split that file into topic notes as FACTORY_BUILD.md B6.6 describes, write `factory/memory/INDEX.md`, run `factory/run.sh memcheck`, and delete `factory/memory.md`. The split needs judgement, so the script leaves it to you.
 10. Write the new version to `factory/VERSION`. Commit, push, and open a PR. Never merge.
 
 ## D. --vendor
@@ -145,8 +144,8 @@ For a repository that may not load an outside marketplace.
 
 1. Copy `${CLAUDE_PLUGIN_ROOT}/` to `vendor/claude-plugins/plugins/factory/`. Write `vendor/claude-plugins/.claude-plugin/marketplace.json` with name `artefactsea`, the owner from the plugin's `author`, and one plugin `factory` with source `./plugins/factory`.
 2. Register and install from the copy: `claude plugin marketplace add ./vendor/claude-plugins --scope project`, then `claude plugin install factory@artefactsea --scope project`.
-3. In A4.1, set `extraKnownMarketplaces.artefactsea.source` to `{"source": "directory", "path": "./vendor/claude-plugins"}`.
-4. Write `<version> vendored from <commit>` to `factory/VERSION`. The commit is `git -C "${CLAUDE_PLUGIN_ROOT}" rev-parse HEAD` when the plugin folder is a git checkout, otherwise `unknown`.
+3. Set `vendor: true` in the facts file of A4. `render.mjs` then sets `extraKnownMarketplaces.artefactsea.source` to `{"source": "directory", "path": "./vendor/claude-plugins"}`.
+4. With `vendor: true`, `render.mjs` writes `<version> vendored from <commit>` to `factory/VERSION`. The commit is `git -C "${CLAUDE_PLUGIN_ROOT}" rev-parse HEAD` when the plugin folder is a git checkout, otherwise `unknown`.
 
 ## Never
 
