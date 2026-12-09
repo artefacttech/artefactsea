@@ -30,7 +30,7 @@ Open `claude` once in the project root before the first factory run, and accept 
 2. **Ask for work:** `/factory:new` with what you want. It writes the tickets, and the watcher starts them.
 3. **Open the console:** `factory/run.sh console`. One tmux session holds the board, the inbox and every ticket that waits for you.
 4. **Answer the inbox:** the `inbox` window runs `/factory:inbox`. It asks one question per item and carries out your answer with `run.sh`.
-5. **Merge:** `factory/run.sh approve <id>` merges a local PR with one command. A host PR merges with one click on the host. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
+5. **Merge:** `factory/run.sh approve <id>` merges a PR with one command, a local one or one on the git host, after a test run on the merge result. A click on the host counts too. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
 6. **Read the digest:** `factory/run.sh digest` lists what the policy merged since yesterday, each with the command that reverts it.
 
 ## Normal mode and vendor mode
@@ -636,7 +636,18 @@ Code merges, never an agent. A person merges with one command, or the merge poli
 factory/run.sh approve <id>
 ```
 
-The person's one-command merge of a local-mode PR. The ticket is `pr-open` or `stale`, and no session works on it.
+The person's one-command merge of an open PR, local or on the git host, in any merge mode. The ticket is `pr-open` or `stale`, and no session works on it. It takes the merge policy's rules below, and sets aside the ones a person may waive:
+
+| Rule | approve |
+|---|---|
+| Gate, CI of a host PR, the merge-result test | always hold |
+| Rounds, Budget, Protected paths | set aside, each named in the output and the Work log |
+| A merge the policy tried and the host refused | tried again |
+| `mode` `manual` | approve merges anyway |
+
+For a host PR it reads the CI state from the host at that moment, so it needs no watcher. A head without checks counts as no CI.
+
+A local PR:
 
 1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
 2. It builds the merge commit with `git merge-tree --write-tree` and `git commit-tree`, without a checkout: the base as first parent, the branch as second, and the message `Merge branch 'factory/<id>' into '<base>'`. This needs git 2.38 or later.
@@ -653,7 +664,24 @@ Revert it with: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
 The tickets that wait for T-004 start at the next watcher tick.
 ```
 
-A host PR merges on the host. `approve` says so and exits 1: one click on the host, and the watcher marks the ticket merged, starts the tickets that wait for it and runs the retro. `approve` never calls the host. One merge runs at a time: `factory/.sessions/merge.lock`.
+A host PR:
+
+1. It fetches the base and the PR's branch from origin, and stops when the host has the PR no longer open.
+2. It builds the merge of that head and the base and tests it as for a local PR. A test it passed before for the same pair and commands counts.
+3. It calls the host's merge through the adapter, with the tested head and `merge.method`. The host's own rules, such as an approving review, still decide: a refusal stops it with the host's reason.
+4. It marks the ticket `merged`, with the merge commit the host reports and its revert command, and makes the other open PRs stale as after any merge.
+
+```
+$ factory/run.sh approve T-008
+Set aside by your approve: it changes the protected path db/migrations/**: db/migrations/001_add_limits.sql.
+T-008: testing the merge of factory/T-008 into main in a temporary worktree. The full test command runs first.
+T-008 is merged into main as 9c41d07 on the host, https://github.com/acme/pilot/pull/8.
+The full test command passed on the merge result.
+Revert it with: git revert -m 1 9c41d07e2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e
+The tickets that wait for T-008 start at the next watcher tick.
+```
+
+A host that cannot be reached stops `approve` with the host's error and changes nothing: run it again later. One merge runs at a time: `factory/.sessions/merge.lock`.
 
 ### The merge policy
 
@@ -698,7 +726,7 @@ A host PR gets the merge-result test of `approve` first. `run.sh` fetches the PR
 
 `method` picks how the host merges: `merge`, the default, makes a merge commit, and `squash` one squashed commit. A local PR always gets a merge commit. No call deletes the branch. The calls live in the adapters inside `run.sh`, never in a CLI verb.
 
-A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The same branch head and base pair is never sent again, so a refusal is no loop.
+A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The watcher never sends the same branch head and base pair again, so a refusal is no loop. `factory/run.sh approve <id>` sends it again once the host's rules are met.
 
 What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
 

@@ -118,7 +118,7 @@ test('approve on a rebase conflict sends the ticket back stale, and without an o
   assert.equal(field(q, 'T-001', 'status'), 'merged');
 });
 
-test('approve is refused inside a factory session, for a host PR, for a ticket without a PR, and the session rules deny it', () => {
+test('approve is refused inside a factory session, also for a host PR, and for a ticket without a PR, and the session rules deny it', () => {
   const p = project();
   localPr(p, 'T-001', { 'feature.txt': 'x\n' });
   const inSession = factory(p, ['approve', 'T-001'], { FACTORY_TICKET: 'T-009' });
@@ -126,11 +126,11 @@ test('approve is refused inside a factory session, for a host PR, for a ticket w
   assert.match(inSession.stderr, /approve is for a person\. It does not run inside a factory session\./);
   assert.equal(field(p, 'T-001', 'status'), 'pr-open');
 
-  ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2' });
-  const host = factory(p, ['approve', 'T-002']);
-  assert.equal(host.status, 1);
-  assert.match(host.stdout, /Merge it there: one click\. The watcher sees the merge at its next tick/);
-  assert.deepEqual(hostCalls(p), [], 'approve never calls the host');
+  hostPr(p, 'T-002', { 'src/b.js': 'b\n' });
+  const host = factory(p, ['approve', 'T-002'], { FACTORY_TICKET: 'T-009' });
+  assert.equal(host.status, 2);
+  assert.deepEqual(hostCalls(p), [], 'a session reaches no host merge through approve');
+  assert.equal(field(p, 'T-002', 'status'), 'pr-open');
   ticket(p, 'T-003');
   assert.match(factory(p, ['approve', 'T-003']).stderr, /T-003 has no PR yet/);
   assert.equal(factory(p, ['approve']).status, 2);
@@ -343,6 +343,88 @@ test('a watcher tick never tests the same head and base pair twice: the kept res
   assert.equal(factory(p, ['watch', '--once']).status, 0);
   assert.equal(runsOf(log), 2);
   assert.equal(hostPrOf(p, 7).merge_attempts, undefined);
+});
+
+// ---------- approve on host PRs ----------
+
+test('approve merges a host PR in manual mode: it checks the gate and CI, tests the merge result and merges on the host with the tested head', () => {
+  const p = project({ config: { notify_command: NOTIFY } });
+  const log = join(p.base, 'merge-tests.log');
+  const head = hostPr(p, 'T-008', { 'src/c.js': 'c\n' }, { fields: { title: 'Add the CSV export' } });
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  setCommands(p, { test: loggedTest(log) });
+  const r = factory(p, ['approve', 'T-008']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(runsOf(log), 1, 'the full test command ran on the merge result');
+  const pr = hostPrOf(p, 8);
+  assert.deepEqual([pr.state, pr.merged_head, pr.merged_with], ['MERGED', head, 'merge']);
+  assert.match(r.stdout, new RegExp(`T-008 is merged into main as ${pr.merge_commit.slice(0, 7)} on the host, https://github\\.com/acme/pilot/pull/8\\.`));
+  assert.match(r.stdout, new RegExp(`Revert it with: git revert -m 1 ${pr.merge_commit}`));
+  assert.equal(field(p, 'T-008', 'status'), 'merged');
+  const merged = eventsOf(p).find((e) => e.event === 'merged' && e.ticket === 'T-008');
+  assert.equal(merged.detail, `merge ${pr.merge_commit} into main by a person on the host, https://github.com/acme/pilot/pull/8. Revert: git revert -m 1 ${pr.merge_commit}`);
+  assert.ok(notified(p).some((line) => line.startsWith('merged|T-008|merged into main on the host as ')), notified(p).join('\n'));
+  assert.ok(!eventsOf(p).some((e) => e.event === 'auto-merged'), 'a person merged it, not the policy');
+});
+
+test('approve sets aside a protected path and a refusal the policy remembered, reuses a passed merge-result test, and the host still decides', () => {
+  const p = project({ config: AUTO() });
+  const log = join(p.base, 'merge-tests.log');
+  hostPr(p, 'T-001', { 'db/migrations/001_add_limits.sql': 'create table limits ();\n' });
+  hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  setCommands(p, { test: loggedTest(log) });
+  setHostPr(p, 8, { merge_refusal: 'the base branch requires 1 approving review' });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(runsOf(log), 1, 'the policy tested T-008 and left T-001 to a person');
+  assert.equal(hostPrOf(p, 1).merge_attempts, undefined);
+  assert.equal(hostPrOf(p, 8).merge_attempts, 1);
+
+  // The host still refuses: approve does not merge, and it used the kept test result.
+  const refused = factory(p, ['approve', 'T-008']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /T-008 is not merged: the host refused the merge: .*requires 1 approving review\nThe host's own rules decide a host merge\./);
+  assert.deepEqual([runsOf(log), hostPrOf(p, 8).merge_attempts], [1, 2], 'approve retries the remembered refusal, without a second test run');
+
+  // Changed commands make a new test run. The reviewer approved on the host: the merge goes through.
+  setCommands(p, { test: `true && ${loggedTest(log)}` });
+  setHostPr(p, 8, { merge_refusal: null });
+  const ok = factory(p, ['approve', 'T-008']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(runsOf(log), 2, 'a new fingerprint of the commands, a new test');
+  assert.equal(hostPrOf(p, 8).state, 'MERGED');
+
+  const migration = factory(p, ['approve', 'T-001']);
+  assert.equal(migration.status, 0, migration.stderr);
+  assert.match(migration.stdout, /^Set aside by your approve: it changes the protected path db\/migrations\/\*\*: db\/migrations\/001_add_limits\.sql\.$/m);
+  assert.equal(hostPrOf(p, 1).state, 'MERGED');
+  assert.match(ticketText(p, 'T-001'), /merged by a person with factory\/run\.sh approve on the host into main as \S+\. Revert: `[^`]+`\. It set aside: it changes the protected path db\/migrations\/\*\*/);
+});
+
+test('approve never sets aside a failed gate, red CI or a failing merge-result test, and an unreachable host is a host failure', () => {
+  const p = project();
+  const log = join(p.base, 'merge-tests.log');
+  hostPr(p, 'T-005', { 'src/a.js': 'a\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] });
+  hostPr(p, 'T-006', { 'src/b.js': 'b\n' }, { checks: [{ name: 'unit', outcome: 'fail', url: 'https://ci.example/6/unit' }] });
+  hostPr(p, 'T-007', { 'src/broken.js': 'x\n' });
+  hostPr(p, 'T-008', { 'src/c.js': 'c\n' }, { fields: { loop_count: '3', cost_usd: '9.00' } });
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  setCommands(p, { test: loggedTest(log) });
+  const gateFail = factory(p, ['approve', 'T-005']);
+  assert.equal(gateFail.status, 1);
+  assert.match(gateFail.stderr, /T-005 is not merged: the last gate round reads R1 PASS\/PASS\/FAIL\/-, not PASS\/PASS\/PASS\/ACCEPT\. approve sets aside the gate round limit, the budget and the protected paths, never the gate, CI or the merge-result test\./);
+  assert.match(factory(p, ['approve', 'T-006']).stderr, /T-006 is not merged: CI is red\./);
+  assert.equal(runsOf(log), 0, 'no test ran for a hold approve keeps');
+  const failing = factory(p, ['approve', 'T-007']);
+  assert.equal(failing.status, 1);
+  assert.match(failing.stderr, /T-007 is not merged: the test command `[^`]+` failed on the merge result:\n1 failing: broken\.js breaks the export/);
+  assert.deepEqual([5, 6, 7].map((n) => hostPrOf(p, n).merge_attempts), [undefined, undefined, undefined], 'none reached the host merge');
+
+  writeFileSync(p.state, JSON.stringify({ ...JSON.parse(readFileSync(p.state, 'utf8')), down: true }));
+  const down = factory(p, ['approve', 'T-008']);
+  assert.equal(down.status, 1);
+  assert.match(down.stderr, /the git host failed: .*i\/o timeout.* Try again when it answers\./);
+  assert.equal(field(p, 'T-008', 'status'), 'pr-open');
 });
 
 // ---------- open and console ----------

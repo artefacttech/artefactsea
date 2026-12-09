@@ -1367,7 +1367,10 @@ test('inbox lists needs-human tickets with their parsed reason and commands, PRs
   assert.deepEqual(t3.actions, [{ label: 'Resume with a note', command: 'factory/run.sh resume T-003 --note "<your answer>"' }]);
 
   assert.equal(items[3].pr, 'https://github.com/acme/pilot/pull/1');
-  assert.deepEqual(items[3].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
+  assert.deepEqual(items[3].actions, [
+    { label: 'Review T-001', command: 'factory/run.sh review T-001' },
+    { label: 'Merge T-001: you run it in a terminal', command: 'factory/run.sh approve T-001' },
+  ]);
   assert.equal(items[4].reason, 'T-004 waits for T-001 (pr-open), T-003 (needs-human) to merge.');
   assert.deepEqual(items[4].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
   assert.match(items[0].question, /^The factory spent 5\.00 USD today \(UTC \d{4}-\d\d-\d\d\), at or over daily_budget_usd 5\.00 USD\./);
@@ -1522,7 +1525,7 @@ test('review shows a local PR with its description, gate, diffstat and the comma
   ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2', ci: 'green' });
   const host = factory(p, ['review', 'T-002']);
   assert.equal(host.status, 0, host.stderr);
-  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nReview and merge it on the git host: one click\./);
+  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nMerge it with one command:\n {2}factory\/run\.sh approve T-002\nIt checks the gate and CI, runs the full test command on the merge result/);
   ticket(p, 'T-003');
   const none = factory(p, ['review', 'T-003']);
   assert.equal(none.status, 1);

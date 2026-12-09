@@ -115,5 +115,5 @@ test('run.sh inbox --json prints what skills/inbox/SKILL.md reads', () => {
   assert.equal(byTicket['needs-human T-001'].question, 'budget reached: the session spent 3.1000 USD of the 3.00 USD left. Should the ticket get more budget?');
   assert.match(byTicket['review T-003'].reason, /Not merged automatically: it changes the protected path db\/migrations\/\*\*/);
   assert.deepEqual(byTicket['review T-003'].actions.map((a) => a.command), ['factory/run.sh review T-003', 'factory/run.sh approve T-003']);
-  assert.deepEqual(byTicket['review T-004'].actions.map((a) => a.command), ['factory/run.sh review T-004']);
+  assert.deepEqual(byTicket['review T-004'].actions.map((a) => a.command), ['factory/run.sh review T-004', 'factory/run.sh approve T-004'], 'a host PR gets approve too');
 });
