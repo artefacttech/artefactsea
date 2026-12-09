@@ -1,0 +1,7 @@
+# Owners per path. Replace the team names with real teams before the first merge.
+# A new deployable adds its entrypoint folder and its brief here.
+
+*                       @{{PROD}}/maintainers
+/contracts/             @{{PROD}}/maintainers
+/db/migrations/         @{{PROD}}/maintainers
+/docs/components/       @{{PROD}}/maintainers

@@ -9,6 +9,11 @@
       "name": "factory",
       "source": "./plugins/factory",
       "description": "Agentic Software Factory: splits requests into tickets, runs each ticket through a production line and a QC gate, opens a PR, and merges it when a person approves or the merge policy allows."
+    },
+    {
+      "name": "orca-sdlc",
+      "source": "./plugins/orca-sdlc",
+      "description": "Standard skills, seven agents and a code standard for stories run through Orca, from a coordinator chat through a QC gate to a PR a person merges."
     }
   ]
 }
