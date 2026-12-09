@@ -1820,6 +1820,7 @@ function launch(ticket, dir, local, { retroOf = null, slot = null } = {}) {
     FACTORY_BASE_REF: baseRef(),
     FACTORY_LOCAL: local ? '1' : '0',
     FACTORY_RETRO: retroOf ? '1' : '0',
+    FACTORY_ASSUMPTIONS: assumptionMode(),
     GIT_EDITOR: 'true',
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
@@ -3252,6 +3253,61 @@ function gateRounds(text) {
 
 const gateLine = (round) => (round ? `R${round.round} ${GATE_AGENTS.map((a) => round.verdicts[a] ?? '-').join('/')}` : '-');
 
+// A choice the main session made on its own and flagged for a person, one line under "## Assumptions":
+// - A<n> <UTC time>: <question>. Assumed: <choice>. Why: <reason>. If wrong: <what must change>. State: <state>
+// The state is open, confirmed <who> <time> (approve), unreviewed <time> (the merge policy merged it) or
+// rejected <time>: <the person's answer> (the session, after a person's note).
+const ASSUMPTION = /^-\s*(A\d+)\s+(\S+):\s+([^]*?)\.?\s+Assumed:\s+([^]*?)\.?\s+Why:\s+([^]*?)\.?\s+If wrong:\s+([^]*?)\.?\s+State:\s+(open|confirmed|unreviewed|rejected)\b\s*([^]*)$/d;
+
+// [{ id, at, question, assumed, why, ifWrong, state, detail, malformed }]. A line that does not parse is open and
+// malformed, so the merge policy holds it for a person instead of losing it.
+function parseAssumptions(text) {
+  return sectionBody(text, 'Assumptions')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const m = ASSUMPTION.exec(line);
+      if (m) return { id: m[1], at: m[2], question: m[3], assumed: m[4], why: m[5], ifWrong: m[6], state: m[7], detail: m[8], malformed: false };
+      return { id: /^-\s*(A\d+)\b/.exec(line)?.[1] ?? 'A?', at: '', question: line.replace(/^-\s*(A\d+\s+)?/, ''), assumed: '', why: '', ifWrong: '', state: 'open', detail: '', malformed: true };
+    });
+}
+
+// The ticket text with the open assumptions among ids set to state. A malformed line stays as the session wrote it.
+function setAssumptionStates(text, ids, state) {
+  const lines = sectionBody(text, 'Assumptions')
+    .split('\n')
+    .map((line) => {
+      const m = ASSUMPTION.exec(line.trim());
+      return m && m[7] === 'open' && ids.includes(m[1]) ? `${line.trim().slice(0, m.indices[7][0])}${state}` : line;
+    });
+  return setSection(text, 'Assumptions', lines.join('\n'));
+}
+
+// Every open assumption that parses, set to state, with one Work log line that ends with how. Returns them.
+function settleAssumptions(t, state, how) {
+  const text = readFileSync(t.file, 'utf8');
+  const open = parseAssumptions(text).filter((a) => a.state === 'open' && !a.malformed);
+  if (!open.length) return [];
+  const ids = open.map((a) => a.id);
+  writeAtomic(t.file, setSection(setAssumptionStates(text, ids, state), 'Work log', `- run.sh ${stamp()}: ${ids.join(', ')} ${how}.`, true));
+  return open;
+}
+
+const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
+const cut = (text, n) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
+const assumptionSummary = (a) => (a.malformed ? `${a.id} does not follow the assumption format: ${cut(a.question, 80)}` : `${a.id} ${cut(a.question, 80)}`);
+const correctCommand = (id) => `factory/run.sh resume ${id} --note "A<n>: <the right choice>"`;
+
+// The assumptions of a ticket for a person: id, state, question and choice, and with full the reason and the change.
+function assumptionLines(t, { full = false } = {}) {
+  return parseAssumptions(t.text).map((a) => {
+    if (a.malformed) return `${a.id} open, not in the assumption format: ${a.question}`;
+    const more = full ? ` Why: ${sentence(a.why)} If wrong: ${sentence(a.ifWrong)}` : '';
+    return `${a.id} ${[a.state, a.detail].filter(Boolean).join(' ')}: ${sentence(a.question)} Assumed: ${sentence(a.assumed)}${more}`;
+  });
+}
+
 // One inbox item. The keys and their order are the contract of /factory:inbox.
 function inboxItem(kind, t, fields = {}) {
   return {
@@ -3299,11 +3355,14 @@ function needsHumanItem(t) {
 function reviewItem(t) {
   const where = isUrl(t.pr) ? `the PR ${t.pr}${t.ci ? `, CI ${t.ci}` : ''}` : `the local PR ${localPrFile(t.pr)}`;
   const held = policyNote(t);
+  const assumed = assumptionLines(t);
   const actions = [
     { label: `Review ${t.id}`, command: `factory/run.sh review ${t.id}` },
     { label: `Merge ${t.id}: you run it in a terminal`, command: `factory/run.sh approve ${t.id}` },
+    ...(assumed.length ? [{ label: 'Correct an assumption', command: correctCommand(t.id) }] : []),
   ];
-  return inboxItem('review', t, { reason: `${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`, actions });
+  const reason = [`${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`, ...(assumed.length ? ['Assumptions:', ...assumed.map((line) => `- ${line}`)] : [])];
+  return inboxItem('review', t, { reason: reason.join('\n'), actions });
 }
 
 // A ready or stale ticket whose dependencies are not merged yet.
@@ -3577,7 +3636,9 @@ function review(args) {
   const out = [`${t.id}: ${t.title}`, `status ${t.status}, line ${t.line}, ${money(t.cost_usd)} of ${money(t.budget_usd)} USD, loop_count ${Number(t.loop_count) || 0}${t.ci ? `, CI ${t.ci}` : ''}`, ''];
   const held = policyNote(t);
   if (held) out.push(held, '');
-  const sendBack = ['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
+  const assumed = assumptionLines(t, { full: true });
+  if (assumed.length) out.push('Assumptions the session made:', ...assumed.map((line) => `  ${line}`), 'Correct one:', `  ${correctCommand(t.id)}`, '');
+  const sendBack =['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
   if (isUrl(t.pr)) {
     out.push(
       `PR: ${t.pr}`,
@@ -3644,6 +3705,11 @@ class MergeStop extends Error {
   }
 }
 
+// config.assumptions: what a ticket session does with an open question. ask stops for a person at each one. hold
+// assumes small reversible choices, flags them, and leaves the merge to a person. merge does the same and lets the
+// merge policy merge them unreviewed. A missing or unknown value asks, as sessions did before the key existed.
+const assumptionMode = () => (['hold', 'merge'].includes(config.assumptions) ? config.assumptions : 'ask');
+
 function mergePolicy() {
   const m = config.merge ?? {};
   return {
@@ -3653,6 +3719,7 @@ function mergePolicy() {
     protected: list(m.protected_paths).map((p) => String(p).trim()).filter(Boolean),
     requireCi: m.require_ci !== false,
     gateEvidence: m.gate_evidence === 'ticket' ? 'ticket' : 'recorded',
+    assumptions: assumptionMode(),
   };
 }
 
@@ -3740,8 +3807,9 @@ function gateEvidence(records, head) {
 
 // The holds on an open PR, in the order the merge policy checks them: { why, waivable, next }. The policy merges a PR
 // with none. A person's approve sets aside the waivable ones: tests that wrote the gate evidence or the config, missing
-// gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox. A
-// failed gate, CI, a branch git cannot read and confine_tests "require" without a sandbox always hold.
+// gate evidence, the gate round limit, the budget, open assumptions, the protected paths and a merge-result test
+// without a sandbox. A failed gate, CI, a branch git cannot read and confine_tests "require" without a sandbox always
+// hold. An open assumption holds unless assumptions is merge; a malformed one holds in every mode.
 // merge.gate_evidence "recorded" takes the gate from the records of head, the commit that would merge. "ticket" takes
 // the last round under "Gate results", which the ticket's own session writes. A host PR's CI must be green or none: red
 // never merges, and require_ci false lets pending through. ci is the ticket's field, which the tick's PR feedback just
@@ -3767,6 +3835,14 @@ function mergeHolds(t, policy, { ci = t.ci, head }) {
   const budget = Number(t.budget_usd) || 0;
   const cost = Number(t.cost_usd) || 0;
   if (budget > 0 && cost > budget) hold(`the cost ${money(cost)} USD is over budget_usd ${money(budget)}`, true);
+  const waiting = parseAssumptions(t.text).filter((a) => a.state === 'open' && (a.malformed || policy.assumptions !== 'merge'));
+  if (waiting.length) {
+    hold(
+      `${waiting.length} assumption${waiting.length === 1 ? ' waits' : 's wait'} for your confirmation: ${waiting.map(assumptionSummary).join('; ')}`,
+      true,
+      `Read them with \`factory/run.sh review ${t.id}\`, then approve with \`factory/run.sh approve ${t.id}\`, which confirms them, or correct one with \`${correctCommand(t.id)}\``,
+    );
+  }
   if (isUrl(t.pr)) {
     const state = ci || 'pending';
     if (state === 'red') hold('CI is red');
@@ -4011,8 +4087,9 @@ function mergeLocal(t, pair, { retest = false } = {}) {
 
 // A merge run.sh made, locally or on the host: the ticket is merged, the event and the notification name the merge
 // commit and its revert, and the other open PRs go stale. A merged ticket's dependents start at the next tick. sha is
-// empty when a host merged and git cannot find the commit yet.
-function recordMerge(t, { sha, base, squash = false, waived = [] }, auto) {
+// empty when a host merged and git cannot find the commit yet. unreviewed holds the assumptions the policy merged
+// without a person: the event names them, and digest reads them there.
+function recordMerge(t, { sha, base, squash = false, waived = [], unreviewed = [] }, auto) {
   const host = isUrl(t.pr) ? ` on the host, ${t.pr}` : '';
   const as = sha ? ` as ${sha.slice(0, 7)}` : '';
   const revert = sha ? revertCommand(sha, squash) : `git log --first-parent ${base} shows the merge of factory/${t.id}; revert it with git revert${squash ? '' : ' -m 1'} <commit>`;
@@ -4023,7 +4100,7 @@ function recordMerge(t, { sha, base, squash = false, waived = [] }, auto) {
     ticket: t.id,
     status: 'merged',
     cost_usd: t.cost_usd,
-    detail: `merge ${sha || 'unknown'} into ${base}${auto ? '' : ' by a person'}${host}. Revert: ${revert}`,
+    detail: `merge ${sha || 'unknown'} into ${base}${auto ? '' : ' by a person'}${host}. Revert: ${revert}${unreviewed.length ? `. Unreviewed assumptions: ${unreviewed.map(assumptionSummary).join('; ')}` : ''}`,
     message: `${t.id} is merged into ${base}${host ? ' on the host' : ''}${as}${auto ? ' by the merge policy' : ''}`,
   });
   notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base}${host ? ' on the host' : ''}${as}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
@@ -4070,8 +4147,9 @@ function conflictRound(t, why) {
 
 // run.sh approve <id>: a person's merge of an open PR, local or on the host, in any merge mode, through the pipeline of
 // the merge policy. The gate, a host PR's CI and the merge-result test decide as for the policy. It sets aside the
-// holds a person may waive: the gate round limit, the budget, the protected paths and a refusal the policy remembered.
-// The host's own rules, such as branch protection, still decide a host merge.
+// holds a person may waive: the gate round limit, the budget, open assumptions, the protected paths and a refusal the
+// policy remembered. A merge confirms every open assumption in the person's name. The host's own rules, such as
+// branch protection, still decide a host merge.
 async function approve(args) {
   personOnly('approve');
   const usage = 'usage: factory/run.sh approve <id>';
@@ -4089,12 +4167,16 @@ async function approve(args) {
     const pair = mergePair(t);
     const holds = mergeHolds(t, mergePolicy(), { ci: isUrl(t.pr) ? await hostCi(t) : t.ci, head: pair.headSha });
     const held = holds.find((h) => !h.waivable);
-    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test.`);
+    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, open assumptions, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test.`);
     const waived = holds.map((h) => h.why);
     for (const why of waived) console.log(`Set aside by your approve: ${why}.`);
     console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
     const done = await mergeTicket(t, pair, { person: true });
     if (!done) throw new PersonError(`${t.id}'s PR is not open on the host: ${t.pr}. The next watcher tick or factory/run.sh status records a merge or a close.`);
+    const who = git(['config', 'user.name']).out || 'person';
+    for (const a of settleAssumptions(t, `confirmed ${who} ${stamp()}`, `confirmed by ${who} with factory/run.sh approve`)) {
+      console.log(`Confirmed by your approve: ${a.id} ${sentence(a.question)} Assumed: ${sentence(a.assumed)}`);
+    }
     if (done.pending) {
       console.log(`${t.id}: the host accepted the merge and completes it later. The next watcher tick or factory/run.sh status marks the ticket merged.`);
       return;
@@ -4232,8 +4314,10 @@ async function autoMerge() {
     if (!lock.ok) continue;
     try {
       const done = await mergeTicket(t, pair);
+      // An open assumption reaches this point only in assumptions mode merge: in the others it held the merge.
+      const unreviewed = done ? settleAssumptions(t, `unreviewed ${stamp()}`, 'merged unreviewed by the merge policy') : [];
       if (done && !done.pending) {
-        recordMerge(t, done, true);
+        recordMerge(t, { ...done, unreviewed }, true);
         merged.push(t.id);
       } else setPolicyState(t.id, { at: stamp(), tried: attempt });
     } catch (error) {
@@ -4260,13 +4344,18 @@ function digest(args) {
   const merges = entries.filter((e) => e.event === 'auto-merged' && Date.parse(e.time) >= since);
   const titles = new Map(tickets().map((t) => [t.id, t.title]));
   const out = [merges.length ? `Automatic merges since ${from}: ${merges.length}` : `No automatic merges since ${from}.`];
+  let unreviewedAny = false;
   for (const e of merges) {
-    // The detail reads "merge <sha> into <base>[ on the host, <PR URL>]. Revert: <command>". A branch name may hold dots.
+    // The detail reads "merge <sha> into <base>[ on the host, <PR URL>]. Revert: <command>[. Unreviewed assumptions:
+    // <A1 question>; ...]". A branch name may hold dots.
     const [, sha = 'unknown', base = '?'] = /^merge (\S+) into (.+?)(?: by a person| on the host, \S+)?\. Revert: /.exec(e.detail) ?? [];
-    const revert = /Revert: (.+)$/.exec(e.detail)?.[1] ?? 'unknown';
+    const [, revert = 'unknown', unreviewed] = /Revert: (.+?)(?:\. Unreviewed assumptions: (.+))?$/.exec(e.detail) ?? [];
     out.push('', `${e.ticket} ${titles.get(e.ticket) ?? ''}`.trimEnd(), `  merged ${e.time} into ${base}${sha === 'unknown' ? '' : ` as ${sha.slice(0, 7)}`}, ${money(e.cost_usd)} USD`, `  revert: ${revert}`);
+    if (unreviewed) out.push(`  unreviewed assumptions: ${unreviewed}`);
+    unreviewedAny ||= Boolean(unreviewed);
   }
   if (merges.length) out.push('', 'Run a revert in a checkout of the base branch, then push it. A revert is a new commit: nothing is rewritten.');
+  if (unreviewedAny) out.push('Unreviewed assumptions merged without your check. The "Assumptions" section of each ticket says what must change when one is wrong. Ask for that change with /factory:new.');
   const held = tickets().filter((t) => !t.archived && t.status === 'pr-open' && policyNote(t));
   if (held.length) out.push('', `Waiting for you: ${held.map((t) => t.id).join(', ')}. factory/run.sh inbox says why.`);
   console.log(out.join('\n'));

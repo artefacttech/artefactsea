@@ -63,5 +63,8 @@ Findings:
 ## PR feedback
 <run.sh: failed checks, unresolved review comments and conflicts from the open PR, one "### Feedback round N" block each time something new arrives>
 
+## Assumptions
+<main session: one line per choice it made on its own: - A<n> <UTC time>: <question>. Assumed: <choice>. Why: <reason>. If wrong: <what must change>. State: open>
+
 ## Needs human
 <when status is needs-human, one line: Question: ... Recommended: ... Other options: ...>
