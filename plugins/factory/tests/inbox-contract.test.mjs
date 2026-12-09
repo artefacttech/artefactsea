@@ -6,6 +6,8 @@ import { factory, localPr, plugin, project, setSection, ticket } from './fixture
 
 // The contract between run.sh inbox --json and skills/inbox/SKILL.md: what the skill reads must be what the runner
 // prints, and every command the runner offers must be one the skill may run, or one it shows the person.
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const test = (name, fn) => nodeTest(name, { timeout: 180000 }, fn);
 const skill = readFileSync(join(plugin, 'skills/inbox/SKILL.md'), 'utf8');
 const [, frontmatter, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(skill);

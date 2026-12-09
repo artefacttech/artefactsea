@@ -6,6 +6,8 @@ import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const plugin = join(import.meta.dirname, '..');
 const guard = join(plugin, 'hooks/guard.sh');
 const usage = join(plugin, 'hooks/usage.sh');

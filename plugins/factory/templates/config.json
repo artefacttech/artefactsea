@@ -23,6 +23,7 @@
   "retro_budget_usd": 1.0,
   "daily_budget_usd": 25,
   "notify_command": "",
+  "desktop_notify": "attention",
   "telemetry": {
     "enabled": false,
     "otlp_endpoint": "http://localhost:4317",

@@ -61,7 +61,9 @@ Start it in a terminal with `factory/run.sh watch`. The first Ctrl-C stops new w
 
 To keep it running on macOS, run `factory/run.sh watch --print-launchd`. It prints the agent and the two `launchctl` commands. It writes nothing itself.
 
-`notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `pr-ready`, `retro-pr-opened`, `retro-failed`, `host-down`, `host-up`, `budget-cap`, `merged` and `auto-merged`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
+`run.sh` shows a desktop notification on this machine when a ticket needs you, the merge policy holds a PR, the daily budget is reached, the git host is down or a retro failed. Answer with `factory/run.sh inbox` or `/factory:inbox`. `desktop_notify` in `factory/config.json` is `"attention"`, `"all"` or `"off"`.
+
+`notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `pr-ready`, `retro-pr-opened`, `retro-failed`, `host-down`, `host-up`, `budget-cap`, `merged`, `auto-merged` and `merge-held`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
 
 A person merges what the merge policy leaves, handles `needs-human` tickets and approves seed PRs.
 

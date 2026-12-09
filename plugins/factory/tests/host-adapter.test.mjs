@@ -7,6 +7,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { PASSWORD, USER, startServer } from './fixtures/fake-host.mjs';
 import { recordGate } from './fixtures/factory-project.mjs';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const plugin = join(import.meta.dirname, '..');
 // No test may hang: each test and each run.sh call has a hard timeout.
 const test = (name, fn) => nodeTest(name, { timeout: 120000 }, fn);

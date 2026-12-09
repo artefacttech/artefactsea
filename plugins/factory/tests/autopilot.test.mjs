@@ -30,6 +30,8 @@ import {
 
 // The autopilot of 1.4: run.sh approve, the merge policy of run.sh watch, run.sh digest, run.sh open, run.sh console,
 // and the wiring between the doctor and the runner. Fake claude, tmux and host CLIs. No network.
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const test = (name, fn) => nodeTest(name, { timeout: 180000 }, fn);
 const AUTO = (extra = {}) => ({ merge: { mode: 'auto', protected_paths: ['db/migrations/**', '**/auth/**', 'src/limits', '**/payments/**'], require_ci: true, ...extra }, notify_command: NOTIFY });
 const sha40 = /^[0-9a-f]{40}$/;

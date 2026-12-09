@@ -6,6 +6,8 @@ import { join } from 'node:path';
 // Static checks that keep the skills honest: the frontmatter, the runner contract of /factory:inbox,
 // and the untestable-criterion check of /factory:new and ticket-splitting.
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const SKILLS = join(import.meta.dirname, '..', 'skills');
 
 // The run.sh verbs /factory:inbox may run, with the flags each verb accepts. status is read-only.

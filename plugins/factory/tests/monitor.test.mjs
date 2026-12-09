@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LogReader, apply, context, currentAgent, latestAction, mainPaneHeight, newState, planPanes, renderFrame, snapshot, ticketRounds } from '../templates/monitor.mjs';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const plugin = join(import.meta.dirname, '..');
 const script = join(plugin, 'templates/monitor.mjs');
 const T0 = Date.parse('2026-12-09T10:00:00Z');

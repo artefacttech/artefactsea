@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+The engineer's own machine says when the factory needs a person. Before, a stopped ticket was seen only by someone who looked at the board, the inbox or the log.
+
+- `run.sh` shows a native desktop notification: Notification Center on macOS, a toast on Windows (also from WSL and Git Bash), `notify-send` on Linux. It names the repository and the ticket, holds the reason and ends with `Answer with: factory/run.sh inbox`. With `terminal-notifier` on macOS a click opens the inbox in a terminal.
+- New config key `desktop_notify`: `"attention"` (default: `needs-human`, `merge-held`, `budget-cap`, `host-down`, `retro-failed`), `"all"` or `"off"`. `FACTORY_DESKTOP_NOTIFY` overrides it for one run.
+- New event `merge-held` for `notify_command` and the desktop: the merge policy left a PR for a person, because a rule refused it or the merge stopped on the tests or on the host. Before, only the log and the inbox said so.
+- A missing or failing notifier writes one log line and stops nothing.
+
+What a live run must still prove: the toast on a real Windows machine, from PowerShell, WSL and Git Bash; a notification from a watcher that launchd started; the click action with `terminal-notifier`.
+
 The merge policy works on every git host, and nothing merges untested. Before, the policy merged host PRs on github and gitlab only, a host PR merged without a test of its merge result, `approve` refused host PRs, every merge sent every other open PR back for a rebase, and a sandboxed session asked for an allow rule per Bash command.
 
 - `factory/run.sh approve <id>` merges a host PR too. It runs the merge policy's pipeline in any merge mode: the gate, the host's CI read at that moment and the merge-result test always hold. It sets aside only what a person may waive: the gate round limit, the budget, the protected paths, a refusal the policy remembered, and manual mode. Each waived rule is printed and written to the Work log. The host's own rules still decide, and a refusal stops `approve` with the host's reason. A local PR now also needs a passed gate. `review` and the inbox offer `approve` for every PR.
