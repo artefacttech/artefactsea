@@ -87,7 +87,7 @@ test('approve stops when the test command fails on the merge result: the base, t
   const base = originLog(p, '%H');
   const r = factory(p, ['approve', 'T-001']);
   assert.equal(r.status, 1, r.stdout);
-  assert.match(r.stderr, /T-001 is not merged: the test command `echo "1 failing: the export keeps the time zone" && exit 1` failed on the merge result:\n1 failing: the export keeps the time zone/);
+  assert.match(r.stderr, /T-001 is not merged: the test command `echo "1 failing: the export keeps the time zone" && exit 1` failed on the merge result \(1 failing: the export keeps the time zone\):\n1 failing: the export keeps the time zone/);
   assert.match(r.stderr, /factory\/run\.sh resume T-001 --note "<what to fix>"/);
   assert.equal(originLog(p, '%H'), base, 'nothing was pushed');
   assert.equal(run('git', ['rev-parse', 'main'], p.home), base, 'the local base did not move');
@@ -315,7 +315,7 @@ test('the merge policy tests the merge result of a host PR before the host merge
   assert.equal(r.status, 0, r.stderr);
   assert.equal(runsOf(log), 2, 'one merge-result test per PR');
   assert.equal(hostPrOf(p, 7).merge_attempts, undefined, 'a failed merge result never reaches the host');
-  assert.match(ticketText(p, 'T-007'), /the merge policy did not merge: the test command `[^`]+` failed on the merge result:\n {2}1 failing: broken\.js breaks the export/);
+  assert.match(ticketText(p, 'T-007'), /the merge policy did not merge: the test command `[^`]+` failed on the merge result \(1 failing: broken\.js breaks the export\):\n {2}1 failing: broken\.js breaks the export/);
   assert.ok(eventsOf(p).some((e) => e.event === 'merge-stopped' && e.ticket === 'T-007' && /^the merge policy: the test command `/.test(e.detail)));
   assert.deepEqual([hostPrOf(p, 8).state, hostPrOf(p, 8).merged_head], ['MERGED', head], 'the passing PR merged on the host with its head');
   assert.equal(field(p, 'T-008', 'status'), 'merged');
@@ -336,7 +336,7 @@ test('a watcher tick never tests the same head and base pair twice: the kept res
   setHostPr(p, 7, { checks: [{ name: 'unit', outcome: 'pass', url: 'https://ci.example/unit' }] });
   assert.equal(factory(p, ['watch', '--once']).status, 0);
   assert.equal(runsOf(log), 1, 'the kept failure decided: no second test run');
-  assert.match(JSON.parse(factory(p, ['inbox', '--json']).stdout).items.find((i) => i.ticket === 'T-007').reason, /Not merged automatically: the test command `[^`]+` failed on the merge result:/);
+  assert.match(JSON.parse(factory(p, ['inbox', '--json']).stdout).items.find((i) => i.ticket === 'T-007').reason, /Not merged automatically: the test command `[^`]+` failed on the merge result \(1 failing: broken\.js breaks the export\)/);
 
   // The base moves: a new pair, a new test.
   moveBase(p, 'more.txt', 'more\n');
@@ -417,7 +417,7 @@ test('approve never sets aside a failed gate, red CI or a failing merge-result t
   assert.equal(runsOf(log), 0, 'no test ran for a hold approve keeps');
   const failing = factory(p, ['approve', 'T-007']);
   assert.equal(failing.status, 1);
-  assert.match(failing.stderr, /T-007 is not merged: the test command `[^`]+` failed on the merge result:\n1 failing: broken\.js breaks the export/);
+  assert.match(failing.stderr, /T-007 is not merged: the test command `[^`]+` failed on the merge result \(1 failing: broken\.js breaks the export\):\n1 failing: broken\.js breaks the export/);
   assert.deepEqual([5, 6, 7].map((n) => hostPrOf(p, n).merge_attempts), [undefined, undefined, undefined], 'none reached the host merge');
 
   writeFileSync(p.state, JSON.stringify({ ...JSON.parse(readFileSync(p.state, 'utf8')), down: true }));

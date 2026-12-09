@@ -3669,7 +3669,8 @@ function mergeTests(dir, plan) {
   try {
     for (const [what, command] of plan.steps) {
       const r = sh('/bin/sh', ['-c', command], { cwd: dir, ...(what === 'test command' ? { timeout: testTimeout(), killSignal: 'SIGKILL' } : {}) });
-      if (!r.ok) return `the ${what} \`${command}\` failed on the merge result:\n${tail(r, 12)}`;
+      // The first line is what the log, the inbox and a notification show, so it names the last line of the output.
+      if (!r.ok) return `the ${what} \`${command}\` failed on the merge result (${tail(r, 1).trim().slice(0, 160) || 'no output'}):\n${tail(r, 12)}`;
     }
     return null;
   } finally {
