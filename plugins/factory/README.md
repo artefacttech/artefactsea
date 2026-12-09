@@ -934,12 +934,13 @@ The main session writes one line per assumption under `## Assumptions`, before `
 - Date helper of the export: formatDate. Unreviewed: follow it, and flag it again. Assumed in [[T-004]].
 ```
 
-A `rejected` assumption becomes the person's answer. An `open` one, which a merge on the host by hand leaves, counts as unreviewed. A newer answer to the same question replaces the old line, unless it is unreviewed and the old one is not. Decision lines carry no tag and are never promoted. `/factory:new` reads `decisions.md` and copies the lines a ticket may meet into its "Knowledge used", where the session finds them.
+A `rejected` assumption becomes the person's answer. An `open` one counts as unreviewed. A merge by hand on the host leaves its assumptions open, and so does a merge the host completes later after the policy sent it. A newer answer to the same question replaces the old line, unless it is unreviewed and the old one is not. Decision lines carry no tag and are never promoted. `/factory:new` reads `decisions.md` and copies the lines a ticket may meet into its "Knowledge used", where the session finds them.
 
 ### Limits
 
 - The rules are text the main session follows. `run.sh` cannot tell a choice the session made without a line from no choice at all, and it does not check who wrote a state. po's check in the gate is the only review of the lines before the merge.
-- A merge the host completes later, after the policy sent it, marks the assumptions `unreviewed` but writes no `auto-merged` event, so `digest` does not list them. That holds for the merge itself too.
+- A merge the host completes later, after the policy sent it, writes no `auto-merged` event, so `digest` lists neither the merge nor its assumptions. `approve` confirms the assumptions when the host accepts such a merge, before it completes.
+- A line can be cut short when its "If wrong" text holds `State: open`: `run.sh` reads the first `State:` that names a state.
 
 ## Sessions for a person (1.4.0)
 

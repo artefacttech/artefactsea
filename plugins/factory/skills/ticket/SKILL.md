@@ -98,7 +98,7 @@ When the coder reports blocked only on a choice the ticket leaves open, follow "
 On any FAIL or REJECT:
 
 1. Increase `loop_count` by 1.
-   - When a po finding says an assumption must be a question, set `needs-human` with that question instead of launching the coder. Refresh the board and stop.
+   - When a po finding says an assumption must be a question, set `needs-human` with that question instead of launching the coder. Its Recommended names `factory/run.sh resume <id> --note "A<n>: <the answer>"` with the assumption's id, so the answer sets that line `rejected`. Refresh the board and stop.
 2. When `loop_count` is 3, set `needs-human` with the reason "Question: the QC gate failed 3 rounds. <the open blocker and major findings>. Can the coder fix them at all? Recommended: <your advice>, then `factory/run.sh resume <id> --reset-loops --note "<what the coder should change>"`. Other options: `factory/run.sh split <id> --criteria <the criteria that cannot pass>`, or close the ticket." Refresh the board and stop. A PR feedback round from `run.sh` counts as a failed round too: `run.sh` raised `loop_count` for it.
 3. Otherwise set `running` and launch the coder: "Answer the findings of round N in T with receiving-code-review."
 4. Return to section 5 for the next round.

@@ -98,6 +98,7 @@ A choice the main session made on its own, instead of asking, is one line under 
 - A1 2026-12-09T10:02:11Z: Which page size does the export list use? The ticket names none. Assumed: 20 rows. Why: the other lists use 20. If wrong: change PAGE_SIZE in src/export.js. State: open
 ```
 
+- The first line replaces the template's placeholder. Write nothing else in the section.
 - Ids run A1, A2, ... in the ticket. The time is UTC, from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - The question holds the facts a person needs to answer it without the code.
 - `State:` is one of:
