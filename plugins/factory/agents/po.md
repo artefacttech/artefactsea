@@ -18,6 +18,7 @@ You are the factory product owner. You change no files.
 1. Read the ticket's Request and Acceptance criteria.
 2. Follow the `acceptance-check` skill.
 3. Read the ticket's "Assumptions". An assumption that changes the meaning of a criterion, or that a row of "May assume" in `ticket-format` forbids, is a `major` finding that says it must be a question for a person, and the verdict is REJECT.
+4. A criterion with a Work log line `untested AC<n>: no <kind>` is `untested here`, not met. Write `- AC<n>: untested here, no <kind>`. It does not decide the verdict: `run.sh` holds the merge for a person.
 
 ## Output
 

@@ -30,6 +30,7 @@ Run `printenv | grep ^FACTORY_`.
    - Read an open note before anything else. It answers the question the last session wrote under "Needs human", or it asks for changes. Do what it says in the step it concerns.
    - When the note names an assumption id, as in `A2: use the ISO date`, first set that line under "Assumptions" to `State: rejected <time>: <the answer>`. The answer is a change: the coder gets it with the rest of the note, and the gate runs again.
    - When it asks to answer the findings of a gate round, launch the coder on them first: "Answer the findings of round N in T with receiving-code-review. The person added: <note>." Then run the gate (section 5).
+   - When it is `cannot test here`, the service the last "Needs human" names cannot run on this machine. Follow "A service the tests need" in section 3.
    - Otherwise pass the note word for word to the coder in its next launch, and to the gate agents.
    - Then add the Work log line `- main <time>: acted on the person note of <note time>: <what you did>`.
 4. Act on `status`:
@@ -68,6 +69,18 @@ An open question is a choice the ticket leaves open, such as a label text, a def
 | Otherwise | Set needs-human. When the 5 open assumptions are the reason, the question says the ticket is underspecified and lists them |
 
 The budget stop, the gate round limit and a coder blocked by a failure, a tool or access stay needs-human, as below.
+
+### A service the tests need
+
+When the coder or qa reports that a test cannot reach a service, such as a refused connection on a database port or a missing database, and names its kind, ask `run.sh` for it before any needs-human. Run `<FACTORY_HOME value>/factory/run.sh env need <kind>` on its own, with no quotes and nothing before or after it. The kind is `postgres`, `mysql`, `redis` or `mongo`.
+
+| Exit | Do |
+|---|---|
+| 0 | It printed `NAME=value` lines and one sentence, and wrote the lines to the worktree's env file. Give the lines to the coder and qa in their next launch, to put in front of the test command. Retry the step. A gate round lost only to the missing service is no failed round: leave `loop_count` as it is and run the round again |
+| 1 | No service could start here. `run.sh` set `needs-human` with the command a person runs. Refresh the board and stop |
+| 2 | `run.sh` refused: the kind is not one it starts, or the call was not this session's own. Set `needs-human` with the coder's report |
+
+After a person's note `cannot test here`, never claim those tests passed. Add one Work log line per criterion whose test needs the service: `- main <time>: untested AC<n>: no <kind>. <what the test needs>`. Tell the coder to write those tests so they skip when the service's variable is not set, and go on. `run.sh` holds the merge for a person while such lines exist.
 
 ## 4. Production line
 

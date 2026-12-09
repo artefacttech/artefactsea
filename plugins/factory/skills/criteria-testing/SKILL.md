@@ -36,6 +36,7 @@ Read these sources:
 2. **Run the full suite** once with the exact test command. Set the Bash timeout to `test_timeout_seconds`, at most 600 seconds. Record the passed, failed and skipped counts and the duration.
    - Each failing test is a `blocker` finding.
    - When the command cannot start, for example because a dependency or binary is missing, report one `blocker` with the first error line. Install nothing.
+   - When tests fail because they cannot reach a service, report one `blocker` that names the kind (`postgres`, `mysql`, `redis` or `mongo`) and the error line. The main session asks `run.sh` for it. Put the `NAME=value` lines it gives you in front of the test command.
 3. **Check the diff for test damage.**
    - A focus marker (`.only`, `fit`, `fdescribe`, `@pytest.mark.only`) is a `blocker`. It silently drops the rest of the suite.
    - A removed test, a weakened assertion or a new skip marker (`.skip`, `xit`, `@pytest.mark.skip`, `t.Skip`) is `major`, unless a criterion asks for it.
@@ -44,6 +45,7 @@ Read these sources:
    2. Read each candidate test. It maps only when it drives the behaviour the criterion names and asserts the observable result: a return value, a response status and body, a stored record, rendered text, an emitted event. A test that only checks for no error, only checks a status code, or mocks the unit under test does not map.
    3. Confirm that the mapped test ran and passed in step 2. When the output does not list test names, run the test file alone: the test command plus the file path or name filter the runner accepts.
    4. A criterion with no mapping test is a `major` finding.
+   5. A criterion with a Work log line `untested AC<n>: no <kind>` maps to `untested here: no <kind>`. It is no finding, and the skip marker of its test is none either: a person decides at the merge.
 5. **Try the named edge cases.** For each edge case, find a test that feeds that input or condition and asserts the result. Run it through the test command when step 2 does not show its result. An edge case without a test is `major`. A failing edge-case test is a `blocker`. You cannot write a test or a script to try an edge case yourself. The coder adds the missing test.
 6. **Web UI.** When `repo-conventions` says the product has a web UI, and a criterion or edge case concerns what a user sees or does in a browser, read `${CLAUDE_SKILL_DIR}/webapp-testing.md` and apply it to those criteria. When the product has no web UI, skip that file.
 7. **Flaky tests.** When a test fails in step 2 and the failure has no link to the diff, run that test once more alone. A test that fails once and passes once is flaky. Report it as `major` instead of `blocker`.
@@ -78,7 +80,7 @@ Findings:
 ```
 
 - Write one map line per criterion and per edge case, in ticket order. Separate several tests for one line with a semicolon.
-- A map result is `passed`, `failed`, `skipped` or `not run`.
+- A map result is `passed`, `failed`, `skipped`, `not run` or `untested here: no <kind>`.
 - Write one finding per line. Order them blocker, major, minor.
 - For a missing test, point `<file>:<line>` at the code that implements the criterion, or at line 1 of the test file where the test belongs.
 - The fix names the test file, the input and the assertion the test needs.

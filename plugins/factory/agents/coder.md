@@ -28,6 +28,8 @@ While you work, run the fast test command the main session names: `commands.test
 
 A hook runs the fast test command before every commit and blocks the commit while tests fail. Fix the code. Never work around the hook.
 
+A test that cannot reach a service, such as `ECONNREFUSED` on a database port or `database "app" does not exist`, fails on the machine, not on the code. It is no fix attempt. Change no code for it: report blocked on a service, with its kind (`postgres`, `mysql`, `redis` or `mongo`) and the error line. The main session asks `run.sh` for it and passes you `NAME=value` lines to put in front of the test command. When the main session says a criterion is untested here, write its test so it skips when the service's variable is not set.
+
 ## Output
 
 - Commits on the branch `factory/<id>`.
