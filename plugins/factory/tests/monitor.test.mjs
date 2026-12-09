@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LogReader, apply, context, currentAgent, latestAction, newState, planPanes, renderFrame, snapshot, ticketRounds } from '../templates/monitor.mjs';
+import { LogReader, apply, context, currentAgent, latestAction, mainPaneHeight, newState, planPanes, renderFrame, snapshot, ticketRounds } from '../templates/monitor.mjs';
 
 // The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
 process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
@@ -373,6 +373,7 @@ test('run.sh top, follow and monitor reach monitor.mjs, and refuse inside a fact
   const home = project();
   spawnSync('git', ['init', '-q', home]);
   writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  copyFileSync(join(plugin, 'templates/confine.mjs'), join(home, 'factory/confine.mjs'));
   chmodSync(join(home, 'factory/run.sh'), 0o755);
   copyFileSync(script, join(home, 'factory/monitor.mjs'));
   ticket(home, 'T-001', { status: 'pr-open' });
@@ -412,4 +413,45 @@ test('the PR column shows "local" for a local PR, without the quotes a session m
   assert.equal(items.at(-1).agent, 'coder', 'the event of the task is the coder');
   assert.equal(currentAgent(owned).name, 'coder');
   assert.ok(!JSON.stringify(items).includes('general-purpose'), 'no agent is called general-purpose');
+});
+
+// A fake tmux that logs each call. list-panes prints the top pane, split-window a new pane, display-message the height.
+function fakeTmux({ rows = '30', panes = '%0' } = {}) {
+  const bin = mkdtempSync(join(tmpdir(), 'factory-tmux-'));
+  const calls = join(bin, 'calls.txt');
+  const script = [
+    '#!/bin/sh',
+    `printf '%s\\n' "$*" >> "${calls}"`,
+    'case "$1" in',
+    `  list-panes) echo '${panes}' ;;`,
+    "  split-window) echo '%1' ;;",
+    `  display-message) echo '${rows}' ;;`,
+    'esac',
+    'exit 0',
+  ].join('\n');
+  writeFileSync(join(bin, 'tmux'), `${script}\n`);
+  chmodSync(join(bin, 'tmux'), 0o755);
+  return { bin, lines: () => readFileSync(calls, 'utf8').trimEnd().split('\n') };
+}
+
+test('the top pane takes half the window and every follow pane keeps at least 8 lines, where tmux left it 1', () => {
+  for (let rows = 12; rows <= 80; rows++) {
+    const top = mainPaneHeight(rows);
+    assert.ok(top >= 3, `${rows} rows: top ${top}`);
+    assert.ok(rows - top - 1 >= 8, `${rows} rows: follow ${rows - top - 1}`);
+  }
+  assert.equal(mainPaneHeight(60), 30);
+  assert.equal(mainPaneHeight(25), 12, 'a 25-line terminal: the tmux default of 24 left 0 or 1 line below');
+});
+
+test('the pane loop sets the top pane height before the layout when a ticket starts', () => {
+  const home = project();
+  ticket(home, 'T-001', { status: 'running' });
+  const tmux = fakeTmux({ rows: '25' });
+  spawnSync(process.execPath, [script, 'panes', 'factory-pilot', '@1', '%0'], { encoding: 'utf8', env: env(home, { PATH: `${tmux.bin}:/usr/bin:/bin` }), timeout: 1500 });
+  const lines = tmux.lines();
+  const split = lines.findIndex((l) => l.startsWith('split-window -d -t %0 '));
+  const height = lines.indexOf('set-window-option -t @1 main-pane-height 12');
+  const layout = lines.indexOf('select-layout -t @1 main-horizontal');
+  assert.ok(split >= 0 && split < height && height < layout, lines.join('\n'));
 });

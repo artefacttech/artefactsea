@@ -1108,6 +1108,15 @@ function command(ctx, ...args) {
   return ['env', `FACTORY_HOME=${ctx.paths.home}`, process.execPath, SCRIPT, ...args].map(shellQuote).join(' ');
 }
 
+// A follow pane below top keeps at least this many lines.
+const FOLLOW_ROWS = 8;
+
+// The height of the top pane in a window of rows lines: half of it, short of what the follow panes below need. tmux's
+// own default of 24 lines left a new follow pane one line high in a terminal of 25 lines.
+export function mainPaneHeight(rows) {
+  return Math.max(3, Math.min(Math.floor(rows / 2), rows - FOLLOW_ROWS - 1));
+}
+
 async function monitor(options) {
   const tmux = which('tmux');
   if (!tmux) {
@@ -1135,6 +1144,7 @@ async function monitor(options) {
 }
 
 // The loop inside the tmux session: a follow pane for each ticket that starts, closed when the ticket stops running.
+// The top pane gets mainPaneHeight of the window whenever the panes or the window height change.
 async function panes(session, win, topPane) {
   const tmux = which('tmux');
   if (!tmux || !session || !win || !topPane) throw new UsageError('panes needs the tmux session, window and top pane');
@@ -1143,6 +1153,7 @@ async function panes(session, win, topPane) {
   const memory = { panes: new Map(), dismissed: new Set() };
   const say = (text) => console.log(`${clock(Date.now())}  ${text}`);
   say(`pane loop for ${session}: a follow pane per running ticket, every ${PANES_MS / 1000} s`);
+  let laidOut = 0;
   const tick = () => {
     const listed = run('list-panes', '-t', win, '-F', '#{pane_id}');
     if (listed.status !== 0) process.exit(0);
@@ -1163,7 +1174,11 @@ async function panes(session, win, topPane) {
         say(`${id} runs: opened pane ${pane}`);
       } else say(`${id}: tmux could not open a pane: ${(r.stderr ?? '').trim()}`);
     }
-    if (plan.close.length || plan.open.length) run('select-layout', '-t', win, 'main-horizontal');
+    const rows = Number(run('display-message', '-p', '-t', win, '#{window_height}').stdout?.trim()) || 0;
+    if (!plan.close.length && !plan.open.length && rows === laidOut) return;
+    laidOut = rows;
+    if (rows > 0) run('set-window-option', '-t', win, 'main-pane-height', String(mainPaneHeight(rows)));
+    run('select-layout', '-t', win, 'main-horizontal');
   };
   tick();
   setInterval(tick, PANES_MS);

@@ -163,6 +163,7 @@ function project({ testCommand = 'true', extraConfig = {} } = {}) {
   copyFileSync(join(plugin, 'templates/ticket.md'), join(home, 'factory/tickets/_TEMPLATE.md'));
   writeFileSync(join(home, 'factory/memory/INDEX.md'), '');
   writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  copyFileSync(join(plugin, 'templates/confine.mjs'), join(home, 'factory/confine.mjs'));
   chmodSync(join(home, 'factory/run.sh'), 0o755);
   run('git', ['add', '-A'], home);
   run('git', ['commit', '-q', '-m', 'baseline'], home);
@@ -285,9 +286,14 @@ test('ticket sessions get the Bash sandbox with this ticket\'s paths filled in',
   assert.equal(env.npm_config_cache, join(realpathSync(tmpdir()), 'factory-cache/npm'), 'package caches move out of the home folder');
   assert.equal(sandbox.failIfUnavailable, true, 'no silent fallback to unsandboxed commands');
   assert.equal(sandbox.allowUnsandboxedCommands, false, 'dangerouslyDisableSandbox is ignored');
-  assert.equal(sandbox.autoAllowBashIfSandboxed, false, 'the permission rules still decide which commands run');
+  assert.equal(sandbox.autoAllowBashIfSandboxed, true, 'session_bash "sandbox": the sandbox, not an allow rule per command, holds a Bash command');
   assert.deepEqual(sandbox.filesystem.allowWrite, [first.cwd, join(p.home, 'factory/tickets/T-001.md'), join(p.home, 'factory/logs'), ...new Set([realpathSync(tmpdir()), realpathSync('/tmp')])]);
-  assert.deepEqual(sandbox.filesystem.denyWrite, [file], 'the session cannot rewrite its own settings');
+  const git = (...parts) => join(p.home, '.git', ...parts);
+  assert.deepEqual(
+    sandbox.filesystem.denyWrite,
+    [file, git('hooks'), git('config'), git('HEAD'), git('index'), git('packed-refs'), git('refs/heads/main'), join(first.cwd, '.git')],
+    'the session cannot rewrite its own settings, nor the git files run.sh later uses outside the sandbox',
+  );
   for (const host of ['registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
   for (const host of ['github.com', 'api.github.com']) assert.ok(!sandbox.network.allowedDomains.includes(host), `${host}: pushes and PR calls run outside the sandbox`);
   assert.equal(sandbox.network.strictAllowlist, true);
@@ -724,7 +730,9 @@ test('run.sh retro runs the session in a fresh retro worktree with its own setti
     assert.ok(deny.includes(rule), rule);
   }
   assert.equal(settings.sandbox.filesystem.allowWrite[0], tree, 'the retro worktree is the write area');
-  assert.deepEqual(settings.sandbox.filesystem.denyWrite, [join(p.home, 'factory/logs/retro-T-001.settings.json')]);
+  const denyWrite = settings.sandbox.filesystem.denyWrite;
+  assert.equal(denyWrite[0], join(p.home, 'factory/logs/retro-T-001.settings.json'));
+  for (const path of [join(p.home, '.git/hooks'), join(p.home, '.git/config'), join(tree, '.git')]) assert.ok(denyWrite.includes(path), path);
 
   const again = factory(p, ['retro', 'T-001']);
   assert.equal(again.status, 1, 'a done ticket gets no second retro');
@@ -1431,7 +1439,10 @@ test('inbox lists needs-human tickets with their parsed reason and commands, PRs
   assert.deepEqual(t3.actions, [{ label: 'Resume with a note', command: 'factory/run.sh resume T-003 --note "<your answer>"' }]);
 
   assert.equal(items[3].pr, 'https://github.com/acme/pilot/pull/1');
-  assert.deepEqual(items[3].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
+  assert.deepEqual(items[3].actions, [
+    { label: 'Review T-001', command: 'factory/run.sh review T-001' },
+    { label: 'Merge T-001: you run it in a terminal', command: 'factory/run.sh approve T-001' },
+  ]);
   assert.equal(items[4].reason, 'T-004 waits for T-001 (pr-open), T-003 (needs-human) to merge.');
   assert.deepEqual(items[4].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
   assert.match(items[0].question, /^The factory spent 5\.00 USD today \(UTC \d{4}-\d\d-\d\d\), at or over daily_budget_usd 5\.00 USD\./);
@@ -1586,7 +1597,7 @@ test('review shows a local PR with its description, gate, diffstat and the comma
   ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2', ci: 'green' });
   const host = factory(p, ['review', 'T-002']);
   assert.equal(host.status, 0, host.stderr);
-  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nReview and merge it on the git host: one click\./);
+  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n {2}Recorded verdicts: no recorded reviewer, security, qa or po verdict for commit none: no gate of this ticket was recorded\.\n\nMerge it with one command:\n {2}factory\/run\.sh approve T-002\nIt checks the gate and CI, runs the full test command on the merge result/);
   ticket(p, 'T-003');
   const none = factory(p, ['review', 'T-003']);
   assert.equal(none.status, 1);

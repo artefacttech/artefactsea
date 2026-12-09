@@ -30,7 +30,7 @@ Open `claude` once in the project root before the first factory run, and accept 
 2. **Ask for work:** `/factory:new` with what you want. It writes the tickets, and the watcher starts them.
 3. **Open the console:** `factory/run.sh console`. One tmux session holds the board, the inbox and every ticket that waits for you.
 4. **Answer the inbox:** the `inbox` window runs `/factory:inbox`. It asks one question per item and carries out your answer with `run.sh`.
-5. **Merge:** `factory/run.sh approve <id>` merges a local PR with one command. A host PR merges with one click on the host. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
+5. **Merge:** `factory/run.sh approve <id>` merges a PR with one command, a local one or one on the git host, after a test run on the merge result. A click on the host counts too. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
 6. **Read the digest:** `factory/run.sh digest` lists what the policy merged since yesterday, each with the command that reverts it.
 
 ## Normal mode and vendor mode
@@ -283,7 +283,7 @@ A tick runs at start, then every `watch_interval_seconds` from `factory/config.j
 1. **Config.** It reads `factory/config.json` again, so a change takes effect on the next tick without a restart. A file that does not parse keeps the last good copy, and the log says why.
 2. **Reconcile.** It compares the tickets in `running` or `qc-gate` and the session records in `factory/.sessions/` with the processes that run. See "Crash recovery" below.
 3. **Host work**, skipped while the host backs off:
-   1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`.
+   1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`. In merge mode `auto` only the open PRs the merge touches go stale: see "Which PRs a merge makes stale".
    2. **Checkout sync.** It fast-forwards the main checkout to `origin/<default branch>`. See below.
    3. **PR feedback.** It reads the checks, the unresolved review comments and the mergeability of every `pr-open` ticket. See below.
    4. **Retro.** It starts one retro for a merged ticket when `auto_retro` allows it. See below.
@@ -571,7 +571,7 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 - The adapter reads at most 100 review threads of 100 comments each through `gh api graphql`, 100 failed jobs on GitLab, and the page limits of each REST host.
 - The coder cannot open CI log links from the sandbox. It reproduces a failure with the local test, lint and build commands, and records `unclear` when it cannot.
 - Today's spend counts what `usage.csv` holds. A session that runs while the day turns counts on the day of its last activity.
-- `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks and watcher state live in `factory/.sessions/` and the lock files, which sessions cannot write.
+- `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks, watcher state and gate evidence live in `factory/.sessions/` and the lock files, which sessions cannot write.
 - The loop ran only against the fake `claude`, the fake host CLIs and the fake REST servers of the tests. See the CHANGELOG for what a live run must still prove.
 
 ## Answering the factory
@@ -622,7 +622,7 @@ It moves those acceptance criteria into a new ticket and prints the new id. The 
 factory/run.sh review <id>
 ```
 
-For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. With the merge policy on, it first says why the policy left the PR to a person.
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the gate the hooks recorded for the branch head, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. The rounds are what the session wrote. The line `Recorded verdicts:` is what `approve` and the merge policy go by: `commit 3f2a9c1 passed`, or what is missing. With the merge policy on, it first says why the policy left the PR to a person.
 
 ### Local-mode merges
 
@@ -657,13 +657,25 @@ Code merges, never an agent. A person merges with one command, or the merge poli
 factory/run.sh approve <id>
 ```
 
-The person's one-command merge of a local-mode PR. The ticket is `pr-open` or `stale`, and no session works on it.
+The person's one-command merge of an open PR, local or on the git host, in any merge mode. The ticket is `pr-open` or `stale`, and no session works on it. It takes the merge policy's rules below, and sets aside the ones a person may waive:
 
-1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
-2. In a temporary worktree of the base, never in your checkout, it merges with `git merge --no-ff` and the message `Merge branch 'factory/<id>' into '<base>'`.
-3. It runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test` on the merge result, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, and it names `factory/run.sh resume <id> --note "<what to fix>"`.
-4. It pushes the merge to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
-5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale`, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
+| Rule | approve |
+|---|---|
+| A failed gate: a recorded FAIL or REJECT for the head, CI of a host PR, the merge-result test | always hold |
+| Missing gate evidence: no recorded verdict for the head, or only one for an older commit | set aside, named in the output and the Work log. The person who approves is the reviewer then |
+| Rounds, Budget, Protected paths | set aside, each named in the output and the Work log |
+| A merge the policy tried and the host refused | tried again |
+| `mode` `manual` | approve merges anyway |
+
+For a host PR it reads the CI state from the host at that moment, so it needs no watcher. A head without checks counts as no CI.
+
+A local PR:
+
+1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, the conflict counts as a failed gate round, and the next session rebases and resolves the conflicts.
+2. It builds the merge commit with `git merge-tree --write-tree` and `git commit-tree`, without a checkout: the base as first parent, the branch as second, and the message `Merge branch 'factory/<id>' into '<base>'`. This needs git 2.38 or later.
+3. In a temporary worktree of that commit, never in your checkout, it runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test`, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, the output's tail goes to the ticket's Work log, and it names `factory/run.sh resume <id> --note "<what to fix>"`. `factory/.sessions/merge-tests.json` keeps the result per branch head, base head and fingerprint of these commands, the last 50, so a pair that passed is not tested again. `approve` tests a pair that failed again, in case the failure was the machine's.
+4. It pushes that tested merge commit to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
+5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale` as "Which PRs a merge makes stale" says, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
 
 ```
 $ factory/run.sh approve T-004
@@ -674,24 +686,42 @@ Revert it with: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
 The tickets that wait for T-004 start at the next watcher tick.
 ```
 
-A host PR merges on the host. `approve` says so and exits 1: one click on the host, and the watcher marks the ticket merged, starts the tickets that wait for it and runs the retro. `approve` never calls the host. One merge runs at a time: `factory/.sessions/merge.lock`.
+A host PR:
+
+1. It fetches the base and the PR's branch from origin, and stops when the host has the PR no longer open.
+2. It builds the merge of that head and the base and tests it as for a local PR. A test it passed before for the same pair and commands counts.
+3. It calls the host's merge through the adapter, with the tested head and `merge.method`. The host's own rules, such as an approving review, still decide: a refusal stops it with the host's reason.
+4. It marks the ticket `merged`, with the merge commit the host reports and its revert command, and makes the other open PRs stale as after any merge.
+
+```
+$ factory/run.sh approve T-008
+Set aside by your approve: it changes the protected path db/migrations/**: db/migrations/001_add_limits.sql.
+T-008: testing the merge of factory/T-008 into main in a temporary worktree. The full test command runs first.
+T-008 is merged into main as 9c41d07 on the host, https://github.com/acme/pilot/pull/8.
+The full test command passed on the merge result.
+Revert it with: git revert -m 1 9c41d07e2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e
+The tickets that wait for T-008 start at the next watcher tick.
+```
+
+A host that cannot be reached stops `approve` with the host's error and changes nothing: run it again later. One merge runs at a time: `factory/.sessions/merge.lock`.
 
 ### The merge policy
 
 ```json
-"merge": { "mode": "manual", "protected_paths": [], "require_ci": true }
+"merge": { "mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true, "gate_evidence": "recorded" }
 ```
 
 `mode` is `manual` by default: the watcher merges nothing. With `auto`, each tick of `run.sh watch`, after the PR feedback, merges every `pr-open` ticket for which all of these hold:
 
 | Rule | Holds when |
 |---|---|
-| Gate | The last round under "Gate results" reads reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` |
+| Gate | The hooks recorded reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` for the head commit that would merge. See "The gate evidence" below |
 | Rounds | `loop_count` is under 3 |
 | Budget | `cost_usd` is not over `budget_usd` |
 | CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
 | Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
-| Host | Local mode, or `git_host` is `github` or `gitlab` |
+| Sandbox | The merge-result test can run in a sandbox, or `confine_tests` is `off`. See "The tests of a ticket branch run in a sandbox" |
+| Evidence intact | The gate evidence has no `tamper` line and is a plain file of yours |
 
 A pattern starts at the repository root. `**` crosses folders, `*` and `?` do not, and a pattern also matches every file below the folder it names. The policy of bmmb:
 
@@ -705,9 +735,104 @@ A pattern starts at the repository root. `**` crosses folders, `*` and `?` do no
 
 A migration, an auth change, a limits change or a payments change always waits for a person. Everything else that passed the gate and CI merges.
 
-How it merges. A local PR goes through the routine of `approve`. A github PR merges with `gh pr merge <number> --merge`, a gitlab MR with `glab mr merge <iid> --yes`: the host's own merge, so its branch protection still applies. Both live in an internal function of `run.sh`, never in a CLI verb. On any other host the PR waits for a person.
+How it merges. A local PR goes through the routine of `approve`. A host PR merges with the host's own merge, through the adapter of its git host, so its branch protection still applies. Each merge names the head commit `run.sh` checked, and the host refuses a branch that moved since:
+
+| git_host | The merge call | The expected head |
+|---|---|---|
+| github | `gh pr merge <number> --merge` or `--squash` | `--match-head-commit <sha>` |
+| gitlab | `PUT /projects/:id/merge_requests/:iid/merge` through `glab api` | `sha` |
+| azure | `PATCH .../pullRequests/<id>` with status `completed` through `az devops invoke` | `lastMergeSourceCommit` |
+| bitbucket (Cloud) | `POST .../pullrequests/<id>/merge` | the head is compared right before the call |
+| bitbucket (Data Center) | `POST .../pull-requests/<id>/merge?version=<n>` | the head is compared first, and `version` refuses a push after that |
+| gitea | `POST .../pulls/<index>/merge` | `head_commit_id` |
+
+A host PR gets the merge-result test of `approve` first. `run.sh` fetches the PR's branch from origin, so it tests the head the host has, builds the merge with the base, and runs the install and the full test command on it. A failure holds the PR, with the output's tail in the ticket's Work log, and the host never sees a merge call. A pass sends that same head to the host, unless the base moved after the test: then the next round tests the new pair. The watcher never tests the same head and base pair twice.
+
+`method` picks how the host merges: `merge`, the default, makes a merge commit, and `squash` one squashed commit. A local PR always gets a merge commit. No call deletes the branch. The calls live in the adapters inside `run.sh`, never in a CLI verb.
+
+A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The watcher never sends the same branch head and base pair again, so a refusal is no loop. `factory/run.sh approve <id>` sends it again once the host's rules are met.
 
 What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
+
+### The gate evidence
+
+The ticket's own session writes "Gate results". A session that wrote `reviewer: PASS` itself, or committed more code after its gate ran, would pass a rule that read that text. So the merge policy and `approve` read the gate from a file no session can write, tied to the commit that was judged.
+
+`factory/.sessions/gate-<id>.jsonl` holds one JSON line per event:
+
+| kind | Written by | Holds |
+|---|---|---|
+| `verdict` | The usage hook, when reviewer, security, qa or po stops (SubagentStop) | `agent`; `verdict`: the agent's own verdict line from its last message, `PASS`, `FAIL`, `ACCEPT`, `REJECT`, or `NONE` when it has none; `head`: `git rev-parse HEAD` of the ticket worktree at that moment; `dirty`: true when tracked files had uncommitted changes; `agent_id`; `session_id`; `time` |
+| `launch` | The guard, when the session launches a gate agent | `agent`, `prompt_sha256`, `prompt_start` (the first 300 characters), `session_id`, and `denied` when the guard refused it |
+| `rebase` | `run.sh`, after its own clean rebase for a merge | `from` and `to`: the head before and after |
+| `tamper` | `factory/confine.mjs`, when a run of the ticket's code changed the gate evidence, `factory/config.json` or `factory/run.sh` | `by`: the run, such as ``the commit guard's `npm test` ``; `files`: what changed |
+
+Hooks run outside the session's sandbox. The session rules deny edits to `factory/.sessions/`, the sandbox's write list does not hold it, and the guard denies writes there from Edit, Write and Bash.
+
+The gate passed for a commit when, among the `verdict` lines for that commit with a clean tree, the latest of reviewer, security and qa reads `PASS` and the latest of po reads `ACCEPT`. A FAIL after a PASS on the same commit holds. A line for an older commit counts for a newer one only through a `rebase` line: a clean rebase that `run.sh` made right before a merge changes the head but not the reviewed change, and no session follows it. A stale ticket's rebase gets no such line: its next session reruns the gate. The head that counts is the PR head before the merge: the branch for a local PR, the branch on origin for a host PR. The local merge commit or a host's squash commit does not matter.
+
+`merge.gate_evidence` picks the source:
+
+- `recorded`, the default of a new install: the records above.
+- `ticket`: the last round under "Gate results", as before this version. `/factory:init --upgrade` writes it into an existing project, whose open PRs have no records yet, and prints how to switch. Set `recorded` once those PRs merged or reran their gate.
+
+What a person sees when the evidence is missing. The inbox item and `review` say why, then how to answer:
+
+```
+Not merged automatically: no recorded reviewer, security, qa or po verdict for commit 4be81d0: the last gate ran on 9a3c2f7. Rerun the gate with `factory/run.sh resume T-004 --note "rerun the gate"`, or review the PR and approve it with `factory/run.sh approve T-004`.
+```
+
+Other reasons name the agents and the cause: `the last gate ran on <commit>`, `it ran with uncommitted changes in the worktree`, `its last run gave no verdict line`, or `no gate of this ticket was recorded`. A recorded FAIL reads `the recorded gate of commit 4be81d0 reads qa FAIL`, and `approve` never sets it aside. Missing evidence it sets aside:
+
+```
+$ factory/run.sh approve T-004
+Set aside by your approve: no recorded reviewer, security, qa or po verdict for commit 4be81d0: the last gate ran on 9a3c2f7.
+```
+
+How strong it is. The verdict is the gate agent's own last message, and the head is the worktree's at that moment, so a session cannot write a verdict or move it to another commit. It can still steer an agent through its prompt or through the diff file it writes for the round. The guard denies a gate agent prompt that holds a verdict such as `reviewer: PASS`, and the `launch` lines keep each prompt's hash and start for an audit. Any other wording passes. A session can also launch an agent again on the same commit until it passes: each try leaves its `launch` and `verdict` lines. The ticket's tests, which run outside the session, run in a sandbox that cannot write the file: see the next section.
+
+### The tests of a ticket branch run in a sandbox
+
+Two places run code a session wrote outside Claude Code's Bash sandbox, with your full rights. The commit guard is a hook, and it runs the fast test command before each commit. `run.sh` installs and tests the merge result before each merge. Without a sandbox, a test there could write the gate evidence, `factory/config.json`, `factory/run.sh`, `.git/hooks` or your home folder, and reach any host. Both now run that code through `factory/confine.mjs`, in an OS sandbox:
+
+| Run | Code | Writes | Network |
+|---|---|---|---|
+| Commit guard: `commands.test_fast`, or `commands.test` without one | The ticket worktree | The worktree and the temp folders | localhost |
+| Merge-result test: the install command and this machine's fixes | The merge result | Its temporary worktree and the temp folders | Any host |
+| Merge-result test: `commands.test` | The merge result | Its temporary worktree and the temp folders | localhost |
+| A fresh worktree of a branch that already exists, as after a deleted worktree: install, fixes, baseline test, CodeGraph index | The ticket branch | The worktree and the temp folders | Any host for the install, the fixes and the index, localhost for the test |
+| The retro worktree of a retro branch that already exists: install and fixes | The retro branch | The worktree and the temp folders | Any host |
+
+No run can write the main checkout, the repository's git folder, which holds the hooks, the config and every worktree's git files, or the worktree's own `.git` file, even when they sit inside a temp folder. Reads are not limited. "localhost" means listening on any port and connecting to localhost, as `sandbox_local_binding` allows in sessions, so a test reaches the slot's database on its port. With `"sandbox_local_binding": false` the tests get no network. `sandbox_env` in `factory/session-settings.json` moves the npm, uv and Go caches into the temp folder, as in sessions. A new ticket's worktree holds the base, which a person or the merge policy merged, and installs and tests as before.
+
+`confine_tests` in `factory/config.json` decides what happens without a sandbox tool:
+
+- `prefer`, the default: the commit guard and `approve` run the tests as before, and `run.sh` logs `the install and tests of ticket branches run without a sandbox: <why>` once per run. Merge mode `auto` holds every merge instead: `the merge-result test would run without a sandbox: <why>`. `approve` sets that hold aside and prints it.
+- `require`: no code of a ticket branch runs. The commit guard blocks the commit, the merge policy and `approve` hold the merge, and a fresh worktree of an existing branch waits for a person.
+- `off`: everything runs without a sandbox, even when a tool exists. That was the behaviour of 1.4.
+
+The tool. On macOS the sandbox is `/usr/bin/sandbox-exec` with a Seatbelt profile written for each run. Apple marks `sandbox-exec` deprecated, but every macOS ships it, and Anthropic's sandbox runtime, the base of Claude Code's own sandbox, uses it too. The profile denies everything by default, takes its process, Mach service, sysctl and device rules from that runtime, allows writes to the run's folder and the temp folders, then denies the protected paths and any rename of the folders above them. Seatbelt filters the network by address, never by host name, so "any host" means any host. On Linux it is `bwrap` (bubblewrap) from the PATH, which Claude Code's Linux sandbox needs anyway: the file system read-only, the run's folder and the temp folders writable, the protected paths read-only again, and `/run` empty except the resolver, which hides Docker's and the user's service sockets there. `bwrap` keeps the host network for localhost and any host. A tool that fails a trivial run counts as missing. `FACTORY_CONFINE_TOOL=none` makes a machine act as if it had none. Anthropic's sandbox runtime as a command, `srt`, could filter installs by host name. It is a separate npm install, it needs ripgrep, and on Linux socat, its settings format is a beta, and Claude Code builds on the package but offers no command to run something in its sandbox. So the factory uses the two system tools.
+
+Not in the sandbox:
+
+- `slot_setup_command` and `slot_teardown_command`. `factory/config.json` on the base gives them, and they may need Docker. They run in the ticket's worktree, though: a command that reads files there, such as `docker compose` with the repository's compose file or an npm script, runs what the ticket wrote.
+- The doctor. A person runs it on the integration branch, or on the commit `--base` names.
+- `notify_command` and `factory/integrations/board_sync.sh`, from the main checkout.
+
+The reading side. Before and after each run of a ticket's code, the commit guard and `run.sh` compare the ticket's gate evidence, `factory/config.json` and `factory/run.sh`. A change blocks the commit or stops the merge, for example ``the test command `npm test` wrote factory/.sessions/gate-T-001.jsonl in the main checkout while it ran on the merge result``, and adds a `tamper` line to the gate evidence. The merge policy then holds the ticket with `the tests wrote ... during ...` until a person approves it. A gate evidence file that is a link, has a second name or belongs to another user counts the same: `factory/.sessions/gate-T-001.jsonl is not a plain file of yours`. A merge-result test that passed without a sandbox never stands in for a confined one: the next try tests again.
+
+Two more places ran a ticket's code with your rights, and they are closed too. `run.sh` runs its own git commands with `core.hooksPath=/dev/null`: with a relative hooks path, such as husky's, git took the hooks of a rebase from the ticket's worktree. And a session gets the main checkout's `.mcp.json`: Claude Code starts its MCP servers outside the sandbox, and the worktree's copy is the session's to edit.
+
+What it costs. On an Apple M4 Mac under load, a confined `true` takes 35 to 40 ms more than a plain one in `run.sh`, and a commit guard run about 50 ms more, because the guard also checks the tool each time. Most of it is starting `sandbox-exec` and one `git rev-parse`.
+
+### Which PRs a merge makes stale
+
+After any merge, by a person, by `approve` or by the policy, the other open PRs lack the new base.
+
+- In merge mode `manual` every other open PR goes `stale`. A person may merge one by hand, untested, so each gets rebased and gated again.
+- In merge mode `auto` an open PR goes `stale` only when a file it changes also changed on the base since its branch left it, or when `git merge-tree` finds a conflict between it and the new base. The event and the Work log name the files: `stale after T-001 merged: both change shared.txt`. Every other open PR stays `pr-open` and gets no rework budget: the merge-result test checks it against the new base before any merge.
+
+A conflict found at merge time, by `approve` or by the policy, sends an open PR back `stale` with `stale_rework_usd` more budget, and counts as a failed gate round, as a conflict the host reports does. At the third round the ticket goes `needs-human` with the question how to resolve the conflict.
 
 ### digest
 
@@ -963,19 +1088,26 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Slot databases | Create and remove a database per slot | `slot_setup_command` and `slot_teardown_command` in `factory/config.json`, with `{slot}` and `{port}` | One mechanism for any database; file databases inside the worktree need neither |
 | CodeGraph tools in agents | Tool names | `mcp__codegraph__*` | One rule covers all 8 tools and survives renames between versions |
 | Secret files | `.env*` denied except the worktree's own env file | That env file is denied too | Agents never need it; tests load it through the test command |
-| Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
+| Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off. The commit guard and `run.sh` run a ticket's install and tests in a sandbox of their own, `factory/confine.mjs` | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
 | Git host | `gh` or `glab` (B4, B8) | One adapter, `factory/run.sh pr`, for GitHub, GitLab, Bitbucket, Azure DevOps and Gitea. Agents and skills never call a host CLI or API | Projects live on more hosts than GitHub and GitLab, and one adapter keeps the no-merge rule in one place |
 | Gate round limit | The main session sets `needs-human` when `loop_count` reaches 3 (B6) | Also enforced in code: the guard hook denies a fourth coder launch, and `run.sh` stops a session that ends at `loop_count` 3 and refuses to restart such a ticket | The model counted the rounds itself, and no proof run reached 3, because the coder stops early on a failure it cannot fix |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
 | Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that reconciles sessions after a crash, checks merges, pulls the main checkout, routes PR feedback back to the ticket, starts retros through `run.sh retro` and fills free slots, within a daily spending cap | `run.sh` stopped at "no startable ticket left", and every merge, CI failure and review comment needed a person to rerun it |
-| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on github and gitlab. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
+| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on every git host. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
 
 ## Known limits
 
 The Bash sandbox in ticket sessions (`"sandbox": true`, the default):
 
-- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it, the commit guard's test run included.
+- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it. The commit guard's test run and the merge-result test execute code the coder wrote, so they run in a sandbox of their own, `factory/confine.mjs`, per `confine_tests`: see "The tests of a ticket branch run in a sandbox".
+- That sandbox limits writes, not reads. An install gets any host: on macOS Seatbelt cannot filter by host name, and on Linux `bwrap` keeps the host network for installs and tests alike. An install script can send what it reads, such as `~/.npmrc` or `~/.aws`, to any host, as it could before. The Linux backend was not run: no Linux machine took part in the tests.
+- Without a sandbox tool under `"confine_tests": "prefer"`, and always under `"off"`, the commit guard's and `approve`'s test runs can write anywhere you can. The reading-side check then catches a change to the gate evidence, `factory/config.json` and `factory/run.sh` only.
+- With `"sandbox": false` the session's own Bash commands run without any sandbox: every test command the session runs can write the gate evidence directly. `confine_tests` still covers the commit guard and `run.sh`, but the gate evidence of such a project is only as strong as the guard's reading of command text.
+- The slot setup and teardown commands run without a sandbox in the ticket's worktree. A command that reads files there runs what the ticket wrote.
+- The CodeGraph and Context7 MCP servers start with `npx` in the ticket's worktree, outside the sandbox. `npx` prefers a matching package in the worktree's `node_modules`, which the session can write.
+- `"session_bash": "sandbox"`, the default, sets `autoAllowBashIfSandboxed`: a Bash command the sandbox holds runs without an allow rule. The deny rules, the guard hook and the sandbox's write list and network allowlist still bound it. `"session_bash": "allowlist"` keeps one allow rule per command, as in 1.4. The allow rules for the test commands, which the doctor proposes, stay in both modes: qa and the commit guard read them.
+- It denies writes to the git files `run.sh` later uses outside it: the main repository's `hooks`, `config`, `HEAD`, `index` and `packed-refs`, the base branch ref, the other worktrees' git folders, and the worktree's own `.git` file. Claude Code opens the whole git folder to a linked worktree, so without these a session could plant a hook or a config that `run.sh` runs unsandboxed, or move the base branch.
 - It blocks only the secret files that a `Read` deny rule names. The project rules name `.env*`, `*.pem`, `*.key`, `~/.ssh`, `~/.aws`, `~/.azure`, `~/.git-credentials`, `~/.config/gh`, `~/.config/glab-cli` and `~/.config/tea`. Other credential files, such as `~/.npmrc` or `~/.netrc`, stay readable. A test that loads the slot's `.env` reads nothing inside the sandbox.
 - `git push` to `factory/*` and `<FACTORY_HOME>/factory/run.sh pr ...` run outside the sandbox, through `excludedCommands`. Only the bare command with the absolute path matches: a compound such as `run.sh pr view ...; echo $?`, a relative path or a `$FACTORY_HOME` path stays sandboxed and fails. The guard hook denies such a command before it runs and tells the session to run it alone. Inside the sandbox, git's credential helpers cannot read the credentials. A git hook that a project keeps in the worktree, for example through husky's `core.hooksPath`, runs unsandboxed during that push.
 - A `git fetch` inside the session cannot authenticate to a private repository, and a rebase inside it cannot write `.claude/`. So sessions never fetch or rebase. `run.sh` fetches before each session and rebases a stale ticket before its session starts. A rebase that stops on conflicts stays in progress for the coder to finish. When the base moves during a session, the session marks the ticket stale and `run.sh` rebases it on the next run.

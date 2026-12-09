@@ -41,7 +41,7 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 4. The QC gate runs reviewer, security and qa in parallel, then po.
 5. A failed gate sends the findings back to the coder. After 3 failed rounds the ticket stops with `needs-human`.
 6. On a pass the branch is rebased, pushed, and a PR opens.
-7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`.
+7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`. With `"merge": {"mode": "auto"}` only the open PRs that change a file the merge changed, or that conflict with it, go `stale`. The others stay open, and the merge-result test checks them against the new base.
 8. `/factory:retro <id>` adds tests and memory notes and archives the ticket. The watcher starts it on its own.
 
 ## Unattended mode
@@ -69,8 +69,10 @@ A person merges what the merge policy leaves, handles `needs-human` tickets and 
 
 ## Merging
 
-- `factory/run.sh approve <id>` merges a local PR with one command. It rebases the branch when the base moved, runs the full test command on the merge result in a temporary worktree, merges with `--no-ff`, pushes the base when an origin exists, and marks the ticket merged. A failing test run stops it and changes nothing. A host PR merges with one click on the host.
-- The merge policy in `factory/config.json`: `"merge": {"mode": "manual", "protected_paths": [], "require_ci": true}`. With `"mode": "auto"` the watcher merges every open PR whose last gate round passed, whose CI is green or none, whose budget and gate rounds hold, and which changes no protected path. It merges local PRs like `approve`, and github and gitlab PRs with the host's own merge. The rest waits in the inbox with the reason.
+- `factory/run.sh approve <id>` merges a local PR with one command. It rebases the branch when the base moved, builds the merge commit with `git merge-tree`, runs the install and the full test command on it in a temporary worktree, pushes that commit to the base when an origin exists, and marks the ticket merged. A failing test run stops it, changes nothing and leaves the output in the ticket's Work log. A host PR gets the same test, then the host's own merge with the tested head. `approve` sets aside missing gate evidence, the protected paths, the budget, the gate round limit, a test run without a sandbox and tests that changed factory files, never a failed gate, CI or the test. A click on the host counts too.
+- The merge policy in `factory/config.json`: `"merge": {"mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true, "gate_evidence": "recorded"}`. With `"mode": "auto"` the watcher merges every open PR whose gate passed for its head commit, whose CI is green or none, whose budget and gate rounds hold, and which changes no protected path. It merges local PRs like `approve`, and host PRs, after the same merge-result test, with the host's own merge on any git host, naming the head it checked so the host refuses a branch that moved. `"method": "squash"` squashes host PRs. A host that refuses waits in the inbox with its reason, and the same head is not tried again. The rest waits in the inbox with the reason.
+- The gate that counts for a merge is not the "Gate results" the session writes. The hooks record each gate agent's own verdict and the worktree's head commit in `factory/.sessions/gate-<id>.jsonl`, which no session can write. A commit made after the gate has no verdicts: the inbox says so and names the answer, `factory/run.sh resume <id> --note "rerun the gate"` or `approve` after your review. `"gate_evidence": "ticket"` reads "Gate results" instead, the rule of earlier versions, which `--upgrade` keeps for an existing project. `review` shows both.
+- The tests of a ticket's code run in a sandbox, `factory/confine.mjs`, wherever they run outside a session: the commit guard's test run, and the install and the test command on a merge result. They write only in their own worktree and the temp folders, never in this checkout or the git folder. Tests reach localhost, installs any host. macOS uses `sandbox-exec`, Linux `bwrap`. `"confine_tests"` in `factory/config.json` decides what happens on a machine without either: `"prefer"`, the default, runs the tests as before, except that merge mode `auto` holds every merge for you. `"require"` refuses to run them. `"off"` never uses a sandbox. A test that changes the gate evidence, `factory/config.json` or `factory/run.sh` blocks the commit or the merge, and the ticket waits for your `approve`.
 - `factory/run.sh digest [--since <ISO time>]` lists the automatic merges of the last 24 hours, each with its `git revert -m 1 <merge commit>` command.
 - No agent and no session can merge.
 
@@ -89,7 +91,7 @@ They only read files. They do not run inside a factory session.
 
 ## Git host
 
-`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge, or the merge policy of the watcher does on github and gitlab.
+`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge, or the merge policy of the watcher does.
 
 ## Status values
 
@@ -99,7 +101,7 @@ They only read files. They do not run inside a factory session.
 | `running` | A production line step is working |
 | `qc-gate` | The QC gate is checking |
 | `pr-open` | The PR is open (or written to `factory/logs/<id>-pr.md` in local mode) |
-| `stale` | Another PR merged after this PR opened, or the host reports a conflict. `run.sh` rebases it and reruns the gate |
+| `stale` | Another PR merged after this PR opened (in merge mode `auto` only when both change a file or they conflict), or a conflict showed at merge time or on the host. `run.sh` rebases it and reruns the gate |
 | `needs-human` | The factory stopped. The ticket's "Needs human" section says why, as one line: Question, Recommended, Other options |
 | `merged` | The PR is merged, by you or by the merge policy |
 | `done` | The retro finished |

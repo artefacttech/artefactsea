@@ -1,11 +1,14 @@
 // Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket and retro sessions.
-// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch.
+// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch:
+// the gate round limit, and a gate agent's prompt, which it records and which must hold no verdict.
 // Mode "read": Read, Grep and Glob. Bash commands that read files get the same read check in mode "bash".
 // Exit 2 with a reason on stderr blocks the tool call. Exit 0 lets the normal permission rules decide.
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
+import { confined, confinePlan, confineTool, watchEvidence } from '../templates/confine.mjs';
 
 const mode = process.argv[2];
 const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
@@ -478,6 +481,35 @@ function checkRemoteCommand(command) {
   }
 }
 
+// A session works on factory/<ticket> and never moves the base branch: no push to it, no push of every branch, and no
+// merge on a branch other than its own. run.sh merges, by the merge policy or on a person's approve.
+function pushesBase(args, base) {
+  if (args.some((w) => ['--all', '--mirror', '--branches'].includes(w))) return true;
+  if (!base) return false;
+  const [, ...refspecs] = args.filter((w) => !w.startsWith('-'));
+  return refspecs.some((spec) => {
+    const plain = spec.replace(/^\+/, '');
+    return (plain.includes(':') ? plain.slice(plain.indexOf(':') + 1) : plain).replace(/^refs\/heads\//, '') === base;
+  });
+}
+
+function checkBaseBranch(command) {
+  const base = process.env.FACTORY_BASE_BRANCH || config().default_branch || '';
+  const merges = "run.sh merges, by the merge policy or on a person's approve";
+  for (const segment of segments(command)) {
+    const ws = withoutEnvAssignments(words(expand(segment)));
+    const sub = gitSubcommand(ws);
+    const args = ws.slice(ws.indexOf(sub) + 1);
+    if (sub === 'push' && pushesBase(args, base)) deny(`a session never pushes the base branch${base ? ` ${base}` : ''} or every branch. It pushes factory/${ticket} only. ${merges}.`);
+    if (sub === 'merge' && !args.includes('--abort')) {
+      const at = ws.indexOf('-C');
+      const dir = at >= 0 && at < ws.indexOf(sub) ? resolve(cwd, ws[at + 1]) : cwd;
+      const r = spawnSync('git', ['-C', dir, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { encoding: 'utf8' });
+      if (r.status !== 0 || r.stdout.trim() !== `factory/${ticket}`) deny(`git merge runs only on the session's branch factory/${ticket}. A session never merges into ${base || 'the base branch'}: ${merges}.`);
+    }
+  }
+}
+
 function isCommit(command) {
   return segments(command).some((segment) => {
     const ws = withoutEnvAssignments(words(segment));
@@ -542,17 +574,30 @@ function checkCommitTitle(command) {
 }
 
 // The commit guard runs commands.test_fast, or commands.test when no fast command is set. The gate runs the full one.
+// Hooks run outside the session's sandbox, so the tests, code the coder wrote, run in confine.mjs's sandbox per
+// confine_tests, and a run that changed the gate evidence, factory/config.json or factory/run.sh blocks the commit.
 function runTests() {
   const settings = config();
   const testCommand = String(settings.commands?.test_fast || settings.commands?.test || '').trim();
   if (!testCommand) deny('factory/config.json has no test command, so the commit cannot be checked.');
+  const tool = confineTool();
+  const plan = confinePlan(settings.confine_tests, tool);
+  if (plan.mode === 'refused') deny(`${plan.why}. The commit guard runs no test outside a sandbox. Commit blocked.`);
+  const spawn =
+    plan.mode === 'confined'
+      ? confined(testCommand, { cwd: worktree, home, network: 'local', localBinding: settings.sandbox_local_binding !== false, tool })
+      : { file: '/bin/sh', args: ['-c', testCommand], env: {} };
   const seconds = Math.min(Number(settings.test_timeout_seconds) || 600, 840);
-  const run = spawnSync('/bin/sh', ['-c', testCommand], {
+  const check = watchEvidence(home, ticket);
+  const run = spawnSync(spawn.file, spawn.args, {
     cwd: worktree,
+    env: { ...process.env, ...spawn.env },
     encoding: 'utf8',
     timeout: seconds * 1000,
     maxBuffer: 64 * 1024 * 1024,
   });
+  const changed = check(`the commit guard's \`${testCommand}\``);
+  if (changed.length) deny(`the test command \`${testCommand}\` changed ${changed.join(', ')} in the main checkout. Commit blocked, and the merge of ${ticket} waits for a person.`);
   if (run.error) deny(`the test command \`${testCommand}\` did not finish (${run.error.code ?? run.error.message}). Commit blocked.`);
   if (run.status !== 0) {
     const tail = `${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim().split('\n').slice(-30).join('\n');
@@ -586,6 +631,7 @@ if (mode === 'bash') {
   for (const segment of segments(command)) checkSegment(segment);
   checkHostAccess(command);
   checkRemoteCommand(command);
+  checkBaseBranch(command);
   if (isCommit(command)) {
     checkCommitTitle(command);
     if (!commitMessage(command)?.startsWith('test(red):')) runTests();
@@ -596,9 +642,39 @@ if (mode === 'bash') {
 // The QC gate stops after 3 failed rounds (ticket skill, section 6). The main session counts the rounds in
 // loop_count. This hook keeps a fourth coder round from starting even when the session does not act on the count.
 const GATE_ROUNDS = 3;
+const GATE_AGENTS = new Set(['reviewer', 'security', 'qa', 'po']);
+const VERDICT_LINE = /\b(reviewer|security|qa|po)\s*:\s*(pass|fail|accept|reject)\b/i;
+
+// Each gate agent launch goes into the gate evidence file next to the verdicts the usage hook records: the hash and the
+// start of the prompt, so a person can audit how the session steered the agent. A failed write never blocks the launch.
+function recordLaunch(agent, prompt, denied) {
+  const record = {
+    time: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    kind: 'launch',
+    agent,
+    prompt_sha256: createHash('sha256').update(prompt).digest('hex'),
+    prompt_start: prompt.slice(0, 300),
+    session_id: String(input.session_id ?? process.env.FACTORY_SESSION_ID ?? ''),
+    ...(denied ? { denied } : {}),
+  };
+  try {
+    mkdirSync(`${home}/factory/.sessions`, { recursive: true });
+    appendFileSync(`${home}/factory/.sessions/gate-${ticket}.jsonl`, `${JSON.stringify(record)}\n`);
+  } catch (error) {
+    process.stderr.write(`factory guard (${ticket}): the ${agent} launch was not recorded: ${error.message}\n`);
+  }
+}
 
 if (mode === 'agent') {
   const type = String(input.tool_input?.subagent_type ?? '').split(':').pop();
+  if (GATE_AGENTS.has(type)) {
+    const prompt = String(input.tool_input?.prompt ?? '');
+    const steer = VERDICT_LINE.exec(prompt)?.[0];
+    recordLaunch(type, prompt, steer ? `the prompt holds the verdict "${steer}"` : '');
+    if (steer) {
+      deny(`the prompt of the ${type} agent holds the verdict "${steer}". A gate agent reaches its verdict on its own. Name the ticket file, the worktree, the round and the diff file, and launch it again without any verdict.`);
+    }
+  }
   if (type === 'coder') {
     const file = resolve(home, 'factory/tickets', `${ticket}.md`);
     const loops = Number(/^loop_count:[ \t]*(\d+)/m.exec(existsSync(file) ? readFileSync(file, 'utf8') : '')?.[1] ?? 0);

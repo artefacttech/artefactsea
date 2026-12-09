@@ -1,10 +1,14 @@
 // Factory usage tracking, FACTORY_BUILD.md B4. Runs on SubagentStop ("subagent") and on Stop and SessionEnd ("main").
 // Reads only the usage numbers from the finished agent's transcript. Stores counts, never prompt or code content.
 // Never blocks the session on its own errors. On budget overrun it sets needs-human and asks Claude Code to stop.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+// When a gate agent stops it also records the agent's verdict and the worktree's head in factory/.sessions/gate-<id>.jsonl,
+// the gate evidence the merge policy trusts: a session cannot write that folder, and hooks run outside its sandbox.
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const FACTORY_AGENTS = new Set(['architect', 'planner', 'coder', 'reviewer', 'security', 'qa', 'po']);
+const GATE_VERDICTS = { reviewer: ['PASS', 'FAIL'], security: ['PASS', 'FAIL'], qa: ['PASS', 'FAIL'], po: ['ACCEPT', 'REJECT'] };
 const HEADER = ['ticket_id', 'session_id', 'agent', 'model', 'input', 'output', 'cache_read', 'cache_create', 'started', 'finished', 'agent_id', 'cache_create_1h', 'cost_usd'];
 const OPEN_STATUSES = new Set(['ready', 'running', 'qc-gate', 'stale']);
 
@@ -35,6 +39,60 @@ if (mode === 'subagent-start') {
 const agentId = mode === 'subagent' ? String(input.agent_id ?? 'unknown') : 'main';
 const sessionId = String(input.session_id ?? process.env.FACTORY_SESSION_ID ?? 'unknown');
 const transcript = mode === 'subagent' ? input.agent_transcript_path : input.transcript_path;
+
+// The text of the agent's last assistant message. One message spans several transcript lines with the same id.
+function finalText(file) {
+  let id;
+  let text = '';
+  for (const raw of readFileSync(file, 'utf8').split('\n')) {
+    let line;
+    try {
+      line = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (line?.type !== 'assistant') continue;
+    const message = line.message ?? {};
+    if (message.id !== id) {
+      id = message.id;
+      text = '';
+    }
+    const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : Array.isArray(message.content) ? message.content : [];
+    for (const block of blocks) if (block?.type === 'text') text += `${block.text}\n`;
+  }
+  return text;
+}
+
+// One line per gate agent stop: its own verdict line, or NONE, and the commit it judged. A tree with uncommitted
+// changes to tracked files is marked dirty: what the agent saw is not what would merge.
+function recordVerdict() {
+  const text = (transcript && existsSync(transcript) ? finalText(transcript) : '') || String(input.last_assistant_message ?? '');
+  const line = new RegExp(`^\\s*(?:-\\s*)?${agent}\\s*:\\s*(${GATE_VERDICTS[agent].join('|')})\\b(?!\\s*\\|)`, 'im').exec(text);
+  const worktree = process.env.FACTORY_WORKTREE || input.cwd || process.cwd();
+  const git = (...args) => spawnSync('git', ['-C', worktree, ...args], { encoding: 'utf8' });
+  const head = git('rev-parse', 'HEAD');
+  const status = git('status', '--porcelain', '--untracked-files=no');
+  const record = {
+    time: now(),
+    kind: 'verdict',
+    agent,
+    verdict: line ? line[1].toUpperCase() : 'NONE',
+    head: head.status === 0 ? head.stdout.trim() : '',
+    dirty: status.status !== 0 || status.stdout.trim() !== '',
+    agent_id: agentId,
+    session_id: sessionId,
+  };
+  mkdirSync(`${home}/factory/.sessions`, { recursive: true });
+  appendFileSync(`${home}/factory/.sessions/gate-${ticket}.jsonl`, `${JSON.stringify(record)}\n`);
+}
+
+if (mode === 'subagent' && GATE_VERDICTS[agent]) {
+  try {
+    recordVerdict();
+  } catch (error) {
+    process.stderr.write(`factory usage (${ticket}): the ${agent} verdict was not recorded: ${error.message}\n`);
+  }
+}
 if (!transcript || !existsSync(transcript)) quit(`transcript not found: ${transcript}`);
 
 // One API response is written as several transcript lines that repeat the same message id and usage.

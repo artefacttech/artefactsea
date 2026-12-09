@@ -45,12 +45,16 @@
   "slot_teardown_command": "",
   "main_model": "claude-sonnet-5-5",
   "sandbox": true,
+  "session_bash": "sandbox",
   "sandbox_local_binding": true,
+  "confine_tests": "prefer",
   "read_roots": [],
   "merge": {
     "mode": "manual",
+    "method": "merge",
     "protected_paths": [],
-    "require_ci": true
+    "require_ci": true,
+    "gate_evidence": "recorded"
   },
   "standard": {
     "mode": "report",
