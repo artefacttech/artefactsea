@@ -86,7 +86,7 @@ Every call checks the frontmatter: `key`, `line`, `status`, `loop_count` and `br
 
 A move to the same status is allowed.
 
-- `--action gate-round` needs `pr` and `head`, 2 to 5 acceptance criteria with text (a bug story: 1 to 5), `loop_count` below 3, and on the feature line a written Plan.
+- `--action gate-round` needs `pr` and `head`, 2 to 30 acceptance criteria with text (a bug story: 1 to 30), `loop_count` below 3, and on the feature line a written Plan.
 - `--reset-loops` opens a new round for a story at `loop_count` 3. It applies only to the move from `needs-human` to `running` or `qc-gate`, and the coordinator uses it only after the user's own answer to continue. The coordinator then sets `loop_count` to 0 and writes the Work log line `- user <time>: continue after 3 rounds: <the user's words>`. That line is the one Work log line the coordinator writes. Without the flag, the gate round stays refused.
 - `--action merge-gate`, and every `--to pr-open`, reads the last round block: reviewer PASS, security PASS, qa PASS, po ACCEPT, ci PASS or NONE, no `blocker` or `major` finding, and a `Head:` line that matches the story's `head` and `--head`.
 - `--action start --stories-dir .agent-out --limit <N>` is the batch start: status `ready`, every `depends_on` story `merged` or `done`, no shared file with a `running` or `qc-gate` story, one `exclusive` story at a time, and fewer than N stories at `running` or `qc-gate`.

@@ -83,6 +83,7 @@ An interface is anything other code or users depend on: a public function or typ
 ### 6. Write acceptance criteria
 
 - Write 2 to 5 criteria per feature or small story, and 1 to 5 per bug story. Format: `- [ ] AC1: <criterion>`.
+- A ticket that arrives with its own numbered acceptance criteria stays one story when the user asks for one story per ticket: copy every criterion as `AC<n>`, in the ticket's order, up to 30. Split it only when it holds more than 30 or the user asks for a split.
 - Each criterion names one observable result that a test or a person can check: an input or action, and the output or state that follows.
 - Each criterion fails at the commit the story starts from. For each one, name the observation that would show it false.
 - Drop a criterion that is already true, one that only another story can satisfy, and one that only restates the request.

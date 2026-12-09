@@ -1,6 +1,6 @@
 {
   "name": "orca-sdlc",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Standard skills, agents and code standard for stories run through Orca: a coordinator that takes a story through design, test-first coding and a QC gate (reviewer, security, QA, then PO) to a PR a person merges.",
   "author": {
     "name": "andri",

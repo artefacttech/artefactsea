@@ -30,6 +30,8 @@ const MOVES = {
 const RUNNING = ['running', 'qc-gate'];
 const FINISHED = ['merged', 'done'];
 const MAX_ROUNDS = 3;
+// A split story has 2 to 5 criteria. A ticket run whole, with its own numbered criteria, may hold up to 30.
+const MAX_CRITERIA = 30;
 const WANTED = { reviewer: ['PASS'], security: ['PASS'], qa: ['PASS'], po: ['ACCEPT'], ci: ['PASS', 'NONE'] };
 const VALUE_FLAGS = ['--to', '--action', '--head', '--stories-dir', '--limit', '--among', '--memory-dir', '--record'];
 
@@ -142,7 +144,7 @@ function gateRoundReasons(story, opts) {
   if (!f.head) reasons.push('head is empty');
   const criteria = (story.sections['Acceptance criteria'] ?? '').split('\n').filter((l) => /^- \[[ xX]\] AC\d+:\s*\S/.test(l)).length;
   const least = f.line === 'bug' ? 1 : 2;
-  if (criteria < least || criteria > 5) reasons.push(`the story has ${criteria} acceptance criteria, a gate round on the ${f.line} line needs ${least} to 5`);
+  if (criteria < least || criteria > MAX_CRITERIA) reasons.push(`the story has ${criteria} acceptance criteria, a gate round on the ${f.line} line needs ${least} to ${MAX_CRITERIA}`);
   const plan = story.sections.Plan ?? '';
   if (f.line === 'feature' && (plan === '' || /^<[^>]*>$/.test(plan))) reasons.push('the Plan section is still the template placeholder (feature line)');
   return reasons;

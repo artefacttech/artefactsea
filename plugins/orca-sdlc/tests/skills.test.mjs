@@ -191,8 +191,8 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.0.0', () => {
+test('plugin.json has version 1.0.1', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.0.0');
+  assert.equal(plugin.version, '1.0.1');
   assert.equal(plugin.name, 'orca-sdlc');
 });

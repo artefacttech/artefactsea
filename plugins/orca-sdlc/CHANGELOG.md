@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1 (2026-12-10)
+
+- A gate round accepts a story with up to 30 acceptance criteria (before: 5). A split story still gets 2 to 5; a ticket run whole keeps its own criteria.
+
 ## 1.0.0 (2026-12-10)
 
 - Coordinator skill `sdlc-coordinator` runs one story through design, test-first coding, a QC gate and a merge gate with Orca workers, and never merges.

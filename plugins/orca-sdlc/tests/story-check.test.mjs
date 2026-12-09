@@ -200,13 +200,14 @@ test('a gate round without pr or without head is refused', () => {
   assert.match(noHead.out, /refused: head /);
 });
 
-test('a gate round needs 2 to 5 acceptance criteria', () => {
+test('a gate round needs 2 to 30 acceptance criteria', () => {
   const ac = (n) => Array.from({ length: n }, (_, i) => `- [ ] AC${i + 1}: Result ${i + 1} shows.`).join('\n');
   const run = (body) => check(storyFile({ status: 'running', pr: '12', head: HEAD }, { 'Acceptance criteria': body }), '--action', 'gate-round');
   assert.equal(run(ac(2)).code, 0);
   assert.equal(run(ac(5)).code, 0);
+  assert.equal(run(ac(30)).code, 0);
   assert.equal(run('- [x] AC1: Done.\n- [ ] AC2: Open.').code, 0);
-  for (const body of [ac(1), ac(6), ac(0), '- [ ] AC1:\n- [ ] AC2:']) {
+  for (const body of [ac(1), ac(31), ac(0), '- [ ] AC1:\n- [ ] AC2:']) {
     const r = run(body);
     assert.equal(r.code, 1, body);
     assert.match(r.out, /refused: .*criteria/);
@@ -225,20 +226,20 @@ test('a feature gate round is refused while the Plan is the template placeholder
   assert.equal(check(storyFile({ ...fields, line: 'bug' }), '--action', 'gate-round').code, 0);
 });
 
-test('a bug story passes a gate round with 1 to 5 criteria', () => {
+test('a bug story passes a gate round with 1 to 30 criteria', () => {
   const ac = (n) => Array.from({ length: n }, (_, i) => `- [ ] AC${i + 1}: Result ${i + 1} shows.`).join('\n');
   const run = (line, n) => check(storyFile({ status: 'running', pr: '12', head: HEAD, line }, { 'Acceptance criteria': ac(n), Plan: '1. Do it.' }), '--action', 'gate-round');
   assert.equal(run('bug', 1).code, 0);
-  assert.equal(run('bug', 5).code, 0);
-  for (const n of [0, 6]) {
+  assert.equal(run('bug', 30).code, 0);
+  for (const n of [0, 31]) {
     const r = run('bug', n);
     assert.equal(r.code, 1, `bug ${n}`);
-    assert.match(r.out, /refused: .*criteria.*1 to 5/);
+    assert.match(r.out, /refused: .*criteria.*1 to 30/);
   }
   for (const line of ['small', 'feature']) {
     const r = run(line, 1);
     assert.equal(r.code, 1, line);
-    assert.match(r.out, /refused: .*criteria.*2 to 5/);
+    assert.match(r.out, /refused: .*criteria.*2 to 30/);
   }
 });
 
