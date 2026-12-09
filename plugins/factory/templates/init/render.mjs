@@ -124,6 +124,8 @@ const UPGRADE_IGNORE_LINES = ['factory/.retro.lock', 'factory/.watch.lock', 'fac
 // Upgrade adds "session_bash": "sandbox" to a sandboxed project, which changes how its sessions run Bash.
 const SESSION_BASH_NOTE =
   'factory/config.json got "session_bash": "sandbox": a sandboxed session now runs any Bash command the sandbox holds without an allow rule. The deny rules, the guard hook, the write list and the network allowlist still hold. Set it to "allowlist" to keep one allow rule per command.';
+const GATE_EVIDENCE_NOTE =
+  'factory/config.json got "merge": {"gate_evidence": "ticket"}: the merge policy and approve still read the gate from the "Gate results" the ticket\'s own session writes. Set it to "recorded" to trust only the verdicts the hooks record for the commit that merges, once the open PRs have merged or rerun their gate.';
 const PROPOSED_PATCH = 'factory/logs/doctor-proposed.patch';
 const MACHINE_FILE = 'factory/.machine.json';
 const BASELINE_FILE = 'factory/standard-baseline.json';
@@ -891,9 +893,13 @@ function planUpgrade(p, version) {
     { GIT_HOST: config.git_host ?? '', GIT_HOST_URL: '', DEFAULT_BRANCH: config.default_branch, ...commandValues(commands) },
     'templates/config.json',
   );
+  // A project from before the gate evidence records has PRs whose gate no hook recorded, so it keeps the ticket's text.
+  const keepTicketGate = config.merge?.gate_evidence === undefined;
+  if (keepTicketGate) template.merge = { ...template.merge, gate_evidence: 'ticket' };
   ops.push(mergeJson(p, 'factory/config.json', (existing) => addMissing(existing, template)));
   const notes = [];
   if (!('session_bash' in config) && config.sandbox !== false) notes.push(SESSION_BASH_NOTE);
+  if (keepTicketGate) notes.push(GATE_EVIDENCE_NOTE);
 
   // C7 .gitignore lines for the runtime files of newer versions. The event log sits in factory/logs/, so it needs its
   // own line only where factory/logs/ is not ignored.

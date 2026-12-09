@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { PASSWORD, USER, startServer } from './fixtures/fake-host.mjs';
+import { recordGate } from './fixtures/factory-project.mjs';
 
 const plugin = join(import.meta.dirname, '..');
 // No test may hang: each test and each run.sh call has a hard timeout.
@@ -454,6 +455,7 @@ for (const host of HOSTS) {
         ticket(p, id, { status: 'pr-open', pr: pr(n), ci: 'none' });
         const file = join(p.home, 'factory/tickets', `${id}.md`);
         writeFileSync(file, readFileSync(file, 'utf8').replace(/\n## Gate results\n[^]*?(?=\n## )/, GATE));
+        recordGate(p.home, id, heads[`factory/${id}`]);
       }
       const watch = () => factory(p, ['watch', '--once'], { ...extra, FACTORY_WATCH_SECONDS: '1' });
       const prOf = (n) => hostState(p).prs.find((x) => x.number === n);
@@ -481,6 +483,7 @@ for (const host of HOSTS) {
       git(p.home, 'push', '-q', 'origin', 'factory/T-011');
       const moved = git(p.home, 'rev-parse', 'HEAD');
       git(p.home, 'switch', '-q', 'main');
+      recordGate(p.home, 'T-011', moved);
       const later = hostState(p);
       later.prs.find((x) => x.number === 11).head = moved;
       writeFileSync(p.state, JSON.stringify(later));

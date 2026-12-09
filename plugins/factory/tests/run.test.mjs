@@ -1525,7 +1525,7 @@ test('review shows a local PR with its description, gate, diffstat and the comma
   ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2', ci: 'green' });
   const host = factory(p, ['review', 'T-002']);
   assert.equal(host.status, 0, host.stderr);
-  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nMerge it with one command:\n {2}factory\/run\.sh approve T-002\nIt checks the gate and CI, runs the full test command on the merge result/);
+  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n {2}Recorded verdicts: no recorded reviewer, security, qa or po verdict for commit none: no gate of this ticket was recorded\.\n\nMerge it with one command:\n {2}factory\/run\.sh approve T-002\nIt checks the gate and CI, runs the full test command on the merge result/);
   ticket(p, 'T-003');
   const none = factory(p, ['review', 'T-003']);
   assert.equal(none.status, 1);
