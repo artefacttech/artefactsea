@@ -483,6 +483,10 @@ function checkRemoteCommand(command) {
     for (const [is, form] of [[isPrCommand, prCommand()], [isEnvNeed, envNeedCommand()]]) {
       if (is(ws) && !segment.startsWith(`${form} `)) deny(`write the command as \`${form} ...\`: the absolute path, no quotes, no variable. Only that form runs outside the sandbox.`);
     }
+    // The kind is one word, so nothing else, such as "$(...)", can ride along outside the sandbox.
+    if (isEnvNeed(ws) && !new RegExp(`^${envNeedCommand().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} [a-z]+$`).test(segment.trim())) {
+      deny(`write the command as \`${envNeedCommand()} <kind>\`, with one kind such as postgres and nothing after it.`);
+    }
   }
 }
 

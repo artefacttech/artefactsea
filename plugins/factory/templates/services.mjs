@@ -78,7 +78,7 @@ export const SERVICES = {
         return `mongodb://${auth}${host}:${port}/${v.MONGO_INITDB_DATABASE ?? 'app'}${user ? '?authSource=admin' : ''}`;
       },
       name: 'MONGODB_URI',
-      names: /MONGO/,
+      names: /^MONGO(DB)?_(URI|URL)$/,
     },
   },
   rabbitmq: { port: 5672, marks: /rabbitmq/ },
@@ -176,10 +176,11 @@ export function readServices(home) {
   }
 }
 
-// What the tests of a slot get: the variables of its services and the ports a sandbox must let them reach.
+// What the tests of a slot get: the variables of its services, and the ports a sandbox lets them reach. Only the ports
+// of services run.sh started: a server it found, such as your own, gets no opening in the sandbox.
 export function slotServiceEnv(home, slot) {
   const records = readServices(home).services.filter((r) => r.slot === slot && r.started_at);
-  return { env: Object.assign({}, ...records.map((r) => r.env ?? {})), ports: records.map((r) => r.port).filter(Number.isInteger) };
+  return { env: Object.assign({}, ...records.map((r) => r.env ?? {})), ports: records.filter((r) => r.stop).map((r) => r.port).filter(Number.isInteger) };
 }
 
 // True when something accepts a TCP connection on host:port within ms.

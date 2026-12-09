@@ -126,7 +126,7 @@ They only read files. They do not run inside a factory session.
 - Tests: {{TEST_ISOLATION}}.
 - `run.sh` keeps tickets that share an expected file apart, and runs only one `exclusive` ticket at a time.
 - When a session's tests need a service nobody set up, it runs `factory/run.sh env need postgres` (or `mysql`, `redis`, `mongo`). `run.sh` uses a server the slot or this machine already has, else starts the service of a compose file of this checkout, else the plain image in Docker, else a local postgres or redis, each per slot on its own port on 127.0.0.1. It writes the connection line into the slot env file and gives it to the commit guard and the merge-result test. It never installs anything: when nothing works, the ticket stops with `needs-human` and the command for you, such as `open -a Docker`.
-- A merge, the merge-result test's end and `factory/run.sh cleanup` stop what it started. A kind it started once is provisioned at each later slot start on this machine. `"services": ["postgres"]` in `factory/config.json` makes that permanent.
+- A merge, the merge-result test's end, the next ticket in the same slot and `factory/run.sh cleanup` stop what it started. A kind it started once is provisioned at each later slot start on this machine. `"services": ["postgres"]` in `factory/config.json` makes that permanent.
 - `factory/run.sh resume <id> --note "cannot test here"` lets the session go on without the service. It names each criterion it could not test in the Work log, and the merge waits for your `approve`.
 
 ## Models per agent

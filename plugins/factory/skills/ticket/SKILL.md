@@ -72,13 +72,13 @@ The budget stop, the gate round limit and a coder blocked by a failure, a tool o
 
 ### A service the tests need
 
-When the coder or qa reports that a test cannot reach a service, such as a refused connection on a database port or a missing database, and names its kind, ask `run.sh` for it before any needs-human. Run `<FACTORY_HOME value>/factory/run.sh env need <kind>` on its own, with no quotes and nothing before or after it. The kind is `postgres`, `mysql`, `redis` or `mongo`.
+When the coder or qa reports that a test cannot reach a service, such as a refused connection on a database port or a missing database, and names its kind, ask `run.sh` for it before any needs-human. Run `<FACTORY_HOME value>/factory/run.sh env need <kind>` on its own, with no quotes and nothing before or after it, and a Bash timeout of 600000 ms: a first start may pull an image. The kind is `postgres`, `mysql`, `redis` or `mongo`.
 
 | Exit | Do |
 |---|---|
 | 0 | It printed `NAME=value` lines and one sentence, and wrote the lines to the worktree's env file. Give the lines to the coder and qa in their next launch, to put in front of the test command. Retry the step. A gate round lost only to the missing service is no failed round: leave `loop_count` as it is and run the round again |
 | 1 | No service could start here. `run.sh` set `needs-human` with the command a person runs. Refresh the board and stop |
-| 2 | `run.sh` refused: the kind is not one it starts, or the call was not this session's own. Set `needs-human` with the coder's report |
+| 2 | `run.sh` refused or failed: the kind is not one it starts, the call was not this session's own, or it printed an error. Set `needs-human` with the coder's report and that error |
 
 After a person's note `cannot test here`, never claim those tests passed. Add one Work log line per criterion whose test needs the service: `- main <time>: untested AC<n>: no <kind>. <what the test needs>`. Tell the coder to write those tests so they skip when the service's variable is not set, and go on. `run.sh` holds the merge for a person while such lines exist.
 

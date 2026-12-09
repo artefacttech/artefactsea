@@ -1203,8 +1203,8 @@ async function syncMerges() {
     }
   }
   if (merged.length) {
-    releaseServices((r) => merged.includes(r.ticket), merged.join(', '));
     staleAfter(merged);
+    releaseServices((r) => merged.includes(r.ticket), merged.join(', '));
   }
   if (failure) throw failure;
   return merged;
@@ -1426,6 +1426,11 @@ const serviceState = () => services?.readServices(HOME) ?? { services: [], learn
 const docker = (args, options = {}) => sh('docker', args, { timeout: 600000, ...options });
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const HOW = { existing: 'already running', compose: 'from the compose file', docker: 'in Docker', local: 'as a local instance' };
+// What the compose override takes away from the repository's service: anything a slot would share with another slot,
+// with your own stack, or with the host.
+const COMPOSE_RESETS = ['container_name', 'network_mode', 'privileged', 'pid', 'ipc', 'userns_mode'].map((key) => `    ${key}: !reset null`).concat(
+  ['volumes', 'volumes_from', 'devices', 'cap_add', 'security_opt'].map((key) => `    ${key}: !reset []`),
+);
 
 // factory/doctor.mjs reads the compose files and env examples. run.sh loads it only for a service request.
 let doctorLoad = null;
@@ -1464,8 +1469,19 @@ function slotEnv(slot) {
   return { lines: [...own, ...Object.entries(env).map(([name, value]) => `${name}=${value}`)], env, ports };
 }
 
+// The worktree is the session's, and run.sh writes outside the sandbox: a link a session put at the env file or above
+// it must not carry the write out of the worktree. A new file of an unguessable name replaces the env file's name, so a
+// symbolic or a hard link there is replaced, never written through.
 function writeEnvFile(dir, lines) {
-  if (config.env_file && lines.length && existsSync(dir)) writeFileSync(join(dir, config.env_file), `${lines.join('\n')}\n`);
+  if (!config.env_file || !lines.length || !existsSync(dir)) return;
+  const file = join(dir, config.env_file);
+  const folder = dirname(file);
+  const root = realpathSync(dir);
+  const real = existsSync(folder) ? realpathSync(folder) : '';
+  if (real !== root && !real.startsWith(`${root}/`)) return say(`${config.env_file} in ${dir} was not written: its folder is missing or leads out of the worktree`);
+  const temp = join(folder, `.${basename(file)}.${randomUUID()}`);
+  writeFileSync(temp, `${lines.join('\n')}\n`, { flag: 'wx' });
+  renameSync(temp, file);
 }
 
 function dockerState() {
@@ -1483,8 +1499,17 @@ function localBinaries(kind) {
   return [...String(process.env.PATH ?? '').split(delimiter).filter(Boolean), ...kept].find((dir) => names.every((name) => existsSync(join(dir, name)))) ?? null;
 }
 
-// A compose value with ${NAME}, ${NAME:-default} or ${NAME-default} filled from the environment, as compose fills it.
-const composeValue = (value) => String(value ?? '').replace(/\$\{(\w+)(?::?-([^}]*))?\}/g, (match, name, fallback) => process.env[name] || fallback || '');
+// A compose value with ${NAME}, ${NAME:-default} or ${NAME-default} filled as compose fills it: from the environment,
+// then from the .env file beside the compose file.
+function composeValue(value, dotenv) {
+  return String(value ?? '').replace(/\$\{(\w+)(?::?-([^}]*))?\}/g, (match, name, fallback) => process.env[name] || dotenv[name] || fallback || '');
+}
+
+function composeDotenv(file) {
+  const path = join(dirname(join(HOME, file)), '.env');
+  const text = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  return Object.fromEntries([...text.matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/gm)].map((m) => [m[1], m[2].trim().replace(/^(["'])(.*)\1$/, '$2')]));
+}
 
 // The facts of the ladder for kind in slot (services.envPlan). Compose files and env examples come from the main
 // checkout, which a session cannot write, never from the ticket's worktree.
@@ -1502,7 +1527,12 @@ async function serviceFacts(slot, kind) {
     const url = services.urlKind(value);
     if (url?.kind === kind && services.isLocalHost(url.host)) configured.push({ name, value, host: url.host, port: url.port, listening: await services.listening(url.port) });
   }
-  const compose = tree ? doctor.composeFacts(tree).find((s) => s.kind === kind && s.image) ?? null : null;
+  // A link in the main checkout could hand the compose step a file a session wrote in its worktree.
+  const own = (file) => {
+    const real = realPath(join(HOME, file));
+    return real.startsWith(`${realPath(HOME)}/`) && !real.startsWith(`${realPath(WORKTREES)}/`);
+  };
+  const compose = tree ? doctor.composeFacts(tree).find((s) => s.kind === kind && s.image && own(s.file)) ?? null : null;
   const local = localBinaries(kind);
   return { platform: process.platform, record: await liveService(slot, kind), configured, compose, docker: dockerState(), local: Boolean(local), localDir: local, name: services.envName(kind, values), failed: {} };
 }
@@ -1521,7 +1551,7 @@ async function liveService(slot, kind) {
 async function serviceAlive(r) {
   if (r.stop?.container) return docker(['inspect', '--format', '{{.State.Running}}', r.stop.container]).out === 'true';
   if (r.stop?.project) return Boolean(docker(['ps', '-q', '--filter', `label=com.docker.compose.project=${r.stop.project}`, '--filter', 'status=running']).out);
-  if (r.stop?.dir) return Boolean(localPid(r.kind, r.stop.dir)) && (await services.listening(r.port));
+  if (r.stop?.dir) return Boolean(localPid(r.kind, r.stop.dir, r.port)) && (await services.listening(r.port));
   return services.listening(r.port);
 }
 
@@ -1551,19 +1581,21 @@ function notStarted(record, why, command) {
 // command a person can run to see it.
 const START = {
   // The compose service of the main checkout, as its own project per slot and kind, published on the slot's port on
-  // 127.0.0.1. The override file run.sh writes changes only the port, the container name and variables the URL needs.
+  // 127.0.0.1. The override file run.sh writes sets the port, adds variables the URL needs, and drops what would share
+  // state or the host with this machine: the container name, volumes and host-level options.
   async compose(slot, kind, owner, facts) {
     const s = services.SERVICES[kind].start;
     const c = facts.compose;
     const port = services.slotPort(kind, appPort(slot));
     if (!port) return { why: `the ${kind} port of slot ${slot} would be above 65535: lower slots.base_port`, command: null };
     const project = serviceName(slot, kind);
-    const variables = s.variables(Object.fromEntries(Object.entries(c.environment).map(([k, v]) => [k, composeValue(v)])));
+    const dotenv = composeDotenv(c.file);
+    const variables = s.variables(Object.fromEntries(Object.entries(c.environment).map(([k, v]) => [k, composeValue(v, dotenv)])));
     const missing = Object.entries(variables).filter(([k]) => !Object.hasOwn(c.environment, k));
     const container = c.ports.find((p) => p.container)?.container ?? services.KNOWN_PORTS[kind];
     mkdirSync(SERVICE_DIR, { recursive: true });
     const override = join(SERVICE_DIR, `${project}.compose.yml`);
-    const lines = ['services:', `  ${JSON.stringify(c.name)}:`, '    ports: !override', `      - "127.0.0.1:${port}:${container}"`, '    container_name: !reset null'];
+    const lines = ['services:', `  ${JSON.stringify(c.name)}:`, '    ports: !override', `      - "127.0.0.1:${port}:${container}"`, ...COMPOSE_RESETS];
     if (missing.length) lines.push('    environment:', ...missing.map(([k, v]) => `      ${k}: ${JSON.stringify(v)}`));
     writeFileSync(override, `${lines.join('\n')}\n`);
     const files = ['-p', project, '-f', join(HOME, c.file), '-f', override];
@@ -1587,8 +1619,9 @@ const START = {
     docker(['rm', '-f', '-v', name]);
     const r = docker(args);
     if (!r.ok) return notStarted(record, `\`docker run\` of ${s.image} failed: ${tail(r, 1)}`, `docker ${args.join(' ')}`);
-    const ready = await waitFor(() => docker(['exec', name, ...s.ready(variables)]).ok);
-    return ready ? started(record) : notStarted(record, `${kind} in the container ${name} did not answer within ${SERVICE_READY_MS / 1000} seconds`, `docker logs ${name}`);
+    if (await waitFor(() => docker(['exec', name, ...s.ready(variables)]).ok)) return started(record);
+    const logs = tail(docker(['logs', '--tail', '3', name]), 3);
+    return notStarted(record, `${kind} in the container ${name} did not answer within ${SERVICE_READY_MS / 1000} seconds: ${logs}`, `docker ${args.join(' ')}`);
   },
   async local(slot, kind, owner, facts) {
     const port = services.slotPort(kind, appPort(slot));
@@ -1596,11 +1629,11 @@ const START = {
     const dir = join(SERVICE_DIR, `${kind}-slot${slot}`);
     const record = serviceRecord(slot, kind, owner, 'local', port, LOCAL[kind].url(port), { dir }, facts.name);
     putService(record);
-    stopLocal(kind, dir);
+    stopLocal(kind, dir, port);
     mkdirSync(SERVICE_DIR, { recursive: true });
     const failure = LOCAL[kind].start(facts.localDir, dir, port);
     if (failure) return notStarted(record, failure, null);
-    const ready = await waitFor(async () => Boolean(localPid(kind, dir)) && (await services.listening(port)), 30000);
+    const ready = await waitFor(async () => Boolean(localPid(kind, dir, port)) && (await services.listening(port)), 30000);
     return ready ? started(record) : notStarted(record, `the local ${kind} did not answer on port ${port} within 30 seconds`, null);
   },
 };
@@ -1608,8 +1641,8 @@ const START = {
 // Local instances, for a machine without Docker. Their data lives in factory/.sessions/services, which a session cannot
 // write, and they listen on 127.0.0.1 only. A session reaches them from its sandbox and they run outside it, so they deny
 // what would run code there: the tests get a postgres role that may create databases, and the superuser's password,
-// which reaches initdb through stdin and never a file, is removed after the set-up. redis runs without CONFIG, MODULE
-// and DEBUG.
+// which reaches initdb through stdin and never a file, is removed after the set-up. redis runs without CONFIG, MODULE,
+// DEBUG and the commands that connect to another host.
 const LOCAL = {
   postgres: {
     url: (port) => `postgresql://factory:factory@127.0.0.1:${port}/app`,
@@ -1628,7 +1661,7 @@ const LOCAL = {
     url: (port) => `redis://127.0.0.1:${port}`,
     start(bin, dir, port) {
       mkdirSync(dir, { recursive: true });
-      const off = ['CONFIG', 'MODULE', 'DEBUG'].flatMap((command) => ['--rename-command', command, '']);
+      const off = ['CONFIG', 'MODULE', 'DEBUG', 'MIGRATE', 'REPLICAOF', 'SLAVEOF'].flatMap((command) => ['--rename-command', command, '']);
       const args = ['--port', String(port), '--bind', '127.0.0.1', '--dir', dir, '--daemonize', 'yes', '--pidfile', join(dir, 'redis.pid'), '--logfile', join(dir, 'redis.log'), '--save', '', '--appendonly', 'no', ...off];
       const r = sh(join(bin, 'redis-server'), args);
       return r.ok ? null : `redis-server failed: ${tail(r, 1)}`;
@@ -1637,18 +1670,22 @@ const LOCAL = {
 };
 
 // The pid of the local instance in dir while it runs: the first line of postgres's postmaster.pid or of redis.pid,
-// when that process is still a postgres or a redis, not one that got the pid after a restart.
-function localPid(kind, dir) {
+// when that process still names its folder (postgres -D <dir>) or its port (redis-server 127.0.0.1:<port>), not a
+// process that got the pid after a restart, such as your own postgres.
+function localPid(kind, dir, port) {
   const file = join(dir, kind === 'postgres' ? 'postmaster.pid' : 'redis.pid');
   const pid = existsSync(file) ? Number(readFileSync(file, 'utf8').split('\n')[0]) : 0;
   if (!Number.isInteger(pid) || pid <= 0 || !processExists(pid)) return 0;
-  return (spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').includes(kind) ? pid : 0;
+  const command = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+  return command.includes(kind === 'postgres' ? dir : `:${port}`) ? pid : 0;
 }
 
-function stopLocal(kind, dir) {
-  const pid = localPid(kind, dir);
+function stopLocal(kind, dir, port) {
+  const pid = localPid(kind, dir, port);
   if (pid) {
-    process.kill(pid, kind === 'postgres' ? 'SIGINT' : 'SIGTERM');
+    try {
+      process.kill(pid, kind === 'postgres' ? 'SIGINT' : 'SIGTERM');
+    } catch {}
     const deadline = Date.now() + 15000;
     while (processExists(pid) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   }
@@ -1670,7 +1707,7 @@ function stopService(r) {
     if (out.ok) rmSync(join(SERVICE_DIR, `${r.stop.project}.compose.yml`), { force: true });
     return out;
   }
-  if (r.stop?.dir) return stopLocal(r.kind, r.stop.dir);
+  if (r.stop?.dir) return stopLocal(r.kind, r.stop.dir, r.port);
   return { ok: true, out: '', err: '' };
 }
 
@@ -1678,20 +1715,24 @@ function stopService(r) {
 // cleanup. A stop that fails, such as while Docker is down, keeps the record, so the next cleanup tries again.
 function releaseServices(match, who) {
   for (const r of serviceState().services.filter(match)) {
-    const out = stopService(r);
-    if (!out.ok) {
-      say(`${who}: could not stop ${r.kind} of slot ${r.slot}: ${tail(out, 1)}`);
-      continue;
+    try {
+      const out = stopService(r);
+      if (!out.ok) {
+        say(`${who}: could not stop ${r.kind} of slot ${r.slot}: ${tail(out, 1)}`);
+        continue;
+      }
+      dropService(r);
+      if (r.stop) event('env-stopped', { ticket: r.ticket, detail: `${r.kind} of slot ${r.slot}, ${HOW[r.how]}`, message: `${who}: stopped ${r.kind} of slot ${r.slot}, ${HOW[r.how]}` });
+    } catch (error) {
+      say(`${who}: could not stop ${r.kind} of slot ${r.slot}: ${error.message}`);
     }
-    dropService(r);
-    if (r.stop) event('env-stopped', { ticket: r.ticket, detail: `${r.kind} of slot ${r.slot}, ${HOW[r.how]}`, message: `${who}: stopped ${r.kind} of slot ${r.slot}, ${HOW[r.how]}` });
   }
 }
 
-// A slot serves one ticket at a time, so its services serve the ticket that takes it.
+// A slot serves one ticket at a time. What another ticket left there goes, so this ticket's tests start from a clean
+// service, not one with the other ticket's migrations.
 function serveSlot(slot, owner) {
-  if (!serviceState().services.some((r) => r.slot === slot && r.ticket !== owner)) return;
-  withServices((state) => state.services.forEach((r) => r.slot === slot && (r.ticket = owner)));
+  releaseServices((r) => r.slot === slot && r.ticket !== owner, owner);
 }
 
 // The ladder for kind in slot on behalf of owner, a ticket id: each step of services.envPlan until one works. Returns
@@ -1713,8 +1754,8 @@ async function provision(slot, kind, owner) {
   }
 }
 
-// The services of a slot start: the slot's services serve owner now, and each needed kind is provisioned. A kind that
-// cannot start is logged, and the session can still ask for it, which asks a person. Returns the slot env.
+// The services of a slot start: what another ticket left in the slot goes, and each needed kind is provisioned. A kind
+// that cannot start is logged, and the session can still ask for it, which asks a person. Returns the slot env.
 async function serveServices(owner, slot) {
   if (!services) return slotEnv(slot);
   serveSlot(slot, owner);
@@ -4428,6 +4469,8 @@ function mergePlan(t) {
 // output. A service that cannot start throws, so no result is kept for an environment that may come back.
 async function mergeTests(t, dir, plan) {
   try {
+    // A merge-result test that was interrupted left its services: the next one starts clean.
+    releaseServices((r) => r.slot === plan.slot, `the merge-result test of ${t.id}`);
     for (const kind of plan.services) {
       const r = await provision(plan.slot, kind, t.id);
       if (r.propose) throw new MergeStop(`the ${kind} the tests need could not start for the merge-result test: ${r.propose.why}. A person can run \`${r.propose.command}\``, 'tests');
@@ -4561,8 +4604,8 @@ function recordMerge(t, { sha, base, squash = false, waived = [], unreviewed = [
   });
   notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base}${host ? ' on the host' : ''}${as}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
   setPolicyState(t.id, null);
-  releaseServices((r) => r.ticket === t.id, t.id);
   staleAfter([t.id]);
+  releaseServices((r) => r.ticket === t.id, t.id);
 }
 
 // What a stopped merge leaves. A conflict sends an open PR back: stale, so run.sh rebases it before the next session,
@@ -5022,12 +5065,12 @@ switch (command) {
     memcheck();
     break;
   case 'env':
+    // Exit 1 tells a session that the ticket is needs-human now, so any other failure exits 2.
     try {
       await envCommand(process.argv.slice(3));
     } catch (error) {
-      if (!(error instanceof PersonError)) throw error;
-      console.error(`factory/run.sh env: ${error.message}`);
-      process.exitCode = error.code;
+      console.error(`factory/run.sh env: ${error instanceof PersonError ? error.message : error.stack}`);
+      process.exitCode = error instanceof PersonError ? error.code : 2;
     }
     break;
   case 'inbox':
