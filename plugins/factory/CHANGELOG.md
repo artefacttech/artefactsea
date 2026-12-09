@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 (2026-12-10)
 
 The factory says how autonomous it is. Before, the event log held every stop and merge, and nobody could say how many tickets needed a person or why.
 
