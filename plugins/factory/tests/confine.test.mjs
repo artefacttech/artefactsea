@@ -242,3 +242,23 @@ sandboxed('a fresh worktree of an existing ticket branch installs in the sandbox
   assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /The install command failed in the fresh worktree/);
   assert.deepEqual(contents(files), before, 'no file changed');
 });
+
+// ---------- what run.sh's own git commands run ----------
+
+test('run.sh runs no git hook of a ticket branch: a rebase in its worktree under a relative core.hooksPath', () => {
+  const p = project({ testCommand: 'true' });
+  localPr(p, 'T-001', { 'a.txt': 'a\n' });
+  const dir = join(p.worktrees, 'T-001');
+  const marker = join(p.base, 'hook-ran.txt');
+  mkdirSync(join(dir, '.githooks'));
+  for (const hook of ['pre-rebase', 'post-checkout', 'post-rewrite']) writeFileSync(join(dir, '.githooks', hook), `#!/bin/sh\necho ${hook} >> '${marker}'\n`, { mode: 0o755 });
+  run('git', ['add', '.githooks'], dir);
+  run('git', ['commit', '-q', '-m', 'test: add hooks'], dir);
+  recordGate(p.home, 'T-001', run('git', ['rev-parse', 'HEAD'], dir));
+  run('git', ['config', 'core.hooksPath', '.githooks'], p.home);
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /rebased onto origin\/main for the merge/);
+  assert.ok(!existsSync(marker), `a hook of the ticket branch ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`);
+});

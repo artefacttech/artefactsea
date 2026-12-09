@@ -142,7 +142,9 @@ function sh(command, args, options = {}) {
   const r = spawnSync(command, args, { cwd: HOME, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options });
   return { ok: r.status === 0, code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? r.error?.message ?? '').trim() };
 }
-const git = (args, cwd = HOME) => sh('git', args, { cwd });
+// No git hook runs in run.sh's own git commands. A relative core.hooksPath, such as husky's, takes the hooks from the
+// worktree the command runs in, and a ticket's worktree holds what its session wrote.
+const git = (args, cwd = HOME) => sh('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd });
 const shell = (command, cwd) => sh('/bin/sh', ['-c', command], { cwd });
 
 function writeAtomic(file, text) {
