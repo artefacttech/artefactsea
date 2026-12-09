@@ -162,6 +162,30 @@ test('a session never runs run.sh approve, open or console: it cannot merge or o
   assert.equal(bash(f, 'grep -n "run.sh approve" README.md').status, 0, 'text that names the command is no call');
 });
 
+test('a session never pushes the base branch or every branch, and runs git merge only on its own branch', () => {
+  const f = factory({ extra: { default_branch: 'main' } });
+  for (const command of ['git push origin main', 'git push origin HEAD:main', 'git push origin +factory/T-001:refs/heads/main', 'git push -u origin factory/T-001 main', 'git -C . push origin :main']) {
+    const r = bash(f, command);
+    assert.equal(r.status, 2, command);
+    assert.match(r.stderr, /a session never pushes the base branch main or every branch/, command);
+  }
+  for (const command of ['git push --all origin', 'git push --mirror origin']) assert.match(bash(f, command).stderr, /or every branch/, command);
+  for (const command of ['git push -u origin factory/T-001', 'git push origin factory/T-001:factory/T-001', 'git push --force-with-lease origin factory/T-001']) {
+    const r = bash(f, command);
+    assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+  }
+
+  spawnSync('git', ['init', '-q', '-b', 'main', f.worktree]);
+  const onMain = bash(f, 'git merge factory/T-001');
+  assert.equal(onMain.status, 2, 'the worktree is on main: the merge would land in the base');
+  assert.match(onMain.stderr, /git merge runs only on the session's branch factory\/T-001\. A session never merges into main/);
+  assert.equal(bash(f, `git -C ${f.worktree} merge --no-ff factory/T-001`).status, 2);
+  spawnSync('git', ['-C', f.worktree, 'switch', '-q', '-c', 'factory/T-001']);
+  assert.equal(bash(f, 'git merge origin/main').status, 0, 'its own branch may take the base');
+  assert.equal(bash(f, 'git merge --abort').status, 0);
+  assert.equal(bash(f, 'git merge-base --is-ancestor origin/main HEAD').status, 0, 'merge-base is no merge');
+});
+
 test('a session never runs run.sh resume or run.sh split: it cannot raise its own budget or reset its own gate rounds', () => {
   const f = factory();
   for (const command of [`${f.home}/factory/run.sh resume T-001 --budget 50`, 'factory/run.sh resume T-001 --reset-loops', `${f.home}/factory/run.sh split T-001 --criteria AC2`, 'echo "$(factory/run.sh resume T-001)"']) {

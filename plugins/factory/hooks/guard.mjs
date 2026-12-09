@@ -478,6 +478,35 @@ function checkRemoteCommand(command) {
   }
 }
 
+// A session works on factory/<ticket> and never moves the base branch: no push to it, no push of every branch, and no
+// merge on a branch other than its own. run.sh merges, by the merge policy or on a person's approve.
+function pushesBase(args, base) {
+  if (args.some((w) => ['--all', '--mirror', '--branches'].includes(w))) return true;
+  if (!base) return false;
+  const [, ...refspecs] = args.filter((w) => !w.startsWith('-'));
+  return refspecs.some((spec) => {
+    const plain = spec.replace(/^\+/, '');
+    return (plain.includes(':') ? plain.slice(plain.indexOf(':') + 1) : plain).replace(/^refs\/heads\//, '') === base;
+  });
+}
+
+function checkBaseBranch(command) {
+  const base = process.env.FACTORY_BASE_BRANCH || config().default_branch || '';
+  const merges = "run.sh merges, by the merge policy or on a person's approve";
+  for (const segment of segments(command)) {
+    const ws = withoutEnvAssignments(words(expand(segment)));
+    const sub = gitSubcommand(ws);
+    const args = ws.slice(ws.indexOf(sub) + 1);
+    if (sub === 'push' && pushesBase(args, base)) deny(`a session never pushes the base branch${base ? ` ${base}` : ''} or every branch. It pushes factory/${ticket} only. ${merges}.`);
+    if (sub === 'merge' && !args.includes('--abort')) {
+      const at = ws.indexOf('-C');
+      const dir = at >= 0 && at < ws.indexOf(sub) ? resolve(cwd, ws[at + 1]) : cwd;
+      const r = spawnSync('git', ['-C', dir, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { encoding: 'utf8' });
+      if (r.status !== 0 || r.stdout.trim() !== `factory/${ticket}`) deny(`git merge runs only on the session's branch factory/${ticket}. A session never merges into ${base || 'the base branch'}: ${merges}.`);
+    }
+  }
+}
+
 function isCommit(command) {
   return segments(command).some((segment) => {
     const ws = withoutEnvAssignments(words(segment));
@@ -586,6 +615,7 @@ if (mode === 'bash') {
   for (const segment of segments(command)) checkSegment(segment);
   checkHostAccess(command);
   checkRemoteCommand(command);
+  checkBaseBranch(command);
   if (isCommit(command)) {
     checkCommitTitle(command);
     if (!commitMessage(command)?.startsWith('test(red):')) runTests();
