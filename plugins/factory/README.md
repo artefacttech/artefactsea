@@ -699,6 +699,8 @@ A host that cannot be reached stops `approve` with the host's error and changes 
 | Budget | `cost_usd` is not over `budget_usd` |
 | CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
 | Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
+| Sandbox | The merge-result test can run in a sandbox, or `confine_tests` is `off`. See "The tests of a ticket branch run in a sandbox" |
+| Evidence intact | The gate evidence has no `tamper` line and is a plain file of yours |
 
 A pattern starts at the repository root. `**` crosses folders, `*` and `?` do not, and a pattern also matches every file below the folder it names. The policy of bmmb:
 
@@ -742,6 +744,7 @@ The ticket's own session writes "Gate results". A session that wrote `reviewer: 
 | `verdict` | The usage hook, when reviewer, security, qa or po stops (SubagentStop) | `agent`; `verdict`: the agent's own verdict line from its last message, `PASS`, `FAIL`, `ACCEPT`, `REJECT`, or `NONE` when it has none; `head`: `git rev-parse HEAD` of the ticket worktree at that moment; `dirty`: true when tracked files had uncommitted changes; `agent_id`; `session_id`; `time` |
 | `launch` | The guard, when the session launches a gate agent | `agent`, `prompt_sha256`, `prompt_start` (the first 300 characters), `session_id`, and `denied` when the guard refused it |
 | `rebase` | `run.sh`, after its own clean rebase for a merge | `from` and `to`: the head before and after |
+| `tamper` | `factory/confine.mjs`, when a run of the ticket's code changed the gate evidence, `factory/config.json` or `factory/run.sh` | `by`: the run, such as ``the commit guard's `npm test` ``; `files`: what changed |
 
 Hooks run outside the session's sandbox. The session rules deny edits to `factory/.sessions/`, the sandbox's write list does not hold it, and the guard denies writes there from Edit, Write and Bash.
 
@@ -765,7 +768,41 @@ $ factory/run.sh approve T-004
 Set aside by your approve: no recorded reviewer, security, qa or po verdict for commit 4be81d0: the last gate ran on 9a3c2f7.
 ```
 
-How strong it is. The verdict is the gate agent's own last message, and the head is the worktree's at that moment, so a session cannot write a verdict or move it to another commit. It can still steer an agent through its prompt or through the diff file it writes for the round. The guard denies a gate agent prompt that holds a verdict such as `reviewer: PASS`, and the `launch` lines keep each prompt's hash and start for an audit. Any other wording passes. A session can also launch an agent again on the same commit until it passes: each try leaves its `launch` and `verdict` lines. Code that runs outside the sandbox can write the file: see "Known limits".
+How strong it is. The verdict is the gate agent's own last message, and the head is the worktree's at that moment, so a session cannot write a verdict or move it to another commit. It can still steer an agent through its prompt or through the diff file it writes for the round. The guard denies a gate agent prompt that holds a verdict such as `reviewer: PASS`, and the `launch` lines keep each prompt's hash and start for an audit. Any other wording passes. A session can also launch an agent again on the same commit until it passes: each try leaves its `launch` and `verdict` lines. The ticket's tests, which run outside the session, run in a sandbox that cannot write the file: see the next section.
+
+### The tests of a ticket branch run in a sandbox
+
+Two places run code a session wrote outside Claude Code's Bash sandbox, with your full rights. The commit guard is a hook, and it runs the fast test command before each commit. `run.sh` installs and tests the merge result before each merge. Without a sandbox, a test there could write the gate evidence, `factory/config.json`, `factory/run.sh`, `.git/hooks` or your home folder, and reach any host. Both now run that code through `factory/confine.mjs`, in an OS sandbox:
+
+| Run | Code | Writes | Network |
+|---|---|---|---|
+| Commit guard: `commands.test_fast`, or `commands.test` without one | The ticket worktree | The worktree and the temp folders | localhost |
+| Merge-result test: the install command and this machine's fixes | The merge result | Its temporary worktree and the temp folders | Any host |
+| Merge-result test: `commands.test` | The merge result | Its temporary worktree and the temp folders | localhost |
+| A fresh worktree of a branch that already exists, as after a deleted worktree: install, fixes, baseline test, CodeGraph index | The ticket branch | The worktree and the temp folders | Any host for the install, the fixes and the index, localhost for the test |
+| The retro worktree of a retro branch that already exists: install and fixes | The retro branch | The worktree and the temp folders | Any host |
+
+No run can write the main checkout, the repository's git folder, which holds the hooks, the config and every worktree's git files, or the worktree's own `.git` file, even when they sit inside a temp folder. Reads are not limited. "localhost" means listening on any port and connecting to localhost, as `sandbox_local_binding` allows in sessions, so a test reaches the slot's database on its port. With `"sandbox_local_binding": false` the tests get no network. `sandbox_env` in `factory/session-settings.json` moves the npm, uv and Go caches into the temp folder, as in sessions. A new ticket's worktree holds the base, which a person or the merge policy merged, and installs and tests as before.
+
+`confine_tests` in `factory/config.json` decides what happens without a sandbox tool:
+
+- `prefer`, the default: the commit guard and `approve` run the tests as before, and `run.sh` logs `the install and tests of ticket branches run without a sandbox: <why>` once per run. Merge mode `auto` holds every merge instead: `the merge-result test would run without a sandbox: <why>`. `approve` sets that hold aside and prints it.
+- `require`: no code of a ticket branch runs. The commit guard blocks the commit, the merge policy and `approve` hold the merge, and a fresh worktree of an existing branch waits for a person.
+- `off`: everything runs without a sandbox, even when a tool exists. That was the behaviour of 1.4.
+
+The tool. On macOS the sandbox is `/usr/bin/sandbox-exec` with a Seatbelt profile written for each run. Apple marks `sandbox-exec` deprecated, but every macOS ships it, and Anthropic's sandbox runtime, the base of Claude Code's own sandbox, uses it too. The profile denies everything by default, takes its process, Mach service, sysctl and device rules from that runtime, allows writes to the run's folder and the temp folders, then denies the protected paths and any rename of the folders above them. Seatbelt filters the network by address, never by host name, so "any host" means any host. On Linux it is `bwrap` (bubblewrap) from the PATH, which Claude Code's Linux sandbox needs anyway: the file system read-only, the run's folder and the temp folders writable, the protected paths read-only again, and `/run` empty except the resolver, which hides Docker's and the user's service sockets there. `bwrap` keeps the host network for localhost and any host. A tool that fails a trivial run counts as missing. `FACTORY_CONFINE_TOOL=none` makes a machine act as if it had none. Anthropic's sandbox runtime as a command, `srt`, could filter installs by host name. It is a separate npm install, it needs ripgrep, and on Linux socat, its settings format is a beta, and Claude Code builds on the package but offers no command to run something in its sandbox. So the factory uses the two system tools.
+
+Not in the sandbox:
+
+- `slot_setup_command` and `slot_teardown_command`. `factory/config.json` on the base gives them, and they may need Docker. They run in the ticket's worktree, though: a command that reads files there, such as `docker compose` with the repository's compose file or an npm script, runs what the ticket wrote.
+- The doctor. A person runs it on the integration branch, or on the commit `--base` names.
+- `notify_command` and `factory/integrations/board_sync.sh`, from the main checkout.
+
+The reading side. Before and after each run of a ticket's code, the commit guard and `run.sh` compare the ticket's gate evidence, `factory/config.json` and `factory/run.sh`. A change blocks the commit or stops the merge, for example ``the test command `npm test` wrote factory/.sessions/gate-T-001.jsonl in the main checkout while it ran on the merge result``, and adds a `tamper` line to the gate evidence. The merge policy then holds the ticket with `the tests wrote ... during ...` until a person approves it. A gate evidence file that is a link, has a second name or belongs to another user counts the same: `factory/.sessions/gate-T-001.jsonl is not a plain file of yours`. A merge-result test that passed without a sandbox never stands in for a confined one: the next try tests again.
+
+Two more places ran a ticket's code with your rights, and they are closed too. `run.sh` runs its own git commands with `core.hooksPath=/dev/null`: with a relative hooks path, such as husky's, git took the hooks of a rebase from the ticket's worktree. And a session gets the main checkout's `.mcp.json`: Claude Code starts its MCP servers outside the sandbox, and the worktree's copy is the session's to edit.
+
+What it costs. On an Apple M4 Mac under load, a confined `true` takes 35 to 40 ms more than a plain one in `run.sh`, and a commit guard run about 50 ms more, because the guard also checks the tool each time. Most of it is starting `sandbox-exec` and one `git rev-parse`.
 
 ### Which PRs a merge makes stale
 
@@ -1030,7 +1067,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Slot databases | Create and remove a database per slot | `slot_setup_command` and `slot_teardown_command` in `factory/config.json`, with `{slot}` and `{port}` | One mechanism for any database; file databases inside the worktree need neither |
 | CodeGraph tools in agents | Tool names | `mcp__codegraph__*` | One rule covers all 8 tools and survives renames between versions |
 | Secret files | `.env*` denied except the worktree's own env file | That env file is denied too | Agents never need it; tests load it through the test command |
-| Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
+| Bash write leaks | Scope guard on edits and writes (B4) | Ticket sessions also run Bash in Claude Code's OS sandbox, the `sandbox` block of `templates/session-settings.json`. Commands and the programs they start write only in the worktree, the ticket file, `factory/logs` and the temp folders, reach only the npm, PyPI and Go registries, and cannot retry outside the sandbox. `"sandbox": false` in `factory/config.json` turns it off. The commit guard and `run.sh` run a ticket's install and tests in a sandbox of their own, `factory/confine.mjs` | The guard and the permission rules read only the command text, so `sed -i`, `node -e` or a test could write anywhere and read secret files |
 | Git host | `gh` or `glab` (B4, B8) | One adapter, `factory/run.sh pr`, for GitHub, GitLab, Bitbucket, Azure DevOps and Gitea. Agents and skills never call a host CLI or API | Projects live on more hosts than GitHub and GitLab, and one adapter keeps the no-merge rule in one place |
 | Gate round limit | The main session sets `needs-human` when `loop_count` reaches 3 (B6) | Also enforced in code: the guard hook denies a fourth coder launch, and `run.sh` stops a session that ends at `loop_count` 3 and refuses to restart such a ticket | The model counted the rounds itself, and no proof run reached 3, because the coder stops early on a failure it cannot fix |
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
@@ -1042,7 +1079,12 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 
 The Bash sandbox in ticket sessions (`"sandbox": true`, the default):
 
-- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it, the commit guard's test run included. That test run executes code the coder wrote, so a test could write anywhere the user can: `factory/.sessions/gate-<id>.jsonl`, `factory/config.json` or `factory/run.sh`. The merge-result test runs the same code outside any sandbox too. The gate evidence stops a session that writes a verdict with its tools, not code that runs unsandboxed. With `"sandbox": false` every test command the session runs is such code.
+- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it. The commit guard's test run and the merge-result test execute code the coder wrote, so they run in a sandbox of their own, `factory/confine.mjs`, per `confine_tests`: see "The tests of a ticket branch run in a sandbox".
+- That sandbox limits writes, not reads. An install gets any host: on macOS Seatbelt cannot filter by host name, and on Linux `bwrap` keeps the host network for installs and tests alike. An install script can send what it reads, such as `~/.npmrc` or `~/.aws`, to any host, as it could before. The Linux backend was not run: no Linux machine took part in the tests.
+- Without a sandbox tool under `"confine_tests": "prefer"`, and always under `"off"`, the commit guard's and `approve`'s test runs can write anywhere you can. The reading-side check then catches a change to the gate evidence, `factory/config.json` and `factory/run.sh` only.
+- With `"sandbox": false` the session's own Bash commands run without any sandbox: every test command the session runs can write the gate evidence directly. `confine_tests` still covers the commit guard and `run.sh`, but the gate evidence of such a project is only as strong as the guard's reading of command text.
+- The slot setup and teardown commands run without a sandbox in the ticket's worktree. A command that reads files there runs what the ticket wrote.
+- The CodeGraph and Context7 MCP servers start with `npx` in the ticket's worktree, outside the sandbox. `npx` prefers a matching package in the worktree's `node_modules`, which the session can write.
 - `"session_bash": "sandbox"`, the default, sets `autoAllowBashIfSandboxed`: a Bash command the sandbox holds runs without an allow rule. The deny rules, the guard hook and the sandbox's write list and network allowlist still bound it. `"session_bash": "allowlist"` keeps one allow rule per command, as in 1.4. The allow rules for the test commands, which the doctor proposes, stay in both modes: qa and the commit guard read them.
 - It denies writes to the git files `run.sh` later uses outside it: the main repository's `hooks`, `config`, `HEAD`, `index` and `packed-refs`, the base branch ref, the other worktrees' git folders, and the worktree's own `.git` file. Claude Code opens the whole git folder to a linked worktree, so without these a session could plant a hook or a config that `run.sh` runs unsandboxed, or move the base branch.
 - It blocks only the secret files that a `Read` deny rule names. The project rules name `.env*`, `*.pem`, `*.key`, `~/.ssh`, `~/.aws`, `~/.azure`, `~/.git-credentials`, `~/.config/gh`, `~/.config/glab-cli` and `~/.config/tea`. Other credential files, such as `~/.npmrc` or `~/.netrc`, stay readable. A test that loads the slot's `.env` reads nothing inside the sandbox.
