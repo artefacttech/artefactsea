@@ -117,7 +117,9 @@ export function project({ testCommand = 'true', host = 'github', origin = true, 
 
 export const factoryEnv = (p, env = {}) => {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(FACTORY_|TMUX$|OTEL_)/.test(key)));
-  return { ...clean, PATH: `${p.bin}:${process.env.PATH}`, FAKE_LOG: p.log, FAKE_TMUX_STATE: p.tmux, FAKE_HOST_STATE: p.state, NOTIFY_LOG: p.notify, FACTORY_WATCH_SECONDS: '1', ...env };
+  // The one FACTORY_ variable that passes: it keeps run.sh's desktop notifications off during the suite.
+  const quiet = { FACTORY_DESKTOP_NOTIFY: process.env.FACTORY_DESKTOP_NOTIFY ?? 'off' };
+  return { ...clean, ...quiet, PATH: `${p.bin}:${process.env.PATH}`, FAKE_LOG: p.log, FAKE_TMUX_STATE: p.tmux, FAKE_HOST_STATE: p.state, NOTIFY_LOG: p.notify, FACTORY_WATCH_SECONDS: '1', ...env };
 };
 
 export function factory(p, args, env = {}) {

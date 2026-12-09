@@ -9,8 +9,7 @@ import { NOTIFY, claudeCalls, eventsOf, factory, field, localPr, notified, origi
 // The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
 process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const test = (name, fn) => nodeTest(name, { timeout: 180000 }, fn);
-// The fixture's run.sh calls drop FACTORY_ variables, so the config keeps the desktop quiet too.
-const AUTO = (assumptions) => ({ merge: { mode: 'auto', protected_paths: [], require_ci: true }, notify_command: NOTIFY, desktop_notify: 'off', ...(assumptions ? { assumptions } : {}) });
+const AUTO = (assumptions) => ({ merge: { mode: 'auto', protected_paths: [], require_ci: true }, notify_command: NOTIFY, assumptions });
 const TIME = /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/.source;
 const LONG = 'Which of the two date helpers does the export reuse, formatDate in src/dates.js or toIsoDay in src/report/days.js';
 
@@ -112,7 +111,7 @@ test('in mode ask a ticket without assumptions merges and prints exactly as befo
 });
 
 test('review and the inbox list each assumption with its state and name the command that corrects one', () => {
-  const p = project({ config: { desktop_notify: 'off' } });
+  const p = project();
   localPr(p, 'T-001', { 'src/export.js': 'x\n' });
   assumptions(p, 'T-001', A1, A3, MALFORMED);
   const correct = 'factory/run.sh resume T-001 --note "A<n>: <the right choice>"';
@@ -144,7 +143,7 @@ test('review and the inbox list each assumption with its state and name the comm
 
 test('a ticket session gets the assumptions mode as FACTORY_ASSUMPTIONS, and a missing or unknown key means ask', () => {
   for (const [value, expected] of [['hold', 'hold'], ['merge', 'merge'], ['ask', 'ask'], [undefined, 'ask'], ['sometimes', 'ask']]) {
-    const p = project({ config: { desktop_notify: 'off' } });
+    const p = project();
     const file = join(p.home, 'factory/config.json');
     const config = JSON.parse(readFileSync(file, 'utf8'));
     if (value === undefined) delete config.assumptions;
