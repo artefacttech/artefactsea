@@ -45,10 +45,11 @@ case "$1" in
 esac
 exec node --input-type=module - "$@" <<'FACTORY_JS'
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 
 const HOME = process.env.FACTORY_HOME;
 const F = join(HOME, 'factory');
@@ -58,6 +59,8 @@ const LOGS = join(F, 'logs');
 // One JSON file per running session (<ticket id>.json or retro-<id>.json) and the watcher's state. Sessions cannot write here.
 const SESSIONS = join(F, '.sessions');
 const STATE_FILE = join(SESSIONS, 'watch-state.json');
+// factory/confine.mjs runs the code of a ticket branch in an OS sandbox. Without it no such code runs.
+const confine = await import(pathToFileURL(join(F, 'confine.mjs')).href).catch(() => null);
 const EVENTS = join(LOGS, 'events.jsonl');
 // One folder per project: projects that share a parent folder would otherwise collide on ticket ids.
 const WORKTREES = resolve(HOME, '..', 'factory-worktrees', basename(HOME));
@@ -1262,13 +1265,42 @@ function machineFixes() {
   return Array.isArray(machine?.after_install) ? machine.after_install.map((c) => String(c ?? '').trim()).filter(Boolean) : [];
 }
 
-// Runs the machine fixes in dir. Returns null, or the command that failed with its result.
-function afterInstall(dir) {
+// Runs the machine fixes in dir with run(command, network). Returns null, or the command that failed with its result.
+function afterInstall(run) {
   for (const command of machineFixes()) {
-    const result = shell(command, dir);
+    const result = run(command, 'registry');
     if (!result.ok) return { command, result };
   }
   return null;
+}
+
+let sandboxTool = null;
+// How the code of a ticket branch runs now: confine.mjs's plan for confine_tests and this machine's sandbox tool,
+// { mode: confined, unconfined, off or refused, why, tool }. A run without a sandbox is logged once.
+function confinement() {
+  if (!confine) return { mode: 'refused', why: 'factory/confine.mjs is missing: run /factory:init --upgrade', tool: null };
+  sandboxTool ??= confine.confineTool();
+  const plan = { ...confine.confinePlan(config.confine_tests, sandboxTool), tool: sandboxTool };
+  note('confine', plan.mode === 'unconfined' ? `the install and tests of ticket branches run without a sandbox: ${plan.why}` : '');
+  return plan;
+}
+
+// A command that runs the code of ticket t in dir: the install, a fix for this machine, the tests or the CodeGraph
+// index of a ticket branch or a merge result. It runs confined per confine_tests, with the network "registry" for an
+// install or "local" for tests. It fails when it changed the ticket's gate evidence, factory/config.json or
+// factory/run.sh, which tampered names, and when confine_tests "require" finds no sandbox.
+function ticketCommand(t, command, dir, { network, timeout = 0 }) {
+  const box = confinement();
+  if (box.mode === 'refused') return { ok: false, code: null, out: '', err: box.why };
+  const spawn =
+    box.mode === 'confined'
+      ? confine.confined(command, { cwd: dir, home: HOME, network, localBinding: config.sandbox_local_binding !== false, tool: box.tool })
+      : { file: '/bin/sh', args: ['-c', command], env: {} };
+  const check = confine.watchEvidence(HOME, t.id);
+  const r = sh(spawn.file, spawn.args, { cwd: dir, env: { ...process.env, ...spawn.env }, ...(timeout ? { timeout, killSignal: 'SIGKILL' } : {}) });
+  const tampered = check(`run.sh's \`${command}\``);
+  if (!tampered.length) return r;
+  return { ...r, ok: false, tampered, err: `${r.err}\nIt changed ${tampered.join(', ')} in the main checkout, so the merge of ${t.id} waits for a person.`.trim() };
 }
 
 // B8 steps 1 and 2: create the worktree, give it a slot, install, index, and check the baseline.
@@ -1279,9 +1311,21 @@ function prepare(ticket, slot, local) {
   // The default branch first: whether the init is merged decides the base.
   git(['fetch', 'origin', defaultBranch(), '--quiet']);
   const resume = `\`factory/run.sh resume ${ticket.id}\``;
+  // A branch that exists holds code a session wrote: its install, fixes, tests and index run confined. A new branch
+  // holds the base, which a person or the merge policy merged.
+  const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  const run = (command, network) => (exists ? ticketCommand(ticket, command, dir, { network }) : shell(command, dir));
+  const box = exists && (fresh || config.codegraph) ? confinement() : null;
+  if (box?.mode === 'refused') {
+    needsHuman(ticket, {
+      question: `The code of ${branch} must run in a sandbox: ${box.why}. How should it run?`,
+      recommended: `Install the sandbox tool (bubblewrap on Linux), then run ${resume}.`,
+      options: 'Set "confine_tests": "prefer" in factory/config.json to run it without a sandbox, or delete the branch so the ticket starts from the base.',
+    });
+    return null;
+  }
   if (fresh) {
     mkdirSync(WORKTREES, { recursive: true });
-    const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
     const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
     if (!r.ok) {
       needsHuman(ticket, {
@@ -1298,7 +1342,7 @@ function prepare(ticket, slot, local) {
   const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (fresh && config.commands?.install) {
-    const r = shell(config.commands.install, dir);
+    const r = run(config.commands.install, 'registry');
     if (!r.ok) {
       needsHuman(ticket, {
         question: `The install command failed in the fresh worktree ${dir}. Is the dependency setup broken on the base branch or on this machine?`,
@@ -1309,7 +1353,7 @@ function prepare(ticket, slot, local) {
       return null;
     }
   }
-  const fix = fresh ? afterInstall(dir) : null;
+  const fix = fresh ? afterInstall(run) : null;
   if (fix) {
     needsHuman(ticket, {
       question: `The fix for this machine \`${fix.command}\` from factory/.machine.json failed in the fresh worktree ${dir}. Does this machine still need it?`,
@@ -1333,10 +1377,10 @@ function prepare(ticket, slot, local) {
   }
   if (config.codegraph) {
     const command = fresh ? config.codegraph_index_command : config.codegraph_update_command;
-    if (command) shell(command, dir);
+    if (command) run(command, 'registry');
   }
   if (fresh && config.commands?.test) {
-    const r = shell(config.commands.test, dir);
+    const r = run(config.commands.test, 'local');
     if (!r.ok) {
       needsHuman(ticket, {
         question: `red baseline: the test command fails on a fresh worktree of ${baseRef()}, before any ticket change. Who fixes the base branch?`,
@@ -2402,6 +2446,9 @@ function prepareRetro(id) {
   if (existsSync(dir)) return { error: `the leftover folder ${dir} could not be removed` };
   mkdirSync(WORKTREES, { recursive: true });
   const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
+  // A retro branch that exists holds commits of a killed retro session: its install and fixes run confined.
+  const run = (command, network) => (exists ? ticketCommand({ id: `retro-${id}` }, command, dir, { network }) : shell(command, dir));
+  if (exists && config.commands?.install && confinement().mode === 'refused') return { error: `the retro branch ${branch} must install in a sandbox: ${confinement().why}` };
   const r = exists ? git(['worktree', 'add', dir, branch]) : git(['worktree', 'add', '-b', branch, dir, baseRef()]);
   if (!r.ok) return { error: `worktree set-up failed: ${tail(r, 3)}` };
   // The retro runs tests next to running tickets, so it takes the slot after the last ticket slot.
@@ -2410,10 +2457,10 @@ function prepareRetro(id) {
   const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (config.commands?.install) {
-    const install = shell(config.commands.install, dir);
+    const install = run(config.commands.install, 'registry');
     if (!install.ok) return { dir, error: `install failed in ${dir}: ${tail(install, 3)}` };
   }
-  const fix = afterInstall(dir);
+  const fix = afterInstall(run);
   if (fix) return { dir, error: `the fix for this machine \`${fix.command}\` from factory/.machine.json failed in ${dir}: ${tail(fix.result, 3)}` };
   if (config.slot_setup_command) {
     const setup = shell(fillSlot(config.slot_setup_command, slot, port), dir);
@@ -3538,9 +3585,28 @@ function branchFiles(id) {
 
 // factory/.sessions/gate-<id>.jsonl, the gate evidence. No session can write it. Its lines, by kind: verdict, a gate
 // agent's own verdict line or NONE and the worktree's head when the agent stopped, from the usage hook; launch, the hash
-// and start of a gate agent's prompt, from the guard; rebase, a head run.sh moved onto a new base without a conflict.
+// and start of a gate agent's prompt, from the guard; rebase, a head run.sh moved onto a new base without a conflict;
+// tamper, the ticket's code changed the evidence or the factory's config while it ran, from confine.mjs.
 const gateFile = (id) => join(SESSIONS, `gate-${id}.jsonl`);
-const gateRecords = (id) => (existsSync(gateFile(id)) ? jsonLines(readFileSync(gateFile(id), 'utf8')).filter(Boolean) : []);
+function gateRecords(id) {
+  let s;
+  try {
+    s = lstatSync(gateFile(id));
+  } catch {
+    return [];
+  }
+  // A test that ran without a sandbox could put a link, a second name or another user's file in its place.
+  if (!s.isFile() || s.nlink !== 1 || s.uid !== process.getuid()) return [{ kind: 'tamper', why: `factory/.sessions/gate-${id}.jsonl is not a plain file of yours` }];
+  return jsonLines(readFileSync(gateFile(id), 'utf8')).filter(Boolean);
+}
+
+// The last tamper line of the gate evidence as a reason, or null. confine.mjs writes one when the ticket's code changed
+// the evidence, factory/config.json or factory/run.sh while the commit guard or run.sh ran it.
+function tamperOf(records) {
+  const r = records.findLast((record) => record.kind === 'tamper');
+  if (!r) return null;
+  return r.why ?? `the tests wrote ${list(r.files).join(', ')} during ${r.by} at ${r.time}`;
+}
 const GATE_PASS = { reviewer: 'PASS', security: 'PASS', qa: 'PASS', po: 'ACCEPT' };
 const shortSha = (sha) => (sha ? sha.slice(0, 7) : 'none');
 const orList = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names.at(-1)}` : names[0]);
@@ -3574,15 +3640,18 @@ function gateEvidence(records, head) {
 }
 
 // The holds on an open PR, in the order the merge policy checks them: { why, waivable, next }. The policy merges a PR
-// with none. A person's approve sets aside the waivable ones: missing gate evidence, the gate round limit, the budget
-// and the protected paths. A failed gate, CI and a branch git cannot read always hold. merge.gate_evidence "recorded"
-// takes the gate from the records of head, the commit that would merge. "ticket" takes the last round under "Gate
-// results", which the ticket's own session writes. A host PR's CI must be green or none: red never merges, and
-// require_ci false lets pending through. ci is the ticket's field, which the tick's PR feedback just brought up to
-// date, or the host's state now for approve. head is the PR head the merge would take.
+// with none. A person's approve sets aside the waivable ones: tests that wrote the gate evidence or the config, missing
+// gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox. A
+// failed gate, CI, a branch git cannot read and confine_tests "require" without a sandbox always hold.
+// merge.gate_evidence "recorded" takes the gate from the records of head, the commit that would merge. "ticket" takes
+// the last round under "Gate results", which the ticket's own session writes. A host PR's CI must be green or none: red
+// never merges, and require_ci false lets pending through. ci is the ticket's field, which the tick's PR feedback just
+// brought up to date, or the host's state now for approve. head is the PR head the merge would take.
 function mergeHolds(t, policy, { ci = t.ci, head }) {
   const holds = [];
   const hold = (why, waivable = false, next = '') => holds.push({ why, waivable, next });
+  const tamper = tamperOf(gateRecords(t.id));
+  if (tamper) hold(tamper, true, `Check what the tests of factory/${t.id} changed in factory/, then approve it with \`factory/run.sh approve ${t.id}\` or close the PR`);
   if (policy.gateEvidence === 'ticket') {
     const round = gateRounds(t.text).at(-1);
     if (!round) hold('no gate round is recorded');
@@ -3614,6 +3683,9 @@ function mergeHolds(t, policy, { ci = t.ci, head }) {
       break;
     }
   }
+  const box = confinement();
+  if (box.mode === 'refused') hold(`the merge-result test cannot run in a sandbox: ${box.why}`);
+  if (box.mode === 'unconfined') hold(`the merge-result test would run without a sandbox: ${box.why}`, true);
   return holds;
 }
 
@@ -3712,22 +3784,29 @@ function rebaseForMerge(t, ref) {
 }
 
 // What runs on a merge result, in the merge slot: its env lines, then the install command, this machine's fixes, the
-// slot setup and the full test command. test is empty when commands.test is.
+// slot setup and the full test command. test is empty when commands.test is. Each step names the network of its
+// sandbox. The slot setup has none: factory/config.json on the base gives it, and it may need Docker.
 function mergePlan() {
   const slot = mergeSlot();
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
   const test = String(config.commands?.test ?? '').trim();
   const setup = config.slot_setup_command ? fillSlot(config.slot_setup_command, slot, port) : '';
-  const steps = [['install command', config.commands?.install], ...machineFixes().map((c) => ['fix for this machine', c]), ['slot_setup_command', setup], ['test command', test]];
+  const steps = [
+    ['install command', config.commands?.install, 'registry'],
+    ...machineFixes().map((c) => ['fix for this machine', c, 'registry']),
+    ['slot_setup_command', setup, null],
+    ['test command', test, 'local'],
+  ];
   return { slot, port, test, env: (config.slot_env ?? []).map((line) => fillSlot(line, slot, port)), steps: steps.filter(([, command]) => String(command ?? '').trim()) };
 }
 
-// The plan's steps in a worktree of the merge result. Returns null, or what failed with the tail of its output.
-function mergeTests(dir, plan) {
+// The plan's steps for ticket t in a worktree of the merge result. Returns null, or what failed with the tail of its output.
+function mergeTests(t, dir, plan) {
   if (config.env_file && plan.env.length) writeFileSync(join(dir, config.env_file), plan.env.join('\n') + '\n');
   try {
-    for (const [what, command] of plan.steps) {
-      const r = sh('/bin/sh', ['-c', command], { cwd: dir, ...(what === 'test command' ? { timeout: testTimeout(), killSignal: 'SIGKILL' } : {}) });
+    for (const [what, command, network] of plan.steps) {
+      const r = network ? ticketCommand(t, command, dir, { network, timeout: what === 'test command' ? testTimeout() : 0 }) : shell(command, dir);
+      if (r.tampered) return `the ${what} \`${command}\` wrote ${r.tampered.join(', ')} in the main checkout while it ran on the merge result`;
       // The first line is what the log, the inbox and a notification show, so it names the last line of the output.
       if (!r.ok) return `the ${what} \`${command}\` failed on the merge result (${tail(r, 1).trim().slice(0, 160) || 'no output'}):\n${tail(r, 12)}`;
     }
@@ -3762,7 +3841,8 @@ function testedMerge(t, pair, { retest = false } = {}) {
   const plan = mergePlan();
   if (!plan.test) throw new MergeStop('commands.test in factory/config.json is empty, so nothing can test the merge result', 'tests');
   const key = `${pair.baseSha}:${pair.headSha}`;
-  const commands = fingerprint(JSON.stringify([plan.env, plan.steps]));
+  // A result counts only for the same commands under the same sandbox: a pass without one never stands for a confined run.
+  const commands = fingerprint(JSON.stringify([plan.env, plan.steps, confinement().mode]));
   const kept = readJsonFile(MERGE_TESTS) ?? {};
   const cached = kept[key];
   if (cached?.commands === commands && revParse(cached.merge) && !(retest && cached.state === 'fail')) {
@@ -3773,7 +3853,7 @@ function testedMerge(t, pair, { retest = false } = {}) {
   const dir = tempTree(`merge-${t.id}`, ['--detach'], merge);
   let failed;
   try {
-    failed = mergeTests(dir, plan);
+    failed = mergeTests(t, dir, plan);
   } finally {
     dropTree(dir);
   }
@@ -3906,7 +3986,7 @@ async function approve(args) {
     const pair = mergePair(t);
     const holds = mergeHolds(t, mergePolicy(), { ci: isUrl(t.pr) ? await hostCi(t) : t.ci, head: pair.headSha });
     const held = holds.find((h) => !h.waivable);
-    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate, CI or the merge-result test.`);
+    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test.`);
     const waived = holds.map((h) => h.why);
     for (const why of waived) console.log(`Set aside by your approve: ${why}.`);
     console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
