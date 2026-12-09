@@ -12,6 +12,7 @@
 #        factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
 #        factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason <text>]
 #        factory/run.sh approve <id> | digest [--since <ISO time>] | open <id> [--here] | console | doctor [options]
+#        factory/run.sh env need <postgres|mysql|redis|mongo> (a ticket session) | env status [<id>]
 #
 # The pr verbs are the only way agents and skills reach the git host. No pr verb merges, closes, approves or deletes.
 # Exit codes of the pr verbs: 0 done, 1 no pull request, 2 a usage, configuration or host error such as a network failure.
@@ -61,6 +62,8 @@ const SESSIONS = join(F, '.sessions');
 const STATE_FILE = join(SESSIONS, 'watch-state.json');
 // factory/confine.mjs runs the code of a ticket branch in an OS sandbox. Without it no such code runs.
 const confine = await import(pathToFileURL(join(F, 'confine.mjs')).href).catch(() => null);
+// factory/services.mjs holds the service table and the ladder of `run.sh env need`. Without it no service starts.
+const services = await import(pathToFileURL(join(F, 'services.mjs')).href).catch(() => null);
 const EVENTS = join(LOGS, 'events.jsonl');
 // One folder per project: projects that share a parent folder would otherwise collide on ticket ids.
 const WORKTREES = resolve(HOME, '..', 'factory-worktrees', basename(HOME));
@@ -145,7 +148,7 @@ function sh(command, args, options = {}) {
 // No git hook runs in run.sh's own git commands. A relative core.hooksPath, such as husky's, takes the hooks from the
 // worktree the command runs in, and a ticket's worktree holds what its session wrote.
 const git = (args, cwd = HOME) => sh('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd });
-const shell = (command, cwd) => sh('/bin/sh', ['-c', command], { cwd });
+const shell = (command, cwd, env = {}) => sh('/bin/sh', ['-c', command], { cwd, env: { ...process.env, ...env } });
 
 function writeAtomic(file, text) {
   const temp = `${file}.${process.pid}.tmp`;
@@ -1199,7 +1202,10 @@ async function syncMerges() {
       failure = error;
     }
   }
-  if (merged.length) staleAfter(merged);
+  if (merged.length) {
+    releaseServices((r) => merged.includes(r.ticket), merged.join(', '));
+    staleAfter(merged);
+  }
   if (failure) throw failure;
   return merged;
 }
@@ -1385,24 +1391,429 @@ function confinement() {
 
 // A command that runs the code of ticket t in dir: the install, a fix for this machine, the tests or the CodeGraph
 // index of a ticket branch or a merge result. It runs confined per confine_tests, with the network "any" for an
-// install or "local" for tests. It fails when it changed the ticket's gate evidence, factory/config.json or
-// factory/run.sh, which tampered names, and when confine_tests "require" finds no sandbox.
-function ticketCommand(t, command, dir, { network, timeout = 0 }) {
+// install or "local" for tests, and with env and ports, the variables and ports of the slot's services. It fails when
+// it changed the ticket's gate evidence, factory/config.json or factory/run.sh, which tampered names, and when
+// confine_tests "require" finds no sandbox.
+function ticketCommand(t, command, dir, { network, timeout = 0, env = {}, ports = [] }) {
   const box = confinement();
   if (box.mode === 'refused') return { ok: false, code: null, out: '', err: box.why };
   const spawn =
     box.mode === 'confined'
-      ? confine.confined(command, { cwd: dir, home: HOME, network, localBinding: config.sandbox_local_binding !== false, tool: box.tool })
+      ? confine.confined(command, { cwd: dir, home: HOME, network, localBinding: config.sandbox_local_binding !== false, tool: box.tool, ports })
       : { file: '/bin/sh', args: ['-c', command], env: {} };
   const check = confine.watchEvidence(HOME, t.id);
-  const r = sh(spawn.file, spawn.args, { cwd: dir, env: { ...process.env, ...spawn.env }, ...(timeout ? { timeout, killSignal: 'SIGKILL' } : {}) });
+  const r = sh(spawn.file, spawn.args, { cwd: dir, env: { ...process.env, ...spawn.env, ...env }, ...(timeout ? { timeout, killSignal: 'SIGKILL' } : {}) });
   const tampered = check(`run.sh's \`${command}\``);
   if (!tampered.length) return r;
   return { ...r, ok: false, tampered, err: `${r.err}\nIt changed ${tampered.join(', ')} in the main checkout, so the merge of ${t.id} waits for a person.`.trim() };
 }
 
-// B8 steps 1 and 2: create the worktree, give it a slot, install, index, and check the baseline.
-function prepare(ticket, slot, local) {
+// ---------- Services the tests of a slot need: run.sh env need, the slot env and the needs it learned ----------
+// A session whose tests need a service asks for it with `run.sh env need <kind>`, which runs outside its sandbox.
+// run.sh climbs the ladder of services.mjs (envPlan): a service the slot or this machine has, the compose service of
+// the main checkout, the table's image in Docker, a local instance, or a question for a person. It records what it
+// started in factory/.sessions/services.json, gives it to the slot's tests, and stops it when the ticket merges, after
+// a merge-result test and on cleanup.
+
+const STARTABLE = services?.STARTABLE ?? [];
+const SERVICE_DIR = join(SESSIONS, 'services');
+const SERVICE_READY_MS = 120000;
+const appPort = (slot) => Number(config.slots?.base_port ?? 3101) + Number(slot) - 1;
+// Containers and compose projects take their name from the repository, the slot and the kind, local data folders from
+// the slot and the kind: a run.sh that stopped between a start and its record leaves nothing it cannot find again.
+const serviceName = (slot, kind) => `factory-${basename(HOME).toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${fingerprint(HOME).slice(0, 6)}-${kind}-slot${slot}`;
+const serviceState = () => services?.readServices(HOME) ?? { services: [], learned: [] };
+const docker = (args, options = {}) => sh('docker', args, { timeout: 600000, ...options });
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const HOW = { existing: 'already running', compose: 'from the compose file', docker: 'in Docker', local: 'as a local instance' };
+
+// factory/doctor.mjs reads the compose files and env examples. run.sh loads it only for a service request.
+let doctorLoad = null;
+const doctorModule = () => (doctorLoad ??= import(pathToFileURL(join(F, 'doctor.mjs')).href).catch(() => null));
+
+// Changes factory/.sessions/services.json under its lock: work changes the state it gets in place.
+function withServices(work) {
+  mkdirSync(SESSIONS, { recursive: true });
+  const done = withDirLock(join(SESSIONS, '.services.lock'), () => {
+    const state = serviceState();
+    const result = work(state);
+    writeAtomic(services.servicesFile(HOME), `${JSON.stringify(state, null, 2)}\n`);
+    return { result };
+  });
+  if (!done) throw new Error('factory/.sessions/.services.lock stayed taken for 15 seconds');
+  return done.result;
+}
+
+const sameService = (a, b) => a.slot === b.slot && a.kind === b.kind;
+const putService = (record) => withServices((state) => void (state.services = [...state.services.filter((r) => !sameService(r, record)), record]));
+const dropService = (record) => withServices((state) => void (state.services = state.services.filter((r) => !sameService(r, record))));
+
+// The kinds each slot start provisions: "services" in factory/config.json and the kinds a request started.
+function neededServices() {
+  const wanted = [...new Set([...list(config.services), ...serviceState().learned])];
+  const unknown = wanted.filter((kind) => !STARTABLE.includes(kind));
+  note('services-unknown', unknown.length ? `"services" in factory/config.json names ${unknown.join(', ')}, which run.sh cannot start. It starts ${STARTABLE.join(', ')}` : '');
+  return wanted.filter((kind) => STARTABLE.includes(kind));
+}
+
+// The slot env: the slot_env lines with the slot's values, then the variables of the slot's services, which replace a
+// slot_env line of the same name. lines go into env_file. env and ports go to the slot's commands.
+function slotEnv(slot) {
+  const { env, ports } = services?.slotServiceEnv(HOME, slot) ?? { env: {}, ports: [] };
+  const own = (config.slot_env ?? []).map((line) => fillSlot(line, slot, appPort(slot))).filter((line) => !Object.hasOwn(env, line.split('=')[0].trim()));
+  return { lines: [...own, ...Object.entries(env).map(([name, value]) => `${name}=${value}`)], env, ports };
+}
+
+function writeEnvFile(dir, lines) {
+  if (config.env_file && lines.length && existsSync(dir)) writeFileSync(join(dir, config.env_file), `${lines.join('\n')}\n`);
+}
+
+function dockerState() {
+  const r = docker(['info', '--format', '{{.ServerVersion}}'], { timeout: 30000 });
+  return r.ok ? 'up' : /ENOENT/.test(r.err) ? 'missing' : 'down';
+}
+
+// The folder with the binaries of a local instance of kind: the PATH first, then where Homebrew and Debian keep
+// postgres, which they leave off the PATH.
+function localBinaries(kind) {
+  const names = services.SERVICES[kind].start.binaries;
+  if (!names) return null;
+  const versions = (dir, re) => (existsSync(dir) ? readdirSync(dir).filter((n) => re.test(n)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).map((n) => join(dir, n, 'bin')) : []);
+  const kept = kind === 'postgres' ? [...versions('/opt/homebrew/opt', /^postgresql(@\d+)?$/), ...versions('/usr/local/opt', /^postgresql(@\d+)?$/), ...versions('/usr/lib/postgresql', /^\d+$/)] : [];
+  return [...String(process.env.PATH ?? '').split(delimiter).filter(Boolean), ...kept].find((dir) => names.every((name) => existsSync(join(dir, name)))) ?? null;
+}
+
+// A compose value with ${NAME}, ${NAME:-default} or ${NAME-default} filled from the environment, as compose fills it.
+const composeValue = (value) => String(value ?? '').replace(/\$\{(\w+)(?::?-([^}]*))?\}/g, (match, name, fallback) => process.env[name] || fallback || '');
+
+// The facts of the ladder for kind in slot (services.envPlan). Compose files and env examples come from the main
+// checkout, which a session cannot write, never from the ticket's worktree.
+async function serviceFacts(slot, kind) {
+  const doctor = await doctorModule();
+  const tree = doctor?.openTree(HOME, null);
+  const examples = tree ? doctor.envFacts(HOME, tree) : [];
+  const values = Object.assign({}, ...examples.map((e) => e.values));
+  for (const line of (config.slot_env ?? []).map((l) => fillSlot(l, slot, appPort(slot)))) {
+    const at = line.indexOf('=');
+    if (at > 0) values[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+  }
+  const configured = [];
+  for (const [name, value] of Object.entries(values)) {
+    const url = services.urlKind(value);
+    if (url?.kind === kind && services.isLocalHost(url.host)) configured.push({ name, value, host: url.host, port: url.port, listening: await services.listening(url.port) });
+  }
+  const compose = tree ? doctor.composeFacts(tree).find((s) => s.kind === kind && s.image) ?? null : null;
+  const local = localBinaries(kind);
+  return { platform: process.platform, record: await liveService(slot, kind), configured, compose, docker: dockerState(), local: Boolean(local), localDir: local, name: services.envName(kind, values), failed: {} };
+}
+
+// The slot's record of kind while its service answers. A record whose service stopped, or whose start never finished,
+// is stopped, so its container, project or folder goes, and dropped.
+async function liveService(slot, kind) {
+  const record = serviceState().services.find((r) => r.slot === slot && r.kind === kind);
+  if (!record) return null;
+  if (record.started_at && (await serviceAlive(record))) return record;
+  stopService(record);
+  dropService(record);
+  return null;
+}
+
+async function serviceAlive(r) {
+  if (r.stop?.container) return docker(['inspect', '--format', '{{.State.Running}}', r.stop.container]).out === 'true';
+  if (r.stop?.project) return Boolean(docker(['ps', '-q', '--filter', `label=com.docker.compose.project=${r.stop.project}`, '--filter', 'status=running']).out);
+  if (r.stop?.dir) return Boolean(localPid(r.kind, r.stop.dir)) && (await services.listening(r.port));
+  return services.listening(r.port);
+}
+
+async function waitFor(check, ms = SERVICE_READY_MS) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (await check()) return true;
+    if (Date.now() > deadline) return false;
+    await sleep(1000);
+  }
+}
+
+// The record is written before the start, so a run.sh that stops halfway leaves a record that says what to remove.
+const serviceRecord = (slot, kind, owner, how, port, url, stop, name) => ({ ticket: owner, slot, kind, how, host: '127.0.0.1', port, env: { [name]: url }, started_at: null, stop });
+function started(record) {
+  const done = { ...record, started_at: stamp() };
+  putService(done);
+  return { record: done };
+}
+function notStarted(record, why, command) {
+  stopService(record);
+  dropService(record);
+  return { why, command };
+}
+
+// The steps of the ladder that start something. Each returns { record } or { why, command }: what failed, and the
+// command a person can run to see it.
+const START = {
+  // The compose service of the main checkout, as its own project per slot and kind, published on the slot's port on
+  // 127.0.0.1. The override file run.sh writes changes only the port, the container name and variables the URL needs.
+  async compose(slot, kind, owner, facts) {
+    const s = services.SERVICES[kind].start;
+    const c = facts.compose;
+    const port = services.slotPort(kind, appPort(slot));
+    if (!port) return { why: `the ${kind} port of slot ${slot} would be above 65535: lower slots.base_port`, command: null };
+    const project = serviceName(slot, kind);
+    const variables = s.variables(Object.fromEntries(Object.entries(c.environment).map(([k, v]) => [k, composeValue(v)])));
+    const missing = Object.entries(variables).filter(([k]) => !Object.hasOwn(c.environment, k));
+    const container = c.ports.find((p) => p.container)?.container ?? services.KNOWN_PORTS[kind];
+    mkdirSync(SERVICE_DIR, { recursive: true });
+    const override = join(SERVICE_DIR, `${project}.compose.yml`);
+    const lines = ['services:', `  ${JSON.stringify(c.name)}:`, '    ports: !override', `      - "127.0.0.1:${port}:${container}"`, '    container_name: !reset null'];
+    if (missing.length) lines.push('    environment:', ...missing.map(([k, v]) => `      ${k}: ${JSON.stringify(v)}`));
+    writeFileSync(override, `${lines.join('\n')}\n`);
+    const files = ['-p', project, '-f', join(HOME, c.file), '-f', override];
+    const record = serviceRecord(slot, kind, owner, 'compose', port, s.url(variables, '127.0.0.1', port), { project }, facts.name);
+    putService(record);
+    const command = `docker compose ${files.join(' ')} up -d --no-deps --no-build ${c.name}`;
+    const up = docker(['compose', ...files, 'up', '-d', '--no-deps', '--no-build', c.name], { cwd: HOME });
+    if (!up.ok) return notStarted(record, `\`docker compose up\` of the service ${c.name} in ${c.file} failed: ${tail(up, 1)}`, command);
+    const ready = await waitFor(() => docker(['compose', ...files, 'exec', '-T', c.name, ...s.ready(variables)], { cwd: HOME }).ok);
+    return ready ? started(record) : notStarted(record, `${kind} of the compose service ${c.name} did not answer within ${SERVICE_READY_MS / 1000} seconds`, command);
+  },
+  async docker(slot, kind, owner, facts) {
+    const s = services.SERVICES[kind].start;
+    const port = services.slotPort(kind, appPort(slot));
+    if (!port) return { why: `the ${kind} port of slot ${slot} would be above 65535: lower slots.base_port`, command: null };
+    const name = serviceName(slot, kind);
+    const variables = s.variables({});
+    const args = ['run', '-d', '--name', name, '-p', `127.0.0.1:${port}:${services.KNOWN_PORTS[kind]}`, ...Object.entries(variables).flatMap(([k, v]) => ['-e', `${k}=${v}`]), s.image];
+    const record = serviceRecord(slot, kind, owner, 'docker', port, s.url(variables, '127.0.0.1', port), { container: name }, facts.name);
+    putService(record);
+    docker(['rm', '-f', '-v', name]);
+    const r = docker(args);
+    if (!r.ok) return notStarted(record, `\`docker run\` of ${s.image} failed: ${tail(r, 1)}`, `docker ${args.join(' ')}`);
+    const ready = await waitFor(() => docker(['exec', name, ...s.ready(variables)]).ok);
+    return ready ? started(record) : notStarted(record, `${kind} in the container ${name} did not answer within ${SERVICE_READY_MS / 1000} seconds`, `docker logs ${name}`);
+  },
+  async local(slot, kind, owner, facts) {
+    const port = services.slotPort(kind, appPort(slot));
+    if (!port) return { why: `the ${kind} port of slot ${slot} would be above 65535: lower slots.base_port`, command: null };
+    const dir = join(SERVICE_DIR, `${kind}-slot${slot}`);
+    const record = serviceRecord(slot, kind, owner, 'local', port, LOCAL[kind].url(port), { dir }, facts.name);
+    putService(record);
+    stopLocal(kind, dir);
+    mkdirSync(SERVICE_DIR, { recursive: true });
+    const failure = LOCAL[kind].start(facts.localDir, dir, port);
+    if (failure) return notStarted(record, failure, null);
+    const ready = await waitFor(async () => Boolean(localPid(kind, dir)) && (await services.listening(port)), 30000);
+    return ready ? started(record) : notStarted(record, `the local ${kind} did not answer on port ${port} within 30 seconds`, null);
+  },
+};
+
+// Local instances, for a machine without Docker. Their data lives in factory/.sessions/services, which a session cannot
+// write, and they listen on 127.0.0.1 only. A session reaches them from its sandbox and they run outside it, so they deny
+// what would run code there: the postgres superuser has a password nobody keeps and the tests get a role that may
+// create databases, and redis runs without CONFIG, MODULE and DEBUG.
+const LOCAL = {
+  postgres: {
+    url: (port) => `postgresql://factory:factory@127.0.0.1:${port}/app`,
+    start(bin, dir, port) {
+      const password = randomUUID();
+      writeFileSync(`${dir}.pw`, `${password}\n`, { mode: 0o600 });
+      const init = sh(join(bin, 'initdb'), ['-D', dir, '-U', 'postgres', `--pwfile=${dir}.pw`, '-A', 'scram-sha-256', '-E', 'UTF8', '--no-locale']);
+      rmSync(`${dir}.pw`, { force: true });
+      if (!init.ok) return `initdb failed: ${tail(init, 1)}`;
+      const start = sh(join(bin, 'pg_ctl'), ['-D', dir, '-l', join(dir, 'server.log'), '-w', '-t', '60', '-o', `-p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''`, 'start']);
+      if (!start.ok) return `pg_ctl start failed: ${tail(start, 1)}`;
+      const sql = ['-c', "CREATE ROLE factory LOGIN CREATEDB PASSWORD 'factory'", '-c', 'CREATE DATABASE app OWNER factory'];
+      const role = sh(join(bin, 'psql'), ['-v', 'ON_ERROR_STOP=1', '-q', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'postgres', ...sql], { env: { ...process.env, PGPASSWORD: password } });
+      return role.ok ? null : `psql could not create the role and the database: ${tail(role, 1)}`;
+    },
+  },
+  redis: {
+    url: (port) => `redis://127.0.0.1:${port}`,
+    start(bin, dir, port) {
+      mkdirSync(dir, { recursive: true });
+      const off = ['CONFIG', 'MODULE', 'DEBUG'].flatMap((command) => ['--rename-command', command, '']);
+      const args = ['--port', String(port), '--bind', '127.0.0.1', '--dir', dir, '--daemonize', 'yes', '--pidfile', join(dir, 'redis.pid'), '--logfile', join(dir, 'redis.log'), '--save', '', '--appendonly', 'no', ...off];
+      const r = sh(join(bin, 'redis-server'), args);
+      return r.ok ? null : `redis-server failed: ${tail(r, 1)}`;
+    },
+  },
+};
+
+// The pid of the local instance in dir while it runs: the first line of postgres's postmaster.pid or of redis.pid,
+// when that process is still a postgres or a redis, not one that got the pid after a restart.
+function localPid(kind, dir) {
+  const file = join(dir, kind === 'postgres' ? 'postmaster.pid' : 'redis.pid');
+  const pid = existsSync(file) ? Number(readFileSync(file, 'utf8').split('\n')[0]) : 0;
+  if (!Number.isInteger(pid) || pid <= 0 || !processExists(pid)) return 0;
+  return (spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').includes(kind) ? pid : 0;
+}
+
+function stopLocal(kind, dir) {
+  const pid = localPid(kind, dir);
+  if (pid) {
+    process.kill(pid, kind === 'postgres' ? 'SIGINT' : 'SIGTERM');
+    const deadline = Date.now() + 15000;
+    while (processExists(pid) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  }
+  const ok = !pid || !processExists(pid);
+  if (ok) rmSync(dir, { recursive: true, force: true });
+  return { ok, out: '', err: ok ? '' : `the local ${kind} (pid ${pid}) did not stop` };
+}
+
+// Stops a service run.sh started and removes what it left: the container with its volumes, the compose project with
+// its volumes, or the local instance with its data. A service it did not start stays as it is.
+function stopService(r) {
+  if (r.stop?.container) {
+    const out = docker(['rm', '-f', '-v', r.stop.container]);
+    return /No such container/i.test(out.err) ? { ...out, ok: true } : out;
+  }
+  if (r.stop?.project) {
+    mkdirSync(SERVICE_DIR, { recursive: true });
+    const out = docker(['compose', '-p', r.stop.project, 'down', '-v'], { cwd: SERVICE_DIR });
+    if (out.ok) rmSync(join(SERVICE_DIR, `${r.stop.project}.compose.yml`), { force: true });
+    return out;
+  }
+  if (r.stop?.dir) return stopLocal(r.kind, r.stop.dir);
+  return { ok: true, out: '', err: '' };
+}
+
+// Stops and forgets the services whose record matches: a merged ticket's, a slot's after its merge-result test, and on
+// cleanup. A stop that fails, such as while Docker is down, keeps the record, so the next cleanup tries again.
+function releaseServices(match, who) {
+  for (const r of serviceState().services.filter(match)) {
+    const out = stopService(r);
+    if (!out.ok) {
+      say(`${who}: could not stop ${r.kind} of slot ${r.slot}: ${tail(out, 1)}`);
+      continue;
+    }
+    dropService(r);
+    if (r.stop) event('env-stopped', { ticket: r.ticket, detail: `${r.kind} of slot ${r.slot}, ${HOW[r.how]}`, message: `${who}: stopped ${r.kind} of slot ${r.slot}, ${HOW[r.how]}` });
+  }
+}
+
+// A slot serves one ticket at a time, so its services serve the ticket that takes it.
+function serveSlot(slot, owner) {
+  if (!serviceState().services.some((r) => r.slot === slot && r.ticket !== owner)) return;
+  withServices((state) => state.services.forEach((r) => r.slot === slot && (r.ticket = owner)));
+}
+
+// The ladder for kind in slot on behalf of owner, a ticket id: each step of services.envPlan until one works. Returns
+// { record, reused } or { propose: { why, command } }. It installs nothing.
+async function provision(slot, kind, owner) {
+  const facts = await serviceFacts(slot, kind);
+  for (;;) {
+    const plan = services.envPlan(kind, facts);
+    if (plan.step === 'propose') return { propose: plan };
+    if (plan.step === 'existing') {
+      const c = plan.configured;
+      const record = plan.record ? { ...plan.record, ticket: owner } : { ticket: owner, slot, kind, how: 'existing', host: c.host, port: c.port, env: { [c.name]: c.value }, started_at: stamp(), stop: null };
+      putService(record);
+      return { record, reused: true };
+    }
+    const result = await START[plan.step](slot, kind, owner, facts);
+    if (result.record) return { record: result.record, reused: false };
+    facts.failed = { ...facts.failed, [plan.step]: result };
+  }
+}
+
+// The services of a slot start: the slot's services serve owner now, and each needed kind is provisioned. A kind that
+// cannot start is logged, and the session can still ask for it, which asks a person. Returns the slot env.
+async function serveServices(owner, slot) {
+  if (!services) return slotEnv(slot);
+  serveSlot(slot, owner);
+  for (const kind of neededServices()) {
+    const r = await provision(slot, kind, owner);
+    if (r.propose) say(`${owner}: ${kind} for slot ${slot} did not start: ${r.propose.why}`);
+  }
+  return slotEnv(slot);
+}
+
+// True when this process runs below pid: the session's own Bash commands do, a command another session started does not.
+function descendsFrom(pid) {
+  let at = process.ppid;
+  for (let i = 0; i < 32 && at > 1; i++) {
+    if (at === pid) return true;
+    at = Number((spawnSync('ps', ['-o', 'ppid=', '-p', String(at)], { encoding: 'utf8' }).stdout ?? '').trim()) || 0;
+  }
+  return false;
+}
+
+// run.sh env need <kind>: a ticket session asks for a service its tests need. It runs outside the session's sandbox,
+// takes only a kind of the table, and acts only for the session that runs it and that session's slot. Exit 0 with the
+// connection lines and one sentence, 1 when nothing safe worked and the ticket is needs-human, 2 when it refuses.
+async function envNeed(args) {
+  const usage = `usage: factory/run.sh env need <kind>, with kind one of ${STARTABLE.join(', ')}`;
+  if (!services) throw new PersonError('factory/services.mjs is missing: a person runs /factory:init --upgrade.', 2);
+  const id = process.env.FACTORY_TICKET ?? '';
+  if (!/^T-\d+$/.test(id) || process.env.FACTORY_RETRO === '1') throw new PersonError('env need runs inside a ticket session, for that ticket.', 2);
+  if (args.length !== 1) throw usageError(usage);
+  const [kind] = args;
+  if (!STARTABLE.includes(kind)) throw new PersonError(`"${kind}" is no service run.sh can start: it starts ${STARTABLE.join(', ')}. Do not try again: ask a person with needs-human what the tests need.`, 2);
+  const session = readJsonFile(sessionFile(id));
+  const t = tickets().find((x) => x.id === id && !x.archived);
+  if (!t || session?.kind !== 'ticket' || !Number.isInteger(session.slot) || !isRunning(session) || !descendsFrom(session.pid)) {
+    throw new PersonError(`no running session of ${id} started this command. env need acts only for the session that runs it.`, 2);
+  }
+  const result = await provision(session.slot, kind, id);
+  if (result.propose) {
+    const { why, command } = result.propose;
+    const reason = attention({
+      question: `The tests of ${id} need a ${kind} server, and none can start here: ${why}. How should they reach ${kind}?`,
+      recommended: `Run \`${command}\`, then \`factory/run.sh resume ${id}\`. The next session asks for ${kind} again.`,
+      options: `\`factory/run.sh resume ${id} --note "cannot test here"\`: the session goes on without ${kind}, names the criteria it could not test, and the merge waits for your approve.`,
+    });
+    // The session ends at needs-human, and its end notifies the person with this line.
+    update(t, { status: 'needs-human' }, { needsHuman: `${reason.text}\n(run.sh env need, ${stamp()})` });
+    event('env-need', { ticket: id, status: 'needs-human', detail: `${kind}: ${why}. Proposed: ${command}`, message: '' });
+    console.error(`factory/run.sh env need: ${kind} cannot start here: ${why}. ${id} is needs-human now with that question. Stop the session.`);
+    process.exitCode = 1;
+    return;
+  }
+  const r = result.record;
+  writeEnvFile(join(WORKTREES, id), slotEnv(session.slot).lines);
+  event('env-need', { ticket: id, status: t.status, detail: `${kind}: ${r.how} on ${r.host}:${r.port}, slot ${session.slot}`, message: '' });
+  const lines = Object.entries(r.env).map(([name, value]) => `${name}=${value}`);
+  const test = String(config.commands?.test_fast || config.commands?.test || '<test command>');
+  const runs = r.how === 'existing' ? 'already runs' : `runs ${HOW[r.how]}`;
+  console.log([...lines, `${kind} ${runs} on ${r.host}:${r.port} for slot ${session.slot}: put ${lines.length === 1 ? 'that line' : 'those lines'} in front of the test command, as in \`${lines.join(' ')} ${test}\`.`].join('\n'));
+  if (result.reused || r.how === 'existing') return;
+  const learned = withServices((state) => !state.learned.includes(kind) && state.learned.push(kind));
+  if (learned && !list(config.services).includes(kind)) {
+    event('env-learned', { ticket: id, detail: `${kind}: each slot start provisions it now`, message: '' });
+    console.log(`Each slot start of this project now provisions ${kind} on this machine. A person makes it permanent with "services": ["${kind}"] in factory/config.json.`);
+  }
+}
+
+// run.sh env status [<id>]: for a person, what each slot has running, for which ticket, and what each slot start provisions.
+async function envStatus(args) {
+  const usage = 'usage: factory/run.sh env status [<id>]';
+  if (args.length > 1 || (args[0] && !/^T-\d+$/.test(args[0]))) throw usageError(usage);
+  const [id] = args;
+  const state = serviceState();
+  const slotName = (slot) => (slot === mergeSlot() ? `slot ${slot} (merge tests)` : slot === SLOTS + 1 ? `slot ${slot} (retro)` : `slot ${slot}`);
+  const rows = state.services.filter((r) => !id || r.ticket === id).sort((a, b) => a.slot - b.slot || a.kind.localeCompare(b.kind));
+  const out = rows.length ? [] : [id ? `${id} has no service from run.sh.` : 'No slot has a service from run.sh.'];
+  for (const r of rows) {
+    const alive = Boolean(r.started_at) && (await serviceAlive(r));
+    const what = r.stop?.container ? `container ${r.stop.container}` : r.stop?.project ? `compose project ${r.stop.project}` : r.stop?.dir ? `data in ${r.stop.dir}` : 'run.sh did not start it and does not stop it';
+    const since = r.started_at ? `since ${r.started_at}` : 'its start did not finish';
+    out.push(`${slotName(r.slot)}: ${r.kind} ${HOW[r.how]} on ${r.host}:${r.port}, for ${r.ticket}, ${since}${alive ? '' : ', not answering'}. ${Object.keys(r.env).join(', ')}. ${what}.`);
+  }
+  const configured = list(config.services).filter((kind) => STARTABLE.includes(kind));
+  const learned = state.learned.filter((kind) => !configured.includes(kind));
+  if (configured.length || learned.length) {
+    out.push('', `Each slot start provisions: ${[...configured.map((k) => `${k} (factory/config.json)`), ...learned.map((k) => `${k} (a session asked for it)`)].join(', ')}.`);
+    if (learned.length) out.push(`Make it permanent with "services": ${JSON.stringify([...configured, ...learned])} in factory/config.json.`);
+  }
+  console.log(out.join('\n'));
+}
+
+async function envCommand([verb, ...args]) {
+  if (verb === 'need') return envNeed(args);
+  if (verb === 'status') return envStatus(args);
+  throw usageError(`usage: factory/run.sh env need <kind> | env status [<id>]`);
+}
+
+// B8 steps 1 and 2: create the worktree, give it a slot and the slot's services, install, index, and check the baseline.
+async function prepare(ticket, slot, local) {
   const dir = join(WORKTREES, ticket.id);
   const branch = `factory/${ticket.id}`;
   const fresh = !existsSync(dir);
@@ -1412,7 +1823,6 @@ function prepare(ticket, slot, local) {
   // A branch that exists holds code a session wrote: its install, fixes, tests and index run confined. A new branch
   // holds the base, which a person or the merge policy merged.
   const exists = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).ok;
-  const run = (command, network) => (exists ? ticketCommand(ticket, command, dir, { network }) : shell(command, dir));
   const box = exists && (fresh || config.codegraph) ? confinement() : null;
   if (box?.mode === 'refused') {
     needsHuman(ticket, {
@@ -1437,8 +1847,9 @@ function prepare(ticket, slot, local) {
   }
   if (!fresh && ticket.status === 'stale' && !rebaseStale(ticket, dir)) return null;
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
-  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
-  if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
+  const { lines, env, ports } = await serveServices(ticket.id, slot);
+  writeEnvFile(dir, lines);
+  const run = (command, network) => (exists ? ticketCommand(ticket, command, dir, { network, env, ports }) : shell(command, dir, env));
   if (fresh && config.commands?.install) {
     const r = run(config.commands.install, 'any');
     if (!r.ok) {
@@ -1462,7 +1873,7 @@ function prepare(ticket, slot, local) {
     return null;
   }
   if (fresh && config.slot_setup_command) {
-    const r = shell(fillSlot(config.slot_setup_command, slot, port), dir);
+    const r = shell(fillSlot(config.slot_setup_command, slot, port), dir, env);
     if (!r.ok) {
       needsHuman(ticket, {
         question: `slot_setup_command failed for slot ${slot}. Is the slot's database or service available?`,
@@ -1932,7 +2343,7 @@ async function runTicket(ticket, slot, local) {
     return board();
   }
   if (capReached()) return board();
-  const dir = prepare(ticket, slot, local);
+  const dir = await prepare(ticket, slot, local);
   if (!dir) return board();
   say(`${ticket.id} (${ticket.line}) starts in slot ${slot}: ${dir}`);
   const run = launch(parseTicket(ticket.file), dir, local, { slot });
@@ -2286,7 +2697,8 @@ function report() {
 }
 
 function cleanup() {
-  for (const t of tickets()) {
+  const all = tickets();
+  for (const t of all) {
     if (!DONE.has(t.status)) continue;
     const runtimeCopy = join(TICKETS, `${t.id}.md`);
     if (t.archived && existsSync(runtimeCopy)) {
@@ -2299,6 +2711,7 @@ function cleanup() {
       const r = shell(fillSlot(config.slot_teardown_command, slot, t.port ?? ''), dir);
       say(r.ok ? `${t.id}: slot ${slot} torn down` : `${t.id}: slot ${slot} teardown failed: ${tail(r, 3)}`);
     }
+    releaseServices((r) => r.ticket === t.id, t.id);
     if (existsSync(dir)) {
       const r = git(['worktree', 'remove', '--force', dir]);
       say(r.ok ? `${t.id}: removed ${dir}` : `${t.id}: could not remove ${dir}: ${r.err}`);
@@ -2308,6 +2721,8 @@ function cleanup() {
       say(r.ok ? `${t.id}: deleted branch factory/${t.id}` : `${t.id}: ${r.err}`);
     }
   }
+  // A service whose ticket file is gone has no merge left to wait for.
+  releaseServices((r) => !all.some((t) => t.id === r.ticket), 'cleanup');
   git(['worktree', 'prune']);
 }
 
@@ -2417,7 +2832,12 @@ function releaseLock(file) {
 
 // The usage hook's lock (hooks/usage.mjs), so no hook writes usage.csv while the sync replaces it.
 function withUsageLock(work) {
-  const lock = join(F, '.usage.lock');
+  return withDirLock(join(F, '.usage.lock'), work);
+}
+
+// A lock that is a folder, the usage hook's kind: work runs while this process holds it. A lock older than a minute is
+// stale. Returns what work returns, or null when the lock stayed taken for 15 seconds.
+function withDirLock(lock, work) {
   const deadline = Date.now() + 15000;
   for (;;) {
     try {
@@ -3301,6 +3721,21 @@ const assumptionSummary = (a) => (a.malformed ? `${a.id} does not follow the ass
 const correctCommand = (id) => `factory/run.sh resume ${id} --note "A<n>: <the right choice>"`;
 const hasOpenAssumption = (t) => parseAssumptions(t.text).some((a) => a.state === 'open');
 
+// A criterion the session could not test because a service could not run here, after a person's "cannot test here".
+// One Work log line per criterion: - main <UTC time>: untested AC<n>: no <kind>. <why>
+const UNTESTED = /^-\s*\S+\s+\S+:\s+untested\s+(AC\d+(?:\s*,\s*AC\d+)*)\s*:\s*no\s+([\w.-]+?)\.?(?:\s|$)/i;
+
+// [{ kind, criteria }]: the untested criteria of a ticket by the service they lacked.
+function untestedCriteria(text) {
+  const byKind = new Map();
+  for (const line of sectionBody(text, 'Work log').split('\n')) {
+    const m = UNTESTED.exec(line.trim());
+    if (m) byKind.set(m[2], [...new Set([...(byKind.get(m[2]) ?? []), ...m[1].split(/\s*,\s*/)])]);
+  }
+  return [...byKind].map(([kind, criteria]) => ({ kind, criteria }));
+}
+const untestedSummary = (groups) => groups.map((g) => `${g.criteria.join(', ')} ${g.criteria.length === 1 ? 'was' : 'were'} not tested here: no ${g.kind}`).join('; ');
+
 // The assumptions of a ticket for a person: id, state, question and choice, and with full the reason and the change.
 function assumptionLines(t, { full = false } = {}) {
   return parseAssumptions(t.text).map((a) => {
@@ -3363,7 +3798,12 @@ function reviewItem(t) {
     { label: `Merge ${t.id}: you run it in a terminal`, command: `factory/run.sh approve ${t.id}` },
     ...(hasOpenAssumption(t) ? [{ label: 'Correct an assumption', command: correctCommand(t.id) }] : []),
   ];
-  const reason = [`${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`, ...(assumed.length ? ['Assumptions:', ...assumed.map((line) => `- ${line}`)] : [])];
+  const untested = untestedCriteria(t.text);
+  const reason = [
+    `${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`,
+    ...(untested.length ? [`Not tested here: ${untestedSummary(untested)}.`] : []),
+    ...(assumed.length ? ['Assumptions:', ...assumed.map((line) => `- ${line}`)] : []),
+  ];
   return inboxItem('review', t, { reason: reason.join('\n'), actions });
 }
 
@@ -3640,6 +4080,8 @@ function review(args) {
   if (held) out.push(held, '');
   const assumed = assumptionLines(t, { full: true });
   if (assumed.length) out.push('Assumptions the session made:', ...assumed.map((line) => `  ${line}`), ...(hasOpenAssumption(t) ? ['Correct one:', `  ${correctCommand(t.id)}`] : []), '');
+  const untested = untestedCriteria(t.text);
+  if (untested.length) out.push(`Not tested here: ${untestedSummary(untested)}. The Work log says why.`, '');
   const sendBack = ['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
   if (isUrl(t.pr)) {
     out.push(
@@ -3809,9 +4251,9 @@ function gateEvidence(records, head) {
 
 // The holds on an open PR, in the order the merge policy checks them: { why, waivable, next }. The policy merges a PR
 // with none. A person's approve sets aside the waivable ones: tests that wrote the gate evidence or the config, missing
-// gate evidence, the gate round limit, the budget, open assumptions, the protected paths and a merge-result test
-// without a sandbox. A failed gate, CI, a branch git cannot read and confine_tests "require" without a sandbox always
-// hold. An open assumption holds unless assumptions is merge; a malformed one holds in every mode.
+// gate evidence, the gate round limit, the budget, open assumptions, criteria not tested here, the protected paths and
+// a merge-result test without a sandbox. A failed gate, CI, a branch git cannot read and confine_tests "require" without
+// a sandbox always hold. An open assumption holds unless assumptions is merge; a malformed one holds in every mode.
 // merge.gate_evidence "recorded" takes the gate from the records of head, the commit that would merge. "ticket" takes
 // the last round under "Gate results", which the ticket's own session writes. A host PR's CI must be green or none: red
 // never merges, and require_ci false lets pending through. ci is the ticket's field, which the tick's PR feedback just
@@ -3844,6 +4286,10 @@ function mergeHolds(t, policy, { ci = t.ci, head }) {
       true,
       `Read them with \`factory/run.sh review ${t.id}\`, then approve with \`factory/run.sh approve ${t.id}\`, or correct one with \`${correctCommand(t.id)}\``,
     );
+  }
+  const untested = untestedCriteria(t.text);
+  if (untested.length) {
+    hold(untestedSummary(untested), true, `Check them where ${orList(untested.map((g) => g.kind))} runs, then approve with \`factory/run.sh approve ${t.id}\``);
   }
   if (isUrl(t.pr)) {
     const state = ci || 'pending';
@@ -3960,10 +4406,11 @@ function rebaseForMerge(t, ref) {
   }
 }
 
-// What runs on a merge result, in the merge slot: its env lines, then the install command, this machine's fixes, the
-// slot setup and the full test command. test is empty when commands.test is. Each step names the network of its
-// sandbox. The slot setup has none: factory/config.json on the base gives it, and it may need Docker.
-function mergePlan() {
+// What runs on a merge result, in the merge slot: its env lines, the services the project and ticket t need, then the
+// install command, this machine's fixes, the slot setup and the full test command. test is empty when commands.test
+// is. Each step names the network of its sandbox. The slot setup has none: factory/config.json on the base gives it,
+// and it may need Docker.
+function mergePlan(t) {
   const slot = mergeSlot();
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
   const test = String(config.commands?.test ?? '').trim();
@@ -3974,15 +4421,22 @@ function mergePlan() {
     ['slot_setup_command', setup, null],
     ['test command', test, 'local'],
   ];
-  return { slot, port, test, env: (config.slot_env ?? []).map((line) => fillSlot(line, slot, port)), steps: steps.filter(([, command]) => String(command ?? '').trim()) };
+  const needed = [...new Set([...neededServices(), ...serviceState().services.filter((r) => r.ticket === t.id).map((r) => r.kind)])];
+  return { slot, port, test, env: (config.slot_env ?? []).map((line) => fillSlot(line, slot, port)), services: needed, steps: steps.filter(([, command]) => String(command ?? '').trim()) };
 }
 
-// The plan's steps for ticket t in a worktree of the merge result. Returns null, or what failed with the tail of its output.
-function mergeTests(t, dir, plan) {
-  if (config.env_file && plan.env.length) writeFileSync(join(dir, config.env_file), plan.env.join('\n') + '\n');
+// The plan's steps for ticket t in a worktree of the merge result. Returns null, or what failed with the tail of its
+// output. A service that cannot start throws, so no result is kept for an environment that may come back.
+async function mergeTests(t, dir, plan) {
   try {
+    for (const kind of plan.services) {
+      const r = await provision(plan.slot, kind, t.id);
+      if (r.propose) throw new MergeStop(`the ${kind} the tests need could not start for the merge-result test: ${r.propose.why}. A person can run \`${r.propose.command}\``, 'tests');
+    }
+    const { lines, env, ports } = slotEnv(plan.slot);
+    writeEnvFile(dir, lines);
     for (const [what, command, network] of plan.steps) {
-      const r = network ? ticketCommand(t, command, dir, { network, timeout: what === 'test command' ? testTimeout() : 0 }) : shell(command, dir);
+      const r = network ? ticketCommand(t, command, dir, { network, timeout: what === 'test command' ? testTimeout() : 0, env, ports }) : shell(command, dir, env);
       if (r.tampered) return `the ${what} \`${command}\` wrote ${r.tampered.join(', ')} in the main checkout while it ran on the merge result`;
       // The first line is what the log, the inbox and a notification show, so it names the last line of the output.
       if (!r.ok) return `the ${what} \`${command}\` failed on the merge result (${tail(r, 1).trim().slice(0, 160) || 'no output'}):\n${tail(r, 12)}`;
@@ -3990,6 +4444,7 @@ function mergeTests(t, dir, plan) {
     return null;
   } finally {
     if (config.slot_setup_command && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, plan.slot, plan.port), dir);
+    releaseServices((r) => r.slot === plan.slot, `the merge-result test of ${t.id}`);
   }
 }
 
@@ -4014,12 +4469,12 @@ const MERGE_TESTS_KEPT = 50;
 // checkout. MERGE_TESTS keeps each result under the pair and the fingerprint of the plan, so a watcher tick never tests
 // the same pair twice. A person's approve tests a failed pair again. Returns the merge commit. A failure throws
 // MergeStop tests with the tail of the output.
-function testedMerge(t, pair, { retest = false } = {}) {
-  const plan = mergePlan();
+async function testedMerge(t, pair, { retest = false } = {}) {
+  const plan = mergePlan(t);
   if (!plan.test) throw new MergeStop('commands.test in factory/config.json is empty, so nothing can test the merge result', 'tests');
   const key = `${pair.baseSha}:${pair.headSha}`;
   // A result counts only for the same commands under the same sandbox: a pass without one never stands for a confined run.
-  const commands = fingerprint(JSON.stringify([plan.env, plan.steps, confinement().mode]));
+  const commands = fingerprint(JSON.stringify([plan.env, plan.steps, confinement().mode, ...(plan.services.length ? [plan.services] : [])]));
   const kept = readJsonFile(MERGE_TESTS) ?? {};
   const cached = kept[key];
   if (cached?.commands === commands && revParse(cached.merge) && !(retest && cached.state === 'fail')) {
@@ -4030,7 +4485,7 @@ function testedMerge(t, pair, { retest = false } = {}) {
   const dir = tempTree(`merge-${t.id}`, ['--detach'], merge);
   let failed;
   try {
-    failed = mergeTests(t, dir, plan);
+    failed = await mergeTests(t, dir, plan);
   } finally {
     dropTree(dir);
   }
@@ -4065,14 +4520,14 @@ function advanceBase(base, sha, required) {
 // The merge of a local-mode PR, for approve and the merge policy. It rebases factory/<id> when the base moved, tests the
 // merge result, and moves the base to that merge commit only when the test passes: a push to origin, or without an
 // origin the local base branch. Returns { sha, base }. Throws MergeStop with the pair it tested.
-function mergeLocal(t, pair, { retest = false } = {}) {
+async function mergeLocal(t, pair, { retest = false } = {}) {
   if (!pair.headSha) throw new MergeStop(`the branch factory/${t.id} does not exist`, 'refused');
   try {
     if (!git(['merge-base', '--is-ancestor', pair.ref, `refs/heads/factory/${t.id}`]).ok) {
       rebaseForMerge(t, pair.ref);
       pair = { ...pair, headSha: headOf(t.id) };
     }
-    const sha = testedMerge(t, pair, { retest });
+    const sha = await testedMerge(t, pair, { retest });
     const origin = pair.ref.startsWith('origin/');
     if (origin) {
       const push = git(['push', '--quiet', 'origin', `${sha}:refs/heads/${pair.base}`]);
@@ -4107,6 +4562,7 @@ function recordMerge(t, { sha, base, squash = false, waived = [], unreviewed = [
   });
   notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base}${host ? ' on the host' : ''}${as}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
   setPolicyState(t.id, null);
+  releaseServices((r) => r.ticket === t.id, t.id);
   staleAfter([t.id]);
 }
 
@@ -4169,7 +4625,7 @@ async function approve(args) {
     const pair = mergePair(t);
     const holds = mergeHolds(t, mergePolicy(), { ci: isUrl(t.pr) ? await hostCi(t) : t.ci, head: pair.headSha });
     const held = holds.find((h) => !h.waivable);
-    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, open assumptions, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test.`);
+    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, open assumptions, criteria not tested here, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test.`);
     const waived = holds.map((h) => h.why);
     for (const why of waived) console.log(`Set aside by your approve: ${why}.`);
     console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
@@ -4250,7 +4706,7 @@ async function mergeOnHost(t, repo, pair, { retest = false } = {}) {
   const pr = await viewPr(host, repo, t.pr);
   if (!pr || pr.state !== 'OPEN') return null;
   if (pr.mergeable === false) throw new MergeStop(`the host reports a conflict with ${pair.base}`, 'refused');
-  testedMerge(t, pair, { retest });
+  await testedMerge(t, pair, { retest });
   git(['fetch', 'origin', pair.base, '--quiet']);
   if (revParse(pair.ref) !== pair.baseSha) throw new MergeStop(`${pair.base} moved after the merge-result test, so the next round tests the new base`, 'moved');
   const { method } = mergePolicy();
@@ -4276,7 +4732,7 @@ async function mergeOnHost(t, repo, pair, { retest = false } = {}) {
 // completes the merge later, or null when the host has the PR no longer open. Throws MergeStop, with the pair it tried,
 // or HostError.
 async function mergeTicket(t, pair, { person = false } = {}) {
-  if (isLocalPr(t.pr)) return mergeLocal(t, pair, { retest: person });
+  if (isLocalPr(t.pr)) return await mergeLocal(t, pair, { retest: person });
   try {
     return await mergeOnHost(t, hostRepo(), pair, { retest: person });
   } catch (error) {
@@ -4566,6 +5022,15 @@ switch (command) {
   case 'memcheck':
     memcheck();
     break;
+  case 'env':
+    try {
+      await envCommand(process.argv.slice(3));
+    } catch (error) {
+      if (!(error instanceof PersonError)) throw error;
+      console.error(`factory/run.sh env: ${error.message}`);
+      process.exitCode = error.code;
+    }
+    break;
   case 'inbox':
   case 'resume':
   case 'split':
@@ -4585,7 +5050,7 @@ switch (command) {
     break;
   default:
     console.error(
-      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | approve <id> | digest | open <id> | console | doctor | top | follow <id> | monitor | board | report | cleanup | memcheck | pr',
+      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | approve <id> | digest | open <id> | console | doctor | top | follow <id> | monitor | board | report | cleanup | memcheck | pr | env',
     );
     process.exit(2);
 }

@@ -14,6 +14,7 @@
       "Edit(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
       "Bash({{FACTORY_HOME}}/factory/run.sh board)",
       "Bash({{FACTORY_HOME}}/factory/run.sh pr *)",
+      "Bash({{FACTORY_HOME}}/factory/run.sh env need *)",
       "Bash({{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}})"
     ],
     "deny": [
@@ -82,7 +83,8 @@
       "git push origin factory/*",
       "git push -u origin factory/*",
       "git push --force-with-lease origin factory/*",
-      "{{FACTORY_HOME}}/factory/run.sh pr *"
+      "{{FACTORY_HOME}}/factory/run.sh pr *",
+      "{{FACTORY_HOME}}/factory/run.sh env need *"
     ],
     "filesystem": {
       "allowWrite": [

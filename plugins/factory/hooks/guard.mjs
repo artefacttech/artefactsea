@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { confined, confinePlan, confineTool, watchEvidence } from '../templates/confine.mjs';
+import { slotServiceEnv } from '../templates/services.mjs';
 
 const mode = process.argv[2];
 const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
@@ -411,7 +412,10 @@ function gitSubcommand(ws) {
 
 const prCommand = () => `${home}/factory/run.sh pr`;
 const isPrCommand = (ws) => basename(ws[0] ?? '') === 'run.sh' && ws[1] === 'pr';
-const isRemoteCommand = (ws) => gitSubcommand(ws) === 'push' || isPrCommand(ws);
+// run.sh env need starts a service for the session's slot, outside the sandbox. run.sh acts only for FACTORY_TICKET.
+const envNeedCommand = () => `${home}/factory/run.sh env need`;
+const isEnvNeed = (ws) => basename(ws[0] ?? '') === 'run.sh' && ws[1] === 'env' && ws[2] === 'need';
+const isRemoteCommand = (ws) => gitSubcommand(ws) === 'push' || isPrCommand(ws) || isEnvNeed(ws);
 
 // Host CLIs and APIs that can open, merge or close a pull request. Ticket sessions use run.sh pr instead.
 const HOST_CLIS = new Set(['gh', 'glab', 'tea', 'gt']);
@@ -458,25 +462,26 @@ function checkHostAccess(command) {
   }
 }
 
-// The sandbox lets only a bare push or run.sh pr command out (excludedCommands in session-settings.json).
-// Inside it, git cannot read the login and run.sh cannot reach the git host, so a compound command fails.
+// The sandbox lets only a bare push, run.sh pr or run.sh env need command out (excludedCommands in
+// session-settings.json). Inside it, git cannot read the login and run.sh cannot reach the git host or Docker, so a
+// compound command fails. A variable in front of run.sh, such as another FACTORY_TICKET, is never allowed.
 function checkRemoteCommand(command) {
   const parts = segments(command);
   for (const segment of parts) {
     const raw = words(segment);
     const ws = withoutEnvAssignments(raw);
-    if (isPrCommand(ws) && ws.length !== raw.length) deny(`run \`${segment}\` without a variable assignment in front of it.`);
+    if ((isPrCommand(ws) || isEnvNeed(ws)) && ws.length !== raw.length) deny(`run \`${segment}\` without a variable assignment in front of it.`);
     if (config().sandbox === false) continue;
-    const nested = /(\$\(|`)\s*(\S*run\.sh\s+pr|git\s+push)\s/.test(segment);
+    const nested = /(\$\(|`)\s*(\S*run\.sh\s+(pr|env)|git\s+push)\s/.test(segment);
     if (!nested && !isRemoteCommand(ws)) continue;
     if (nested || parts.length > 1 || ws.length !== raw.length) {
       deny(
         `run \`${segment}\` as a command on its own, with no other command, ";", "&&", "|", variable assignment or "$(...)" around it. ` +
-          'Only a bare git push or run.sh pr command runs outside the sandbox, where it can reach the git host.',
+          'Only a bare git push, run.sh pr or run.sh env need command runs outside the sandbox.',
       );
     }
-    if (isPrCommand(ws) && !segment.startsWith(`${prCommand()} `)) {
-      deny(`write the command as \`${prCommand()} ...\`: the absolute path, no quotes, no variable. Only that form runs outside the sandbox.`);
+    for (const [is, form] of [[isPrCommand, prCommand()], [isEnvNeed, envNeedCommand()]]) {
+      if (is(ws) && !segment.startsWith(`${form} `)) deny(`write the command as \`${form} ...\`: the absolute path, no quotes, no variable. Only that form runs outside the sandbox.`);
     }
   }
 }
@@ -573,9 +578,21 @@ function checkCommitTitle(command) {
   if (problem) deny(`the commit title breaks the code standard: ${problem}. Title: "${title}"`);
 }
 
+// The services run.sh started for the session's slot (`run.sh env need`): their variables and ports, from run.sh's
+// records of the session and the services, which the session cannot write.
+function slotServices() {
+  try {
+    const session = JSON.parse(readFileSync(`${home}/factory/.sessions/${ticket}.json`, 'utf8'));
+    return slotServiceEnv(home, session.slot);
+  } catch {
+    return { env: {}, ports: [] };
+  }
+}
+
 // The commit guard runs commands.test_fast, or commands.test when no fast command is set. The gate runs the full one.
 // Hooks run outside the session's sandbox, so the tests, code the coder wrote, run in confine.mjs's sandbox per
 // confine_tests, and a run that changed the gate evidence, factory/config.json or factory/run.sh blocks the commit.
+// They get the variables of the slot's services, as the session's own test runs do.
 function runTests() {
   const settings = config();
   const testCommand = String(settings.commands?.test_fast || settings.commands?.test || '').trim();
@@ -583,15 +600,16 @@ function runTests() {
   const tool = confineTool();
   const plan = confinePlan(settings.confine_tests, tool);
   if (plan.mode === 'refused') deny(`${plan.why}. The commit guard runs no test outside a sandbox. Commit blocked.`);
+  const services = slotServices();
   const spawn =
     plan.mode === 'confined'
-      ? confined(testCommand, { cwd: worktree, home, network: 'local', localBinding: settings.sandbox_local_binding !== false, tool })
+      ? confined(testCommand, { cwd: worktree, home, network: 'local', localBinding: settings.sandbox_local_binding !== false, tool, ports: services.ports })
       : { file: '/bin/sh', args: ['-c', testCommand], env: {} };
   const seconds = Math.min(Number(settings.test_timeout_seconds) || 600, 840);
   const check = watchEvidence(home, ticket);
   const run = spawnSync(spawn.file, spawn.args, {
     cwd: worktree,
-    env: { ...process.env, ...spawn.env },
+    env: { ...process.env, ...spawn.env, ...services.env },
     encoding: 'utf8',
     timeout: seconds * 1000,
     maxBuffer: 64 * 1024 * 1024,

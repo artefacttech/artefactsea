@@ -43,6 +43,7 @@
   "slot_env": ["PORT={port}"],
   "slot_setup_command": "",
   "slot_teardown_command": "",
+  "services": [],
   "main_model": "claude-sonnet-5-5",
   "sandbox": true,
   "session_bash": "sandbox",
