@@ -413,6 +413,25 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   assert.equal(read(root, '.gitignore'), 'node_modules/\n\n# factory\nfactory/.retro.lock\nfactory/.watch.lock\nfactory/.sessions/\nfactory/.machine.json\nfactory/logs/events.jsonl\n');
 });
 
+test('a new install assumes and holds; --mode upgrade keeps an existing project asking and says how to switch, once', () => {
+  const root = repo();
+  init(root);
+  assert.equal(readJson(root, 'factory/config.json').assumptions, 'hold', 'a new install lets sessions assume, flag and hold the merge');
+  const config = readJson(root, 'factory/config.json');
+  delete config.assumptions;
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
+
+  const r = run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readJson(root, 'factory/config.json').assumptions, 'ask', 'an existing project keeps the sessions that ask');
+  assert.match(r.stdout, /^render: factory\/config\.json got "assumptions": "ask": a session still stops for a person at every open question\. Set it to "hold" .* or to "merge" /m);
+  assert.doesNotMatch(run(root, { facts: null, args: ['--mode', 'upgrade'] }).stdout, /assumptions/, 'the key is there now: no second note');
+
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify({ ...readJson(root, 'factory/config.json'), assumptions: 'merge' }, null, 2));
+  assert.doesNotMatch(run(root, { facts: null, args: ['--mode', 'upgrade'] }).stdout, /assumptions/);
+  assert.equal(readJson(root, 'factory/config.json').assumptions, 'merge', 'a chosen mode stays');
+});
+
 test('init records a self-hosted git host and its base URL', () => {
   const root = repo();
   init(root, { facts: { ...FACTS, git_host: 'gitlab', git_host_url: 'https://gitlab.example.com' } });
