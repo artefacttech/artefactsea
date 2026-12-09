@@ -1517,13 +1517,16 @@ async function serviceFacts(slot, kind) {
   const doctor = await doctorModule();
   const tree = doctor?.openTree(HOME, null);
   const examples = tree ? doctor.envFacts(HOME, tree) : [];
-  const values = Object.assign({}, ...examples.map((e) => e.values));
+  // An env example only names the variable. A server counts as existing only where slot_env points: an example
+  // points at a person's own development database, which a ticket's tests must not write.
+  const named = {};
   for (const line of (config.slot_env ?? []).map((l) => fillSlot(l, slot, appPort(slot)))) {
     const at = line.indexOf('=');
-    if (at > 0) values[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    if (at > 0) named[line.slice(0, at).trim()] = line.slice(at + 1).trim();
   }
+  const values = Object.assign({}, ...examples.map((e) => e.values), named);
   const configured = [];
-  for (const [name, value] of Object.entries(values)) {
+  for (const [name, value] of Object.entries(named)) {
     const url = services.urlKind(value);
     if (url?.kind === kind && services.isLocalHost(url.host)) configured.push({ name, value, host: url.host, port: url.port, listening: await services.listening(url.port) });
   }

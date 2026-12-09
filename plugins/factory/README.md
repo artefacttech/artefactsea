@@ -959,7 +959,7 @@ The kind is `postgres`, `mysql`, `redis` or `mongo`, the kinds the doctor can st
 
 | Step | When | What run.sh does |
 |---|---|---|
-| existing | The slot has the service from an earlier request or slot start, or a server of that kind listens where `slot_env` or an env example of the main checkout points | Reports it. Starts nothing |
+| existing | The slot has the service from an earlier request or slot start, or a server of that kind listens where a `slot_env` line points | Reports it. Starts nothing |
 | compose | Docker runs, and a compose file of the main checkout has a service of that kind with an image | `docker compose up -d --no-deps --no-build` of that service, as the project `factory-<repo>-<hash>-<kind>-slot<n>`. An override file in `factory/.sessions/services/` publishes it on 127.0.0.1 on the slot's port and adds the variables the URL needs when the file lacks them. It drops what a slot would share with another slot, your own stack or the host: `container_name`, `volumes`, `volumes_from`, `network_mode`, `privileged`, `pid`, `ipc`, `userns_mode`, `devices`, `cap_add` and `security_opt`. Init scripts the file mounts therefore do not run. Values such as `${PG_PASS:-postgres}` come from the environment, then the `.env` beside the compose file. It needs Docker Compose 2.24 or later |
 | docker | Docker runs | The table's image, `postgres:16-alpine`, `mysql:8`, `redis:7-alpine` or `mongo:7`, as the container `factory-<repo>-<hash>-<kind>-slot<n>` on 127.0.0.1. It waits until the image's own probe answers inside the container |
 | local | postgres (`initdb`, `pg_ctl`, `psql`) or redis (`redis-server`) is installed, on the PATH or where Homebrew and Debian keep postgres | A local instance with its data in `factory/.sessions/services/<kind>-slot<n>`, on 127.0.0.1. mysql and mongo have no local step |
@@ -1041,7 +1041,7 @@ qa maps such a criterion as `untested here: no postgres`, and po as untested, ne
 
 ### Limits
 
-- The existing step takes a server where an env example points, such as your own development database on 5432. The session's tests then use it, and parallel slots share it.
+- The existing step takes a server where a `slot_env` line points. When that line names one shared server, the tests of parallel slots share it. A server an env example names, such as your own development database, is never taken.
 - The local step was checked in the official postgres 16 and redis 7 images on Linux, not with Homebrew's postgres on a Mac.
 - The merge slot starts and stops its services for each merge-result test, about 15 seconds for postgres.
 - A ticket that moves to another slot gets that slot's services. Its old slot keeps its services until the ticket merges or another ticket takes the slot.

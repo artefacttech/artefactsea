@@ -98,14 +98,13 @@ test('docker: the first request starts one container on the slot port, records a
   assert.deepEqual(services(p).services, state.services);
 });
 
-test('existing: a server that listens where an env example says is reported, and nothing starts or is learned', async () => {
+test('existing: a server that listens where a slot_env line points is reported, and nothing starts or is learned', async () => {
   const server = createServer().listen(0, '127.0.0.1');
   await new Promise((done) => server.once('listening', done));
   try {
     const port = server.address().port;
-    const p = project();
+    const p = project({ config: { slot_env: [`DATABASE_URL=postgres://dev:dev@localhost:${port}/dev`] } });
     withDocker(p);
-    commit(p, { '.env.example': `DATABASE_URL=postgres://dev:dev@localhost:${port}/dev\nREDIS_URL=redis://localhost:1\n` });
     ticket(p, 'T-001', { status: 'running' });
     session(p, 'T-001');
     const r = need(p, 'postgres');
@@ -115,6 +114,27 @@ test('existing: a server that listens where an env example says is reported, and
     assert.deepEqual(dockerState(p).calls.filter((c) => c[0] !== 'info'), [], 'no container, no compose project');
     assert.deepEqual(services(p).learned, []);
     assert.equal(services(p).services[0].stop, null, 'run.sh never stops a server it did not start');
+  } finally {
+    server.close();
+  }
+});
+
+test('a server an env example names, such as a person\'s own database, is never taken: the slot gets its own, under the example\'s variable name', async () => {
+  const server = createServer().listen(0, '127.0.0.1');
+  await new Promise((done) => server.once('listening', done));
+  try {
+    const port = server.address().port;
+    const p = project();
+    withDocker(p);
+    commit(p, { '.env.example': `DB_URL=postgres://dev:dev@localhost:${port}/dev\n` });
+    ticket(p, 'T-001', { status: 'running' });
+    session(p, 'T-001');
+    const r = need(p, 'postgres');
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout.split('\n')[0], /^DB_URL=postgresql:\/\/postgres:postgres@127\.0\.0\.1:\d+\/app$/);
+    assert.doesNotMatch(r.stdout, new RegExp(`:${port}\\b`), 'the example\'s server is not handed to the tests');
+    assert.equal(calls(p, 'run').length, 1, 'a container of the slot\'s own started');
+    assert.equal(services(p).services[0].how, 'docker');
   } finally {
     server.close();
   }
