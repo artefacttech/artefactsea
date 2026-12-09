@@ -25,18 +25,30 @@ Run `printenv | grep ^FACTORY_`.
 
 1. Read `T`. Follow the `ticket-format` skill for every write.
 2. Set `session_id` to `FACTORY_SESSION_ID`.
-3. Act on `status`:
+3. Look for an open person note. A person answers a needs-human ticket, or asks for changes on a PR, with `factory/run.sh resume`. It writes the answer to the Work log as `- person <time>: <note>`, followed by `- run.sh <time>: resumed by a person ...`. A note is open when no later Work log line reads `- main <time>: acted on the person note of <note time>`.
+   - Read an open note before anything else. It answers the question the last session wrote under "Needs human", or it asks for changes. Do what it says in the step it concerns.
+   - When it asks to answer the findings of a gate round, launch the coder on them first: "Answer the findings of round N in T with receiving-code-review. The person added: <note>." Then run the gate (section 5).
+   - Otherwise pass the note word for word to the coder in its next launch, and to the gate agents.
+   - Then add the Work log line `- main <time>: acted on the person note of <note time>: <what you did>`.
+4. Act on `status`:
    - `needs-human`, `merged`, `done` or `pr-open`: stop and reply with the status.
    - `stale`: go to section 8.
-   - `ready` with a URL in `pr`: the PR came back with feedback. Go to section 9.
+   - `ready` with a value in `pr`, a URL or `local: ...`: the PR came back with feedback or a person note. Go to section 9.
    - `ready` or `running`: set `running`, refresh the board with `<FACTORY_HOME value>/factory/run.sh board` (no quotes around the path: the sandbox lets this exact command run outside it), and continue.
-4. Resume work instead of repeating it. When the Timestamps table or the Work log shows finished steps, or `git log --oneline "$FACTORY_BASE_REF"..HEAD` shows commits, continue from the first step that has no end time.
+5. Resume work instead of repeating it. When the Timestamps table or the Work log shows finished steps, or `git log --oneline "$FACTORY_BASE_REF"..HEAD` shows commits, continue from the first step that has no end time.
 
 ## 3. Rules for every step
 
 - Before each step, read `status` in `T`. Stop when it is `needs-human`. The usage hook sets it when the ticket reaches its budget.
 - Every needs-human reason is one line under "Needs human" in this form: `Question: <what a person must decide, with the facts>. Recommended: <the action you advise>. Other options: <the alternatives>.` `run.sh` sends that line to `notify_command` as `FACTORY_REASON`.
-- When the session budget is too low for the next step, set `needs-human` with the reason "Question: budget reached before <next step>. Should the ticket get more budget? Recommended: Raise budget_usd and set status to ready. Other options: Split the remaining work into a new ticket." Then stop.
+- In Recommended and Other options, name the command a person runs, in backticks, with the values filled in. `run.sh inbox` and `/factory:inbox` turn these commands into actions.
+  - More budget: `factory/run.sh resume <id> --budget <usd>`. Suggest the cost so far plus the line's budget from `budgets_usd`, rounded up.
+  - An answer to a question: `factory/run.sh resume <id> --note "<the answer>"`.
+  - After failed gate rounds: `factory/run.sh resume <id> --reset-loops --note "<what the coder should change>"`.
+  - Criteria that block the ticket: `factory/run.sh split <id> --criteria AC<n>` moves them to a new ticket that depends on this one.
+- Never ask a person to edit the ticket file, set an environment variable or run git to keep the ticket moving.
+- When the session budget is too low for the next step, set `needs-human` with the reason "Question: budget reached before <next step>. Should the ticket get more budget? Recommended: Raise the budget: `factory/run.sh resume <id> --budget <usd>`. Other options: Move the remaining criteria to a new ticket with `factory/run.sh split <id> --criteria <AC ids>`." Then stop.
+- Read `commands` in `W/factory/config.json`. Name the fast test command in every coder launch: `commands.test_fast`, or `commands.test` when it is empty. Name the patterns in `commands.test_targeted` and the commands in `commands.typecheck` too when they are set. The coder runs those while it works, and the commit hook runs the fast command. qa runs the full `commands.test` in the gate.
 - The usage hook writes a Timestamps row for every agent: the start time when the agent launches and the end time when it returns. Do not write agent rows yourself. Add rows only for your own steps, `rebase` and `pr`, with times from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - Launch agents with the Agent tool by their plugin names: `factory:architect`, `factory:planner`, `factory:coder`, `factory:reviewer`, `factory:security`, `factory:qa`, `factory:po`.
 - Every agent prompt names the ticket id, the absolute path of `T`, the absolute path of `W`, and the task. Gate prompts also name the round number and the absolute path of `D(N)`.
@@ -53,7 +65,7 @@ Read `line` in `T`.
 - **small**: launch the coder: "Build ticket T test first."
 - **bug**: launch the coder: "Reproduce the bug in T with a failing test. Commit it with a message that starts with test(red):. Then fix the bug in a second commit."
 
-When the coder reports blocked, set `needs-human` with the reason "Question: the coder is blocked: <its report in one sentence>. <what a person must decide>? Recommended: <your advice>. Other options: <alternatives>." Refresh the board and stop.
+When the coder reports blocked, set `needs-human` with the reason "Question: the coder is blocked: <its report in one sentence>. <what a person must decide>? Recommended: <your advice>, then `factory/run.sh resume <id> --note "<the decision>"`. Other options: <alternatives, such as `factory/run.sh split <id> --criteria AC<n>` for a criterion that cannot be built here>." Refresh the board and stop.
 
 ## 5. QC gate
 
@@ -71,7 +83,7 @@ When the coder reports blocked, set `needs-human` with the reason "Question: the
 On any FAIL or REJECT:
 
 1. Increase `loop_count` by 1.
-2. When `loop_count` is 3, set `needs-human` with the reason "Question: the QC gate failed 3 rounds. <the open blocker and major findings>. Can the coder fix them at all? Recommended: <your advice>. Other options: <alternatives>." Refresh the board and stop. A PR feedback round from `run.sh` counts as a failed round too: `run.sh` raised `loop_count` for it.
+2. When `loop_count` is 3, set `needs-human` with the reason "Question: the QC gate failed 3 rounds. <the open blocker and major findings>. Can the coder fix them at all? Recommended: <your advice>, then `factory/run.sh resume <id> --reset-loops --note "<what the coder should change>"`. Other options: `factory/run.sh split <id> --criteria <the criteria that cannot pass>`, or close the ticket." Refresh the board and stop. A PR feedback round from `run.sh` counts as a failed round too: `run.sh` raised `loop_count` for it.
 3. Otherwise set `running` and launch the coder: "Answer the findings of round N in T with receiving-code-review."
 4. Return to section 5 for the next round.
 
@@ -106,7 +118,7 @@ The base branch moved: another PR merged after this ticket's PR opened, or the b
 `run.sh` never sends the same item twice, and the round already counts in `loop_count`. Never edit "PR feedback", `ci` or `feedback_fp`.
 
 1. Set `running`. Refresh the board.
-2. N is the number of the last `### Feedback round N` block. When there is no such block, or the Work log already has a `### Responses to PR feedback round N` block, no round is open: a person sent the PR back by hand. Then run `<FACTORY_HOME value>/factory/run.sh pr comments <pr value>` on its own, without quotes around the path. It prints one block per comment: `[author] file:line` or `[author]`, then the text. Copy the output under a new `### Review comments <date -u +%Y-%m-%d>` block at the end of the Work log, and answer it with step 4. When it prints nothing, set `needs-human` with the reason "Question: the PR came back without feedback. What should change? Recommended: Write the change you want as a PR comment, then set status to ready. Other options: Set status to pr-open to leave the PR as it is." and stop.
+2. N is the number of the last `### Feedback round N` block. When section 2 found an open person note, that note is the feedback: send it to the coder with step 4, as "Answer the person's note on the PR of T with receiving-code-review: <note>." A local-mode PR (`pr` starts with `local:`) gets feedback only this way. Otherwise, when there is no such block, or the Work log already has a `### Responses to PR feedback round N` block, no round is open: a person sent the PR back by hand. Then run `<FACTORY_HOME value>/factory/run.sh pr comments <pr value>` on its own, without quotes around the path. It prints one block per comment: `[author] file:line` or `[author]`, then the text. Copy the output under a new `### Review comments <date -u +%Y-%m-%d>` block at the end of the Work log, and answer it with step 4. When it prints nothing, set `needs-human` with the reason "Question: the PR came back without feedback. What should change? Recommended: Say what to change: `factory/run.sh resume <id> --note "<what to change>"`. Other options: Write the change as a PR comment, then run `factory/run.sh resume <id>`." and stop.
 3. When the round has `- CI:` lines, the CI failures go to the coder with the failing check names and links: "The CI checks <names> failed on the PR of T. Their logs: <links>. Reproduce each failure in W with the test, lint or build command and fix it test-first." The coder cannot open the links: the sandbox blocks the git host. It works from the check names and the local commands.
 4. When the round has `- Comment` lines, or step 2 copied review comments, the comments go through receiving-code-review: "Answer the comments of PR feedback round N in T with receiving-code-review." For copied review comments, name the last `### Review comments` block instead. When the round has both kinds, send both instructions in one coder launch. The coder records one line per CI check and per comment under `### Responses to PR feedback round N` in the Work log.
 5. Run the full gate (section 5). On a fail, follow section 6.

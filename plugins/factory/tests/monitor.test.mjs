@@ -341,10 +341,10 @@ test('monitor starts a tmux session with top and the pane loop, then attaches', 
   assert.equal(r.status, 0, r.stderr);
   const lines = readFileSync(calls, 'utf8').trimEnd().split('\n');
   assert.equal(lines.length, 4, lines.join('\n'));
-  assert.equal(lines[0], 'has-session -t =factory-my-app');
-  assert.match(lines[1], /^new-session -d -s factory-my-app -n factory -P -F #\{window_id\} #\{pane_id\} 'env' 'FACTORY_HOME=.*\/my\.app' '.*' '.*monitor\.mjs' 'top'$/);
-  assert.match(lines[2], /^new-window -d -t =factory-my-app: -n panes .*'panes' 'factory-my-app' '@7' '%3'$/);
-  assert.equal(lines[3], 'attach-session -t =factory-my-app');
+  assert.equal(lines[0], 'has-session -t =factory-monitor-my-app');
+  assert.match(lines[1], /^new-session -d -s factory-monitor-my-app -n factory -P -F #\{window_id\} #\{pane_id\} 'env' 'FACTORY_HOME=.*\/my\.app' '.*' '.*monitor\.mjs' 'top'$/);
+  assert.match(lines[2], /^new-window -d -t =factory-monitor-my-app: -n panes .*'panes' 'factory-monitor-my-app' '@7' '%3'$/);
+  assert.equal(lines[3], 'attach-session -t =factory-monitor-my-app');
 });
 
 test('the pane loop opens a pane per running ticket and closes it when the ticket stops', () => {
@@ -386,4 +386,28 @@ test('run.sh top, follow and monitor reach monitor.mjs, and refuse inside a fact
   assert.equal(run(['follow']).status, 2, 'follow needs an id');
   assert.equal(run(['follow', '../x']).status, 2, 'an id is no path');
   assert.equal(run(['follow', 'T-404']).status, 1, 'an unknown ticket');
+});
+
+test('the PR column shows "local" for a local PR, without the quotes a session may write, and no agent is labelled general-purpose', () => {
+  const home = project();
+  ticket(home, 'T-001', { status: 'pr-open', pr: '"local: factory/logs/T-001-pr.md"' });
+  ticket(home, 'T-002', { status: 'pr-open', pr: "'https://github.com/acme/pilot/pull/2'" });
+  const frame = monitor(home, ['top', '--once', '--width', '200']);
+  assert.equal(frame.status, 0, frame.stderr);
+  const lines = frame.stdout.split('\n');
+  assert.match(lines.find((line) => /^1 +T-001 /.test(line)), / local$/, 'a local PR reads "local"');
+  assert.match(lines.find((line) => /^2 +T-002 /.test(line)), / https:\/\/github\.com\/acme\/pilot\/pull\/2$/, 'the quotes are gone');
+
+  // A subagent whose launch is not in the log, and a launch without an agent type.
+  const state = newState();
+  const items = feed(state, [ev.init(), ev.tool(1, 'x1', 'Read', { file_path: 'src/a.js' }, 'unseen-launch')]);
+  assert.deepEqual(currentAgent(state), { key: 'unseen-launch', name: 'agent?', others: 0 });
+  items.push(...feed(state, [ev.tool(2, 'a9', 'Agent', { description: 'Look around', prompt: 'Look around.' })]));
+  assert.equal(currentAgent(state).name, 'agent?');
+  // The owning launch names the agent: a task id that a task_started event tied to a factory launch.
+  const owned = newState();
+  items.push(...feed(owned, [ev.init(), ev.agent(1, 'a1', 'coder', 'Build T-001'), ev.started(1, 'a1', 'coder'), ev.tool(2, 'c1', 'Bash', { command: 'ls' }, 'task-a1')]));
+  assert.equal(items.at(-1).agent, 'coder', 'the event of the task is the coder');
+  assert.equal(currentAgent(owned).name, 'coder');
+  assert.ok(!JSON.stringify(items).includes('general-purpose'), 'no agent is called general-purpose');
 });

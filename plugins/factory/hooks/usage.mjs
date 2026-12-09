@@ -209,13 +209,20 @@ function updateTicket(rows) {
   const overBudget = budget > 0 && total > budget && OPEN_STATUSES.has(getField(text, 'status'));
   if (overBudget) {
     text = setField(text, 'status', 'needs-human');
-    // The attention form every needs-human reason has: Question, Recommended, Other options, on one line.
+    // The attention form every needs-human reason has: Question, Recommended, Other options, on one line. The person
+    // answers with run.sh resume or run.sh split, never by editing the ticket. The suggested budget is what the
+    // ticket has plus the default of its line, as run.sh suggests it.
+    let lineBudget = 2;
+    try {
+      lineBudget = Number(JSON.parse(readFileSync(`${home}/factory/config.json`, 'utf8')).budgets_usd?.[getField(text, 'line')]) || 2;
+    } catch {}
+    const suggested = Math.ceil(Math.max(total, budget) + lineBudget);
     text = setSection(
       text,
       'Needs human',
       `Question: budget reached: cost_usd ${total.toFixed(4)} passed budget_usd ${budget} at ${new Date().toISOString()}. Should the ticket get more budget? ` +
-        'Recommended: Raise budget_usd in the ticket, then set status to ready. The next session resumes from the first unfinished step. ' +
-        'Other options: Split the remaining work into a new ticket, or close the PR and set the ticket done.',
+        `Recommended: Raise the budget: \`factory/run.sh resume ${ticket} --budget ${suggested}\`. The next session resumes from the first unfinished step. ` +
+        `Other options: Move the remaining criteria to a new ticket with \`factory/run.sh split ${ticket} --criteria <AC ids>\`, or close the PR.`,
     );
   }
   writeAtomic(file, text);

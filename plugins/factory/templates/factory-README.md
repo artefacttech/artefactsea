@@ -61,21 +61,33 @@ Start it in a terminal with `factory/run.sh watch`. The first Ctrl-C stops new w
 
 To keep it running on macOS, run `factory/run.sh watch --print-launchd`. It prints the agent and the two `launchctl` commands. It writes nothing itself.
 
-`notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `pr-ready`, `retro-pr-opened`, `retro-failed`, `host-down`, `host-up` and `budget-cap`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
+`notify_command` in `factory/config.json` runs on `needs-human`, `pr-opened`, `pr-ready`, `retro-pr-opened`, `retro-failed`, `host-down`, `host-up`, `budget-cap`, `merged` and `auto-merged`, with `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. The plugin README has a macOS and a Slack example. Keep secrets such as a webhook URL out of `factory/config.json`: it is committed.
 
-A person still merges every PR, handles `needs-human` tickets and approves seed PRs.
+A person merges what the merge policy leaves, handles `needs-human` tickets and approves seed PRs.
+
+## Merging
+
+- `factory/run.sh approve <id>` merges a local PR with one command. It rebases the branch when the base moved, runs the full test command on the merge result in a temporary worktree, merges with `--no-ff`, pushes the base when an origin exists, and marks the ticket merged. A failing test run stops it and changes nothing. A host PR merges with one click on the host.
+- The merge policy in `factory/config.json`: `"merge": {"mode": "manual", "protected_paths": [], "require_ci": true}`. With `"mode": "auto"` the watcher merges every open PR whose last gate round passed, whose CI is green or none, whose budget and gate rounds hold, and which changes no protected path. It merges local PRs like `approve`, and github and gitlab PRs with the host's own merge. The rest waits in the inbox with the reason.
+- `factory/run.sh digest [--since <ISO time>]` lists the automatic merges of the last 24 hours, each with its `git revert -m 1 <merge commit>` command.
+- No agent and no session can merge.
+
+## Sessions for you
+
+- `factory/run.sh console` opens the tmux session `factory-<project folder>`: the board, the inbox and one window per ticket that waits for you. Without tmux it prints the commands to run in separate terminals.
+- `factory/run.sh open <id>` resumes a ticket's last session in its worktree, so you can talk to the agent that did the work. Inside tmux it opens a new window.
 
 ## Watching the agents
 
 - `factory/run.sh top` redraws the open tickets every 2 seconds: the agent at work, its latest action, how long ago, the elapsed time, the gate round, the cost and the PR. `●` means the ticket's log changed in the last minute. `!` means a `running` or `qc-gate` ticket's log has been silent for over 10 minutes: follow it, or read its log. `q` quits. A number follows that ticket.
 - `factory/run.sh follow <id>` prints one line per event of `factory/logs/<id>.log`: agent launches, tool calls, agent reports, gate verdicts and the session result with its cost. It starts with the last 30 events. `--from-start` prints them all. It exits at the session's result line. `--follow` keeps watching.
-- `factory/run.sh monitor` opens the tmux session `factory-<project folder>` with `top` and one `follow` pane per running ticket. Panes open and close as tickets start and stop. Detach with Ctrl-b d. Without tmux it runs `top`. Install tmux with `brew install tmux` on macOS or `sudo apt install tmux` on Debian and Ubuntu.
+- `factory/run.sh monitor` opens the tmux session `factory-monitor-<project folder>` with `top` and one `follow` pane per running ticket. Panes open and close as tickets start and stop. Detach with Ctrl-b d. Without tmux it runs `top`. Install tmux with `brew install tmux` on macOS or `sudo apt install tmux` on Debian and Ubuntu.
 
 They only read files. They do not run inside a factory session.
 
 ## Git host
 
-`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge every PR.
+`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge, or the merge policy of the watcher does on github and gitlab.
 
 ## Status values
 
@@ -87,7 +99,7 @@ They only read files. They do not run inside a factory session.
 | `pr-open` | The PR is open (or written to `factory/logs/<id>-pr.md` in local mode) |
 | `stale` | Another PR merged after this PR opened, or the host reports a conflict. `run.sh` rebases it and reruns the gate |
 | `needs-human` | The factory stopped. The ticket's "Needs human" section says why, as one line: Question, Recommended, Other options |
-| `merged` | You merged the PR |
+| `merged` | The PR is merged, by you or by the merge policy |
 | `done` | The retro finished |
 
 ## Isolation
@@ -111,7 +123,7 @@ They only read files. They do not run inside a factory session.
 
 The default budget per ticket is feature {{BUDGET_FEATURE}} USD, small {{BUDGET_SMALL}} USD and bug {{BUDGET_BUG}} USD. Change the defaults in `factory/config.json` and a single ticket in its `budget_usd`.
 
-A ticket over its budget stops with `needs-human` and the reason "budget reached". Raise `budget_usd` and set `status: ready` to continue.
+A ticket over its budget stops with `needs-human` and the reason "budget reached". Run `factory/run.sh resume <id> --budget <usd>` to continue.
 
 ## Token use and prices
 
@@ -146,12 +158,12 @@ Check the draft for client names and project details before you open that PR. Th
 
 ## Troubleshooting
 
-- **`needs-human`.** Read the ticket's "Needs human" section and `factory/logs/<id>.log`. Fix the cause, then set `status: ready`.
+- **`needs-human`.** Run `factory/run.sh inbox`. It shows the question and the commands that answer it. `factory/run.sh resume <id> --note "<your answer>"` sends the ticket back, and `factory/run.sh split <id> --criteria AC<n>` moves criteria to a new ticket.
   - Red baseline: fix the default branch first.
   - Budget reached: raise `budget_usd`.
   - Gate failed 3 rounds: split the ticket or correct its criteria.
 - **`stale`.** Run `factory/run.sh sequential`. It rebases the ticket, reruns the gate and updates the PR.
-- **Changes after review.** Leave comments on the PR, set `status: ready` in the ticket, and run `factory/run.sh sequential`. The coder answers the comments, the gate runs again, and the same PR updates.
+- **Changes after review.** Leave comments on the PR, or run `factory/run.sh resume <id> --note "<what to change>"`, which also works in local mode. The coder answers them, the gate runs again, and the same PR updates. `factory/run.sh review <id>` shows a PR with its gate and, in local mode, the merge commands you run.
 - **`factory/run.sh pr` exits 2.** It prints the cause: a missing CLI, a missing sign-in, or no git credential for the host. Fix it, then run `factory/run.sh pr view <default branch>` until it exits 0 or 1.
 - **A permission prompt or denial in a headless run.** Open `claude` once in the project root and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's allow rules.
 - **Pulling after a retro.** A running watcher pulls on its own. Without one, `factory/usage.csv` and `factory/BOARD.md` change during runs: pull with `git pull --autostash`.

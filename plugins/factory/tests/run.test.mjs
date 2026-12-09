@@ -52,7 +52,15 @@ const reason = process.env['FAKE_REASON_' + id.replace('-', '_')];
 let text = fs.readFileSync(file, 'utf8').replace(/^status:.*$/m, 'status: ' + outcome);
 if (loops) text = text.replace(/^loop_count:.*$/m, 'loop_count: ' + loops);
 if (reason) text = text.replace(/\\n## Needs human\\n[^]*$/, () => '\\n## Needs human\\n' + reason + '\\n');
-if (outcome === 'pr-open') text = text.replace(/^pr:.*$/m, 'pr: https://github.com/acme/pilot/pull/' + Number(id.slice(2)));
+// In local mode the session commits, writes the PR description and sets pr the way a real session did: quoted.
+if (outcome === 'pr-open' && process.env.FACTORY_LOCAL === '1') {
+  const git = (...a) => require('child_process').execFileSync('git', a, { encoding: 'utf8' });
+  fs.appendFileSync(id + '.txt', id + ' change\\n');
+  git('add', id + '.txt');
+  git('commit', '-q', '-m', 'feat: ' + id);
+  fs.writeFileSync(process.env.FACTORY_HOME + '/factory/logs/' + id + '-pr.md', '## ' + id + '\\nWhat changed and why.\\n');
+  text = text.replace(/^pr:.*$/m, 'pr: "local: factory/logs/' + id + '-pr.md"');
+} else if (outcome === 'pr-open') text = text.replace(/^pr:.*$/m, 'pr: https://github.com/acme/pilot/pull/' + Number(id.slice(2)));
 fs.writeFileSync(file, text);
 log({ id, end: Date.now() });
 const cost = Number(process.env.FAKE_COST || 0.25);
@@ -380,7 +388,7 @@ test('run.sh refuses to restart a ticket at loop_count 3', () => {
   assert.equal(factory(p, ['sequential']).status, 0);
   assert.equal(calls(p).filter((c) => c.start).length, 0, 'no session starts');
   assert.equal(field(p, 'T-001', 'status'), 'needs-human');
-  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /set loop_count to 0 and status to ready/);
+  assert.match(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8'), /`factory\/run\.sh resume T-001 --reset-loops --note "<what the coder should change>"`/, 'the person answers with a command, not by editing the ticket');
 });
 
 test('parallel runs three tickets at once and starts the fourth when a slot frees', () => {
@@ -758,7 +766,7 @@ test('notify_command gets the event in its environment, never runs a value as a 
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(readFileSync(notifyLog, 'utf8').trim().split('\n').sort(), [
     `needs-human|T-002|needs-human|${reason}|`,
-    'needs-human|T-003|needs-human|Question: the QC gate failed 3 rounds (loop_count 3). Can the coder fix the open findings at all? Recommended: Read the last round under "Gate results" and "PR feedback", fix the cause or narrow the acceptance criteria, then set loop_count to 0 and status to ready to try again. Other options: Split the ticket into smaller ones, or close it.|',
+    'needs-human|T-003|needs-human|Question: the QC gate failed 3 rounds (loop_count 3). Can the coder fix the open findings at all? Recommended: Read the last round under "Gate results" and "PR feedback", then run `factory/run.sh resume T-003 --reset-loops --note "<what the coder should change>"`. Other options: Narrow the ticket: move criteria to a new ticket with `factory/run.sh split T-003 --criteria <AC ids>`, or close it.|',
     'pr-opened|T-001|pr-open||https://github.com/acme/pilot/pull/1',
   ]);
   assert.ok(!existsSync(join(p.home, 'pwned')) && !existsSync(join(p.base, 'pwned')), 'the reason never ran as a command');
@@ -949,7 +957,7 @@ test('R1: a lost session gets one automatic restart, and the second loss needs a
   assert.equal(field(p, 'T-001', 'lost_sessions'), '2');
   const reason = section(ticketText(p, 'T-001'), 'Needs human').split('\n')[0];
   assert.match(reason, ATTENTION);
-  assert.match(reason, /stopped without a result for the second time[^]*set lost_sessions to 0 and status to ready/);
+  assert.match(reason, /stopped without a result for the second time[^]*`factory\/run\.sh resume T-001`\. It resets lost_sessions\./);
   assert.equal(calls(p).filter((c) => c.start).length, 1, 'no second restart');
 });
 
@@ -1299,4 +1307,318 @@ test('R10: the watcher re-reads factory/config.json at every tick', async () => 
   w.child.kill('SIGTERM');
   const r = await w.exited;
   assert.equal(r.status, 0, r.stderr);
+});
+
+// ---------- The person's commands: inbox, resume, split, review, local merges, the init base, fast tests ----------
+
+const setTicketSection = (p, id, name, body) => {
+  const file = join(p.home, 'factory/tickets', `${id}.md`);
+  const text = readFileSync(file, 'utf8');
+  writeFileSync(file, text.replace(new RegExp(`(\\n## ${name}\\n)[^]*?(?=\\n## |$)`), (match, heading) => `${heading}${body}\n`));
+};
+// Everything git knows about the main checkout: refs, HEAD and the working tree state.
+const gitState = (p) => [run('git', ['for-each-ref', '--format=%(refname) %(objectname)'], p.home), run('git', ['rev-parse', 'HEAD'], p.home), run('git', ['status', '--porcelain', '--untracked-files=no'], p.home)].join('\n');
+const INBOX_KEYS = ['kind', 'ticket', 'title', 'status', 'line', 'question', 'recommended', 'options', 'reason', 'pr', 'cost_usd', 'budget_usd', 'loop_count', 'gate', 'actions'];
+
+test('inbox lists needs-human tickets with their parsed reason and commands, PRs to review, blocked tickets and the cap, as JSON and as text', () => {
+  const p = project({ extraConfig: { auto_retro: false, daily_budget_usd: 5 } });
+  ticket(p, 'T-001', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/1', ci: 'green' });
+  ticket(p, 'T-002', { title: 'Filter the export by date', status: 'needs-human', cost_usd: '1.87', budget_usd: '3.00', loop_count: '1' });
+  setTicketSection(p, 'T-002', 'Gate results', '### Round 1\n- reviewer: PASS\n- security: PASS\n- qa: FAIL\nFindings:\n- [qa] major src/export.js:31, AC2 has no test, add one');
+  setTicketSection(
+    p,
+    'T-002',
+    'Needs human',
+    'Question: budget reached: the session spent 1.8700 USD of the 3.00 USD left. Should the ticket get more budget? Recommended: Raise the budget: `factory/run.sh resume T-002 --budget 5`. Other options: Move AC3 to a new ticket with `factory/run.sh split T-002 --criteria AC3`, or close the PR.\n(run.sh, 2026-12-09T10:00:00Z)',
+  );
+  ticket(p, 'T-003', { status: 'needs-human' });
+  setTicketSection(p, 'T-003', 'Needs human', 'The coder could not reach the database.\nLog: connect ECONNREFUSED 127.0.0.1:55432');
+  ticket(p, 'T-004', { depends_on: '[T-001, T-003]' });
+  writeFileSync(join(p.home, 'factory/usage.csv'), `${USAGE_HEADER}\nT-009,s9,coder,claude-opus-5-5,1,2,3,4,${today()}T01:00:00Z,${today()}T01:10:00Z,c9,0,5.000000\n`);
+
+  const r = factory(p, ['inbox', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  const { items, health } = JSON.parse(r.stdout);
+  assert.deepEqual(items.map((i) => [i.kind, i.ticket]), [['cap', ''], ['needs-human', 'T-002'], ['needs-human', 'T-003'], ['review', 'T-001'], ['blocked', 'T-004']]);
+  for (const item of items) assert.deepEqual(Object.keys(item), INBOX_KEYS, `${item.kind} ${item.ticket}: the contract keys, in order`);
+
+  const t2 = items[1];
+  assert.equal(t2.title, 'Filter the export by date');
+  assert.equal(t2.question, 'budget reached: the session spent 1.8700 USD of the 3.00 USD left. Should the ticket get more budget?');
+  assert.equal(t2.recommended, 'Raise the budget: `factory/run.sh resume T-002 --budget 5`.');
+  assert.deepEqual(t2.options, ['Move AC3 to a new ticket with `factory/run.sh split T-002 --criteria AC3`.', 'Close the PR.']);
+  assert.match(t2.reason, /^Question: budget reached[^]*\n\(run\.sh, 2026-12-09T10:00:00Z\)$/, 'reason is the full text');
+  assert.deepEqual([t2.cost_usd, t2.budget_usd, t2.loop_count, t2.gate, t2.line, t2.status], [1.87, 3, 1, 'R1 PASS/PASS/FAIL/-', 'small', 'needs-human']);
+  assert.deepEqual(t2.actions, [
+    { label: 'Raise the budget to 5 USD and resume', command: 'factory/run.sh resume T-002 --budget 5' },
+    { label: 'Move AC3 to a new ticket', command: 'factory/run.sh split T-002 --criteria AC3' },
+  ]);
+
+  const t3 = items[2];
+  assert.deepEqual([t3.question, t3.recommended, t3.options], ['', '', []], 'an older free-text reason gets no made-up question');
+  assert.equal(t3.reason, 'The coder could not reach the database.\nLog: connect ECONNREFUSED 127.0.0.1:55432');
+  assert.deepEqual(t3.actions, [{ label: 'Resume with a note', command: 'factory/run.sh resume T-003 --note "<your answer>"' }]);
+
+  assert.equal(items[3].pr, 'https://github.com/acme/pilot/pull/1');
+  assert.deepEqual(items[3].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
+  assert.equal(items[4].reason, 'T-004 waits for T-001 (pr-open), T-003 (needs-human) to merge.');
+  assert.deepEqual(items[4].actions, [{ label: 'Review T-001', command: 'factory/run.sh review T-001' }]);
+  assert.match(items[0].question, /^The factory spent 5\.00 USD today \(UTC \d{4}-\d\d-\d\d\), at or over daily_budget_usd 5\.00 USD\./);
+  assert.deepEqual([items[0].cost_usd, items[0].budget_usd, items[0].gate], [5, 5, '-']);
+  assert.deepEqual([health.watcher, health.slots, health.cap_reached, health.base.ref, health.base.fallback], ['not running', 3, true, 'origin/main', false]);
+
+  const text = factory(p, ['inbox']);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^Inbox: 5 items\n/);
+  assert.match(text.stdout, /\n2\. T-002 needs you: Filter the export by date\n {3}small, needs-human, 1\.87 of 3\.00 USD, loop 1, gate R1 PASS\/PASS\/FAIL\/-\n {3}Question: budget reached/);
+  assert.match(text.stdout, /\n {3}- Raise the budget to 5 USD and resume: factory\/run\.sh resume T-002 --budget 5\n/);
+  assert.match(text.stdout, /\n {3}The coder could not reach the database\.\n {3}Log: connect ECONNREFUSED/);
+  assert.match(text.stdout, /\nHealth: watcher not running\. Spend today 5\.00 of 5\.00 USD\. Slots 0 of 3\. Host failures 0\. Base origin\/main\.$/m);
+  assert.equal(factory(p, ['inbox', '--all']).status, 2, 'an unknown option is a usage error');
+});
+
+test('resume answers a needs-human ticket: budget, gate rounds, note, resolved reason, event and board, once, and never changes git', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  ticket(p, 'T-001', { status: 'needs-human', cost_usd: '1.87', budget_usd: '1.50', loop_count: '3', lost_sessions: '2' });
+  setTicketSection(p, 'T-001', 'Needs human', 'Question: the QC gate failed 3 rounds (loop_count 3). Can the coder fix the open findings at all? Recommended: Narrow AC2. Other options: Close it.');
+  // T-002 has a PR and the base moved past its branch. T-003 has a PR on a branch that holds the base.
+  run('git', ['branch', 'factory/T-002'], p.home);
+  run('git', ['branch', 'factory/T-003'], p.home);
+  ticket(p, 'T-002', { status: 'needs-human', pr: 'https://github.com/acme/pilot/pull/2' });
+  pushFromClone(p, { 'docs/moved.md': 'the base moved\n' }, 'docs: move the base');
+  run('git', ['fetch', '-q', 'origin'], p.home);
+  run('git', ['branch', '-f', 'factory/T-003', 'origin/main'], p.home);
+  ticket(p, 'T-003', { status: 'needs-human', pr: 'https://github.com/acme/pilot/pull/3' });
+  const before = gitState(p);
+  const file = join(p.home, 'factory/tickets/T-001.md');
+
+  let r = factory(p, ['resume', 'T-001', '--note', 'go on']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /T-001 has spent 1\.87 USD of budget_usd 1\.50, so a session would stop at once\. Give it more: factory\/run\.sh resume T-001 --budget 4\./);
+  r = factory(p, ['resume', 'T-001', '--budget', '5']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /loop_count 3[^]*factory\/run\.sh resume T-001 --reset-loops --note "<what to change>"/);
+  for (const args of [['--budget', '5', '--add-budget', '1'], ['--budget', 'lots'], ['--note', ''], ['--frobnicate']]) assert.equal(factory(p, ['resume', 'T-001', ...args]).status, 2, args.join(' '));
+  assert.equal(factory(p, ['resume', 'T-001', '--budget', '5', '--reset-loops'], { FACTORY_TICKET: 'T-001' }).status, 2, 'a session cannot resume itself');
+  assert.equal(field(p, 'T-001', 'status'), 'needs-human', 'a refused resume changes nothing');
+
+  const args = ['resume', 'T-001', '--budget', '5', '--reset-loops', '--note', 'Answer the qa findings of round 3: add the missing AC2 test.'];
+  r = factory(p, args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^T-001 resumed: status needs-human -> ready, budget_usd 1\.50 -> 5\.00, loop_count 3 -> 0, lost_sessions 2 -> 0\. The next session reads your note first\./);
+  assert.deepEqual(['status', 'budget_usd', 'loop_count', 'lost_sessions'].map((key) => field(p, 'T-001', key)), ['ready', '5.00', '0', '0']);
+  const text = readFileSync(file, 'utf8');
+  assert.match(section(text, 'Work log'), /^- person (\S+): Answer the qa findings of round 3: add the missing AC2 test\.\n- run\.sh \1: resumed by a person \[[0-9a-f]{12}\]: status needs-human -> ready, budget_usd 1\.50 -> 5\.00, loop_count 3 -> 0, lost_sessions 2 -> 0\.$/);
+  assert.match(section(text, 'Needs human'), /^Resolved \S+: see the Work log\.$/);
+  assert.ok(eventsOf(p).some((e) => e.event === 'resumed' && e.ticket === 'T-001' && e.status === 'ready'));
+  assert.match(readFileSync(join(p.home, 'factory/BOARD.md'), 'utf8'), /## To Do \(\d\)\n\n[^]*\[\[T-001\]\]/);
+
+  r = factory(p, args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /already resumed that way[^]*Nothing changed\./);
+  assert.equal(readFileSync(file, 'utf8'), text, 'the same resume twice changes nothing');
+
+  assert.equal(factory(p, ['resume', 'T-002', '--note', 'The reviewer is right.']).status, 0);
+  assert.equal(field(p, 'T-002', 'status'), 'stale', 'a PR whose base moved goes to stale, so run.sh rebases it');
+  assert.equal(factory(p, ['resume', 'T-003']).status, 0);
+  assert.equal(field(p, 'T-003', 'status'), 'ready', 'a PR branch that holds the base goes to ready');
+
+  ticket(p, 'T-004', { status: 'running' });
+  r = factory(p, ['resume', 'T-004']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /T-004 is running: a session works on it now/);
+  ticket(p, 'T-005', { status: 'pr-open', pr: '"local: factory/logs/T-005-pr.md"' });
+  assert.equal(factory(p, ['resume', 'T-005']).status, 1, 'an open PR goes back only with a note that says what to change');
+  assert.equal(factory(p, ['resume', 'T-005', '--note', 'Rename the flag to --since.']).status, 0);
+  assert.equal(field(p, 'T-005', 'status'), 'ready');
+  assert.equal(gitState(p), before, 'resume only reads git');
+});
+
+test('split moves criteria into a new follow-up ticket and prints its id, once, and keeps at least one criterion', () => {
+  const p = project({ extraConfig: { budgets_usd: { feature: 5, small: 2, bug: 2.5 } } });
+  ticket(p, 'T-002', { title: 'Filter the export by date', status: 'needs-human', line: 'feature', files_expected: '[src/export.js]' });
+  setTicketSection(p, 'T-002', 'Request', 'Filter the CSV export by a date range.');
+  setTicketSection(p, 'T-002', 'Acceptance criteria', '- [ ] AC1: the export takes from and to dates\n- [x] AC2: the range keeps the time zone\n  across midnight\n- [ ] AC3: the browser shows the date picker');
+  setTicketSection(p, 'T-002', 'Knowledge used', '- [[dates]]: store UTC, show local time');
+  ticket(p, 'T-007', { status: 'done' });
+  copyFileSync(join(p.home, 'factory/tickets/T-007.md'), join(p.home, 'factory/archive/T-007.md'));
+  rmSync(join(p.home, 'factory/tickets/T-007.md'));
+  const reason = 'Question: AC3 needs a browser test runner, and the project has none. Who adds Playwright? Recommended: Add Playwright, then run `factory/run.sh resume T-008`. Other options: Drop AC3.';
+  const args = ['split', 'T-002', '--criteria', 'AC2,ac3', '--status', 'needs-human', '--reason', reason];
+
+  const r = factory(p, args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'T-008\n', 'the next id after the archive too, alone on stdout');
+  assert.match(r.stderr, /T-008 holds AC2, AC3 of T-002: line small, status needs-human, budget_usd 2\.00, depends on T-002\./);
+  const made = ticketText(p, 'T-008');
+  assert.deepEqual(
+    ['id', 'title', 'line', 'status', 'depends_on', 'files_expected', 'budget_usd', 'loop_count', 'cost_usd', 'pr'].map((key) => field(p, 'T-008', key)),
+    ['T-008', 'Filter the export by date (follow-up: AC2, AC3)', 'small', 'needs-human', '[T-002]', '[]', '2.00', '0', '0', ''],
+  );
+  assert.equal(section(made, 'Acceptance criteria'), '- [ ] AC1: the range keeps the time zone (was T-002 AC2)\n  across midnight\n- [ ] AC2: the browser shows the date picker (was T-002 AC3)');
+  assert.match(section(made, 'Request'), /^Split from T-002 \(Filter the export by date\) by a person on \S+\.\n\nThe request of T-002:\nFilter the CSV export by a date range\.$/);
+  assert.equal(section(made, 'Knowledge used'), '- [[dates]]: store UTC, show local time');
+  assert.equal(section(made, 'Needs human').split('\n')[0], reason);
+  const source = ticketText(p, 'T-002');
+  assert.equal(section(source, 'Acceptance criteria'), '- [ ] AC1: the export takes from and to dates');
+  assert.match(section(source, 'Work log'), /- run\.sh \S+: split by a person: AC2, AC3 moved to T-008\.$/);
+  assert.equal(field(p, 'T-002', 'status'), 'needs-human', 'the source keeps its status: a person resumes it');
+  assert.match(readFileSync(join(p.home, 'factory/BOARD.md'), 'utf8'), /\[\[T-008\]\]/);
+  assert.ok(eventsOf(p).some((e) => e.event === 'split' && e.ticket === 'T-002' && /AC2, AC3 moved to T-008/.test(e.detail)));
+
+  const again = factory(p, args);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, 'T-008\n');
+  assert.ok(!existsSync(join(p.home, 'factory/tickets/T-009.md')), 'the same split twice makes one ticket');
+  assert.equal(ticketText(p, 'T-002'), source);
+
+  let refused = factory(p, ['split', 'T-002', '--criteria', 'AC1']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /T-002 would keep no criterion/);
+  refused = factory(p, ['split', 'T-002', '--criteria', 'AC9']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /AC9 is not in the acceptance criteria of T-002\. It has AC1\./);
+  for (const bad of [['--criteria', 'AC1', '--status', 'needs-human'], ['--criteria', 'AC1', '--reason', 'Please look at it.'], ['--criteria', 'first'], ['--criteria', 'AC1', '--line', 'epic']]) {
+    assert.equal(factory(p, ['split', 'T-002', ...bad]).status, 2, bad.join(' '));
+  }
+  assert.equal(factory(p, ['split', 'T-002', '--criteria', 'AC1'], { FACTORY_TICKET: 'T-002' }).status, 2, 'a session cannot split its own ticket');
+});
+
+test('review shows a local PR with its description, gate, diffstat and the commands a person runs; a host PR shows its URL and the gate', () => {
+  const p = project();
+  ticket(p, 'T-001', { title: 'Add the date filter' });
+  assert.equal(factory(p, ['sequential', '--local']).status, 0);
+  assert.equal(readFileSync(join(p.home, 'factory/tickets/T-001.md'), 'utf8').match(/^pr:.*$/m)[0], 'pr: "local: factory/logs/T-001-pr.md"', 'the session wrote the value quoted');
+  setTicketSection(
+    p,
+    'T-001',
+    'Gate results',
+    '### Round 1\n- reviewer: PASS\n- security: PASS\n- qa: FAIL\nFindings:\n- [qa] major src/a.js:3, AC2 has no test, add one\n\n### Round 2\n- reviewer: PASS\n- security: PASS\n- qa: PASS\n- po: ACCEPT\nFindings: none',
+  );
+  const tree = join(p.base, 'factory-worktrees/pilot/T-001');
+  const before = gitState(p);
+  const r = factory(p, ['review', 'T-001']);
+  assert.equal(r.status, 0, r.stderr);
+  const out = r.stdout;
+  assert.match(out, /^T-001: Add the date filter\nstatus pr-open, line small, 0\.00 of 1\.00 USD, loop_count 0\n/);
+  assert.match(out, /PR description \(factory\/logs\/T-001-pr\.md\):\n## T-001\nWhat changed and why\.\n/);
+  assert.match(out, /Gate:\n {2}Round 1: reviewer PASS, security PASS, qa FAIL, po -\n {4}findings:\n {4}- \[qa\] major src\/a\.js:3, AC2 has no test, add one\n {2}Round 2: reviewer PASS, security PASS, qa PASS, po ACCEPT\n {4}open findings: none\n/);
+  assert.match(out, /Changes against origin\/main:\n {2}T-001\.txt \| 1 \+\n {2}1 file changed, 1 insertion\(\+\)\n/);
+  for (const line of [`  git -C ${p.home} diff origin/main...factory/T-001`, `  cd ${tree}`, 'Merge it with one command:', '  factory/run.sh approve T-001', 'Or merge it by hand:', `  git -C ${p.home} switch main`, `  git -C ${p.home} merge --no-ff factory/T-001`, `  git -C ${p.home} push origin main`, '  factory/run.sh resume T-001 --note "<what to change>"']) {
+    assert.ok(out.split('\n').includes(line), line);
+  }
+  assert.equal(gitState(p), before, 'review merges nothing');
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.match(readFileSync(join(p.home, 'factory/BOARD.md'), 'utf8'), /\| local: factory\/logs\/T-001-pr\.md \|/, 'the board shows the PR without quotes');
+  assert.match(factory(p, ['status']).stdout, /T-001 +small +pr-open .* local: factory\/logs\/T-001-pr\.md$/m);
+
+  ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2', ci: 'green' });
+  const host = factory(p, ['review', 'T-002']);
+  assert.equal(host.status, 0, host.stderr);
+  assert.match(host.stdout, /, CI green\n\nPR: https:\/\/github\.com\/acme\/pilot\/pull\/2\n\nGate:\n {2}no gate round recorded\.\n\nReview and merge it on the git host: one click\./);
+  ticket(p, 'T-003');
+  const none = factory(p, ['review', 'T-003']);
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /T-003 has no PR yet: its status is ready\./);
+  assert.equal(factory(p, ['review']).status, 2);
+});
+
+test('a local PR a person merged marks the ticket merged, releases its dependent and makes the other local PR stale, with an origin and without one', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  ticket(p, 'T-001');
+  ticket(p, 'T-003');
+  assert.equal(factory(p, ['sequential', '--local']).status, 0);
+  ticket(p, 'T-002', { depends_on: '[T-001]' });
+  assert.equal(factory(p, ['status']).status, 0);
+  assert.deepEqual(['T-001', 'T-003'].map((id) => field(p, id, 'status')), ['pr-open', 'pr-open'], 'an unmerged local PR stays open');
+  // The person merges the way review prints it, and pushes.
+  run('git', ['merge', '--no-ff', '-q', '-m', 'Merge factory/T-001', 'factory/T-001'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  const r = factory(p, ['sequential', '--local']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.ok(eventsOf(p).some((e) => e.event === 'merged' && e.ticket === 'T-001' && e.detail === 'factory/T-001 is in origin/main'));
+  assert.match(ticketText(p, 'T-003'), /stale after T-001 merged/);
+  assert.match(ticketText(p, 'T-003'), /rebased onto origin\/main\./, 'the stale local ticket was rebased');
+  assert.deepEqual(calls(p).filter((c) => c.start).map((c) => c.id).slice(2).sort(), ['T-002', 'T-003'], 'the dependent and the stale ticket ran');
+
+  const q = project({ extraConfig: { auto_retro: false } });
+  run('git', ['remote', 'remove', 'origin'], q.home);
+  ticket(q, 'T-001');
+  assert.equal(factory(q, ['sequential', '--local']).status, 0);
+  assert.equal(calls(q)[0].base, 'main', 'without an origin the local branch is the base');
+  ticket(q, 'T-002', { depends_on: '[T-001]' });
+  run('git', ['merge', '--no-ff', '-q', '-m', 'Merge factory/T-001', 'factory/T-001'], q.home);
+  const inbox = JSON.parse(factory(q, ['inbox', '--json']).stdout);
+  assert.equal(field(q, 'T-001', 'status'), 'merged');
+  assert.deepEqual(inbox.items, [], 'nothing waits: T-002 may start');
+});
+
+test('while the default branch has no factory/run.sh, tickets start from the local factory/init branch, and status shows it', () => {
+  const p = project({ extraConfig: { auto_retro: false } });
+  run('git', ['branch', 'factory/init'], p.home);
+  // The default branch on the host has no factory files yet: the init PR is not merged.
+  const clone = join(p.base, 'host-clone');
+  run('git', ['clone', '-q', join(p.base, 'origin.git'), clone], p.base);
+  run('git', ['-c', 'user.email=h@example.com', '-c', 'user.name=h', 'rm', '-q', '-r', 'factory'], clone);
+  run('git', ['-c', 'user.email=h@example.com', '-c', 'user.name=h', 'commit', '-q', '-m', 'chore: main before the init'], clone);
+  run('git', ['push', '-q', 'origin', 'main'], clone);
+  ticket(p, 'T-001');
+  const r = factory(p, ['sequential']);
+  assert.equal(r.status, 0, r.stderr);
+  const first = calls(p).find((c) => c.id === 'T-001' && c.start);
+  assert.equal(first.base, 'factory/init');
+  assert.ok(existsSync(join(first.cwd, 'factory/run.sh')), 'the worktree holds the factory files');
+  assert.equal(r.stdout.match(/origin\/main has no factory\/run\.sh yet: tickets start from the local branch factory\/init until the init is merged/g)?.length, 1, 'logged once');
+  assert.match(factory(p, ['status']).stdout, /\n {2}base: +factory\/init \(fallback: origin\/main has no factory\/run\.sh until the init is merged\)\n/);
+  assert.equal(JSON.parse(factory(p, ['inbox', '--json']).stdout).health.base.fallback, true);
+
+  ticket(p, 'T-002');
+  assert.equal(factory(p, ['sequential'], { FACTORY_BASE_BRANCH: 'main' }).status, 0);
+  assert.equal(calls(p).find((c) => c.id === 'T-002' && c.start).base, 'origin/main', 'FACTORY_BASE_BRANCH turns the fallback off');
+
+  run('git', ['push', '-q', '-f', 'origin', 'factory/init:main'], p.home);
+  ticket(p, 'T-003');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.equal(calls(p).find((c) => c.id === 'T-003' && c.start).base, 'origin/main', 'after the init merged, tickets start from the default branch');
+  assert.match(factory(p, ['status']).stdout, /\n {2}base: +origin\/main\n/);
+});
+
+test('session rules allow the fast, targeted and typecheck commands of config.json, and deny resume and split', () => {
+  const commands = {
+    install: '',
+    test: 'true',
+    test_fast: 'npm run test:pure -w backend',
+    test_targeted: ['npm run test:pure -w backend -- *', 'Bash(npm run test:unit -w frontend -- *)'],
+    typecheck: ['npm run typecheck -w backend', 'npm run typecheck -w frontend'],
+    lint: '',
+    build: '',
+  };
+  const p = project({ extraConfig: { commands } });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const { allow, deny } = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-001.settings.json'), 'utf8')).permissions;
+  for (const rule of [
+    'Bash(npm run test:pure -w backend)',
+    'Bash(npm run test:pure -w backend *)',
+    'Bash(npm run test:pure -w backend -- *)',
+    'Bash(npm run test:unit -w frontend -- *)',
+    'Bash(npm run typecheck -w backend)',
+    'Bash(npm run typecheck -w frontend *)',
+  ]) {
+    assert.ok(allow.includes(rule), rule);
+  }
+  for (const rule of ['Bash(factory/run.sh resume *)', 'Bash(factory/run.sh split *)', `Bash(${p.home}/factory/run.sh resume *)`]) assert.ok(deny.includes(rule), rule);
+});
+
+test('the needs-human reasons run.sh writes and the ticket skill asks for name the commands a person runs, never a hand edit', () => {
+  const source = readFileSync(join(plugin, 'templates/run.sh'), 'utf8');
+  assert.doesNotMatch(source, /set (status|loop_count|lost_sessions) to|Raise budget_usd in the ticket/, 'no reason asks a person to edit the ticket');
+  const usageHook = readFileSync(join(plugin, 'hooks/usage.mjs'), 'utf8');
+  assert.match(usageHook, /factory\/run\.sh resume \$\{ticket\} --budget \$\{suggested\}/);
+  const skill = readFileSync(join(plugin, 'skills/ticket/SKILL.md'), 'utf8');
+  for (const text of ['factory/run.sh resume <id> --budget <usd>', 'factory/run.sh resume <id> --reset-loops --note', 'factory/run.sh split <id> --criteria AC<n>', '- person <time>: <note>', 'acted on the person note of <note time>', 'commands.test_fast']) {
+    assert.ok(skill.includes(text), text);
+  }
+  assert.doesNotMatch(skill, /set status to ready|set loop_count to 0/);
 });

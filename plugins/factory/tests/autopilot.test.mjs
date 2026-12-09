@@ -1,0 +1,415 @@
+import { test as nodeTest } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  NOTIFY,
+  branch,
+  claudeCalls,
+  eventsOf,
+  factory,
+  field,
+  gate,
+  hostCalls,
+  hostPr,
+  localPr,
+  moveBase,
+  notified,
+  originLog,
+  plugin,
+  project,
+  run,
+  setSection,
+  ticket,
+  ticketText,
+  tmuxCalls,
+  worktreeList,
+} from './fixtures/factory-project.mjs';
+
+// The autopilot of 1.4: run.sh approve, the merge policy of run.sh watch, run.sh digest, run.sh open, run.sh console,
+// and the wiring between the doctor and the runner. Fake claude, tmux and host CLIs. No network.
+const test = (name, fn) => nodeTest(name, { timeout: 180000 }, fn);
+const AUTO = (extra = {}) => ({ merge: { mode: 'auto', protected_paths: ['db/migrations/**', '**/auth/**', 'src/limits', '**/payments/**'], require_ci: true, ...extra }, notify_command: NOTIFY });
+const sha40 = /^[0-9a-f]{40}$/;
+
+// ---------- approve ----------
+
+test('approve rebases the ticket branch onto the moved base, tests the merge result, merges with --no-ff, pushes, and marks the ticket merged', () => {
+  // The test command proves it runs on the merge result: the ticket's file and the base's new file are both there.
+  const p = project({ testCommand: 'test -f feature.txt && test -f moved.txt', config: { notify_command: NOTIFY } });
+  localPr(p, 'T-001', { 'feature.txt': 'the feature\n' }, { fields: { title: 'Add the feature' } });
+  localPr(p, 'T-002', { 'other.txt': 'another change\n' });
+  ticket(p, 'T-003', { depends_on: '[T-001]' });
+  const moved = moveBase(p, 'moved.txt', 'the base moved\n');
+  const before = run('git', ['rev-parse', 'HEAD'], join(p.worktrees, 'T-001'));
+
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const merge = originLog(p, '%H');
+  assert.match(merge, sha40);
+  assert.equal(originLog(p, '%s'), "Merge branch 'factory/T-001' into 'main'");
+  assert.equal(originLog(p, '%P').split(' ').length, 2, 'a merge commit with two parents: --no-ff');
+  assert.equal(originLog(p, '%P').split(' ')[0], moved, 'the first parent is the moved base');
+  const head = run('git', ['rev-parse', 'factory/T-001'], p.home);
+  assert.notEqual(head, before, 'the branch was rebased');
+  assert.equal(spawnOk('git', ['merge-base', '--is-ancestor', moved, 'factory/T-001'], p.home), true, 'the rebased branch holds the moved base');
+  assert.match(r.stdout, new RegExp(`T-001 is merged into main as ${merge.slice(0, 7)} and pushed to origin/main`));
+  assert.match(r.stdout, new RegExp(`Revert it with: git revert -m 1 ${merge}`));
+
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.match(ticketText(p, 'T-001'), /rebased onto origin\/main for the merge\./);
+  assert.match(ticketText(p, 'T-001'), new RegExp(`merged by a person with factory/run.sh approve into main as ${merge.slice(0, 7)}\\. Revert: \`git revert -m 1 ${merge}\``));
+  assert.equal(field(p, 'T-002', 'status'), 'stale', 'the other open PR lacks the new base');
+  assert.equal(field(p, 'T-003', 'status'), 'ready', 'the dependent starts at the next tick');
+  const merged = eventsOf(p).find((e) => e.event === 'merged' && e.ticket === 'T-001');
+  assert.equal(merged.detail, `merge ${merge} into main by a person. Revert: git revert -m 1 ${merge}`);
+  assert.ok(notified(p).some((line) => line.startsWith(`merged|T-001|merged into main as ${merge.slice(0, 7)}`)), notified(p).join('\n'));
+  assert.doesNotMatch(worktreeList(p), /merge-T-001|rebase-T-001/, 'the temporary worktree is gone');
+  assert.equal(run('git', ['rev-parse', 'HEAD'], p.home), merge, 'the checkout sync fast-forwarded the main checkout');
+  // The dependent's merge check sees T-001 merged.
+  const inbox = JSON.parse(factory(p, ['inbox', '--json']).stdout);
+  assert.ok(!inbox.items.some((i) => i.kind === 'blocked' && i.ticket === 'T-003'));
+});
+
+const spawnOk = (cmd, args, cwd) => {
+  try {
+    run(cmd, args, cwd);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('approve stops when the test command fails on the merge result: the base, the branch and the ticket stay as they were', () => {
+  const p = project({ testCommand: 'echo "1 failing: the export keeps the time zone" && exit 1' });
+  localPr(p, 'T-001', { 'feature.txt': 'x\n' });
+  const base = originLog(p, '%H');
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /T-001 is not merged: the test command `echo "1 failing: the export keeps the time zone" && exit 1` failed on the merge result:\n1 failing: the export keeps the time zone/);
+  assert.match(r.stderr, /factory\/run\.sh resume T-001 --note "<what to fix>"/);
+  assert.equal(originLog(p, '%H'), base, 'nothing was pushed');
+  assert.equal(run('git', ['rev-parse', 'main'], p.home), base, 'the local base did not move');
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.ok(eventsOf(p).some((e) => e.event === 'merge-stopped' && e.ticket === 'T-001' && /^approve: the test command/.test(e.detail)));
+  assert.doesNotMatch(worktreeList(p), /merge-T-001/);
+});
+
+test('approve on a rebase conflict sends the ticket back stale, and without an origin it moves the local base branch', () => {
+  const p = project({ testCommand: 'true' });
+  localPr(p, 'T-001', { 'shared.txt': 'from the ticket\n' });
+  moveBase(p, 'shared.txt', 'from the base\n');
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /the rebase of factory\/T-001 onto origin\/main stopped on conflicts in shared\.txt/);
+  assert.match(r.stderr, /T-001 is stale now: the next session rebases it onto main and resolves the conflicts/);
+  assert.equal(field(p, 'T-001', 'status'), 'stale');
+  assert.equal(run('git', ['status', '--porcelain'], join(p.worktrees, 'T-001')), '', 'the rebase was aborted');
+
+  const q = project({ testCommand: 'test -f feature.txt', origin: false });
+  localPr(q, 'T-001', { 'feature.txt': 'x\n' }, { worktree: false });
+  const ok = factory(q, ['approve', 'T-001']);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(run('git', ['log', '-1', '--format=%s', 'main'], q.home), "Merge branch 'factory/T-001' into 'main'");
+  assert.equal(run('git', ['status', '--porcelain', '--untracked-files=no'], q.home), '', 'the checkout follows the fast-forward');
+  assert.ok(existsSync(join(q.home, 'feature.txt')));
+  assert.doesNotMatch(ok.stdout, /pushed/);
+  assert.equal(field(q, 'T-001', 'status'), 'merged');
+});
+
+test('approve is refused inside a factory session, for a host PR, for a ticket without a PR, and the session rules deny it', () => {
+  const p = project();
+  localPr(p, 'T-001', { 'feature.txt': 'x\n' });
+  const inSession = factory(p, ['approve', 'T-001'], { FACTORY_TICKET: 'T-009' });
+  assert.equal(inSession.status, 2);
+  assert.match(inSession.stderr, /approve is for a person\. It does not run inside a factory session\./);
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+
+  ticket(p, 'T-002', { status: 'pr-open', pr: 'https://github.com/acme/pilot/pull/2' });
+  const host = factory(p, ['approve', 'T-002']);
+  assert.equal(host.status, 1);
+  assert.match(host.stdout, /Merge it there: one click\. The watcher sees the merge at its next tick/);
+  assert.deepEqual(hostCalls(p), [], 'approve never calls the host');
+  ticket(p, 'T-003');
+  assert.match(factory(p, ['approve', 'T-003']).stderr, /T-003 has no PR yet/);
+  assert.equal(factory(p, ['approve']).status, 2);
+
+  // A ticket session gets deny rules for approve, open and console, and no project rule that allows the person's commands.
+  const settings = JSON.parse(readFileSync(join(plugin, 'templates/settings.json'), 'utf8'));
+  settings.permissions.allow = settings.permissions.allow.map((rule) => rule.replace(/\{\{[A-Z_]+\}\}/g, 'true'));
+  settings.permissions.deny = settings.permissions.deny.map((rule) => rule.replace(/\{\{[A-Z_]+\}\}/g, 'main'));
+  mkdirSync(join(p.home, '.claude'), { recursive: true });
+  writeFileSync(join(p.home, '.claude/settings.json'), JSON.stringify(settings));
+  run('git', ['add', '.claude/settings.json'], p.home);
+  run('git', ['commit', '-q', '-m', 'settings'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  ticket(p, 'T-004');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const session = JSON.parse(readFileSync(join(p.home, 'factory/logs/T-004.settings.json'), 'utf8')).permissions;
+  for (const rule of [`Bash(${p.home}/factory/run.sh approve *)`, 'Bash(factory/run.sh approve *)', 'Bash(factory/run.sh approve)', 'Bash(factory/run.sh open *)', 'Bash(factory/run.sh console)']) {
+    assert.ok(session.deny.includes(rule), rule);
+  }
+  for (const rule of session.allow) assert.doesNotMatch(rule, /run\.sh (inbox|review|status|digest|doctor|approve)|doctor\.mjs/, rule);
+});
+
+// ---------- the merge policy ----------
+
+test('the merge policy merges a clean local ticket in watch with the routine of approve, and digest lists it with its revert command', () => {
+  const p = project({ testCommand: 'test -f feature.txt', config: AUTO() });
+  localPr(p, 'T-001', { 'src/export.js': 'export const csv = 1;\n', 'feature.txt': 'x\n' }, { fields: { title: 'Add the CSV export' } });
+  const r = factory(p, ['watch', '--once', '--local']);
+  assert.equal(r.status, 0, r.stderr);
+  const merge = originLog(p, '%H');
+  assert.equal(originLog(p, '%s'), "Merge branch 'factory/T-001' into 'main'");
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.match(ticketText(p, 'T-001'), /merged by the merge policy into main/);
+  const auto = eventsOf(p).filter((e) => e.event === 'auto-merged');
+  assert.equal(auto.length, 1);
+  assert.equal(auto[0].detail, `merge ${merge} into main. Revert: git revert -m 1 ${merge}`);
+  assert.ok(notified(p).some((line) => line.startsWith('auto-merged|T-001|')), notified(p).join('\n'));
+  assert.match(r.stdout, /T-001 is merged into main as [0-9a-f]{7} by the merge policy/);
+
+  const d = factory(p, ['digest']);
+  assert.equal(d.status, 0, d.stderr);
+  assert.match(d.stdout, /^Automatic merges since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ: 1\n\nT-001 Add the CSV export\n {2}merged \S+ into main as [0-9a-f]{7}, 0\.50 USD\n/);
+  assert.ok(d.stdout.split('\n').includes(`  revert: git revert -m 1 ${merge}`), d.stdout);
+  assert.match(factory(p, ['digest', '--since', '2999-01-01T00:00:00Z']).stdout, /^No automatic merges since 2999-01-01T00:00:00Z\.$/m);
+  assert.equal(factory(p, ['digest', '--since', 'yesterday']).status, 2);
+});
+
+test('the merge policy holds a protected path, a failed gate round, an over-budget ticket and a manual mode, says why once, and the inbox shows it', () => {
+  const p = project({ testCommand: 'true', config: AUTO() });
+  localPr(p, 'T-001', { 'db/migrations/001_add_limits.sql': 'create table limits ();\n' });
+  localPr(p, 'T-002', { 'src/auth/session.js': 'export {};\n' });
+  localPr(p, 'T-003', { 'src/limits/index.js': 'export {};\n' });
+  localPr(p, 'T-004', { 'src/payments/stripe.js': 'export {};\n' });
+  localPr(p, 'T-005', { 'src/export.js': 'x\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] });
+  localPr(p, 'T-006', { 'src/report.js': 'x\n' }, { fields: { cost_usd: '2.40', budget_usd: '2.00' } });
+  localPr(p, 'T-007', { 'src/oauth/readme.md': 'not the auth folder\n' }, { fields: { loop_count: '3' } });
+  const before = originLog(p, '%H');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(originLog(p, '%H'), before, 'nothing was merged');
+  const held = Object.fromEntries(eventsOf(p).filter((e) => e.event === 'merge-held').map((e) => [e.ticket, e.detail]));
+  assert.deepEqual(held, {
+    'T-001': 'it changes the protected path db/migrations/**: db/migrations/001_add_limits.sql',
+    'T-002': 'it changes the protected path **/auth/**: src/auth/session.js',
+    'T-003': 'it changes the protected path src/limits: src/limits/index.js',
+    'T-004': 'it changes the protected path **/payments/**: src/payments/stripe.js',
+    'T-005': 'the last gate round reads R1 PASS/PASS/FAIL/-, not PASS/PASS/PASS/ACCEPT',
+    'T-006': 'the cost 2.40 USD is over budget_usd 2.00',
+    'T-007': 'loop_count 3 reached the limit of 3 gate rounds',
+  });
+  assert.equal(eventsOf(p).filter((e) => e.event === 'merge-held').length, 7, 'each reason is written once, not every tick');
+  const inbox = JSON.parse(factory(p, ['inbox', '--json']).stdout).items;
+  const t1 = inbox.find((i) => i.ticket === 'T-001');
+  assert.equal(t1.kind, 'review');
+  assert.match(t1.reason, /Not merged automatically: it changes the protected path db\/migrations\/\*\*: db\/migrations\/001_add_limits\.sql\.$/);
+  assert.deepEqual(t1.actions.map((a) => a.command), ['factory/run.sh review T-001', 'factory/run.sh approve T-001']);
+  assert.match(factory(p, ['review', 'T-005']).stdout, /^Not merged automatically: the last gate round reads R1 PASS\/PASS\/FAIL\/-/m);
+
+  // manual mode, the default: the watcher merges nothing and holds nothing.
+  const q = project({ testCommand: 'true' });
+  localPr(q, 'T-001', { 'src/export.js': 'x\n' });
+  assert.equal(factory(q, ['watch', '--once', '--local']).status, 0);
+  assert.equal(field(q, 'T-001', 'status'), 'pr-open');
+  assert.ok(!eventsOf(q).some((e) => /merge/.test(e.event)));
+});
+
+test('the merge policy merges a green github PR with the host merge, holds red and pending CI, and a failed merge is not retried', () => {
+  const failed = { name: 'unit', outcome: 'fail', url: 'https://ci.example/3/unit' };
+  const p = project({ config: AUTO() });
+  hostPr(p, 'T-003', { 'src/a.js': 'a\n' }, { checks: [failed] });
+  // The failed check is known already, so no feedback round sends the PR back: the policy sees ci red.
+  const fp = createHash('sha256').update(`check ${failed.name} ${failed.url}`).digest('hex').slice(0, 12);
+  ticket(p, 'T-003', { status: 'pr-open', pr: p.pr(3), cost_usd: '0.50', feedback_fp: `[${fp}]` });
+  gate(p, 'T-003', 1, 'PASS', 'PASS', 'PASS', 'ACCEPT');
+  hostPr(p, 'T-007', { 'src/b.js': 'b\n' }, { checks: [{ name: 'unit', outcome: 'pending', url: 'https://ci.example/7/unit' }] });
+  hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  const r = factory(p, ['watch', '--once']);
+  assert.equal(r.status, 0, r.stderr);
+  const merges = hostCalls(p).filter((c) => c.args[1] === 'merge');
+  assert.deepEqual(merges.map((c) => c.args), [['pr', 'merge', '8', '--repo=github.com/acme/pilot', '--merge']]);
+  assert.equal(merges[0].env.GH_PROMPT_DISABLED, '1');
+  assert.equal(field(p, 'T-008', 'status'), 'merged', 'the merge check saw the host merge');
+  assert.ok(eventsOf(p).some((e) => e.event === 'auto-merged' && e.ticket === 'T-008' && /^merge \S+ into main on the host, https:\/\/github\.com\/acme\/pilot\/pull\/8\. Revert: /.test(e.detail)));
+  assert.ok(notified(p).some((line) => line.startsWith('auto-merged|T-008|')));
+  const held = Object.fromEntries(eventsOf(p).filter((e) => e.event === 'merge-held').map((e) => [e.ticket, e.detail]));
+  assert.equal(held['T-003'], 'CI is red');
+  assert.equal(held['T-007'], 'CI is pending, and require_ci needs green or none');
+
+  // The host refuses: the ticket waits with the reason, and the same head is not tried again.
+  const q = project({ config: AUTO() });
+  hostPr(q, 'T-008', { 'src/c.js': 'c\n' });
+  writeFileSync(q.state, JSON.stringify({ ...JSON.parse(readFileSync(q.state, 'utf8')), refuse_merge: 'the base branch requires 1 approving review' }));
+  assert.equal(factory(q, ['watch', '--once']).status, 0);
+  assert.equal(factory(q, ['watch', '--once']).status, 0);
+  assert.equal(hostCalls(q).filter((c) => c.args[1] === 'merge').length, 1, 'no second try on the same head');
+  assert.equal(field(q, 'T-008', 'status'), 'pr-open');
+  assert.match(JSON.parse(factory(q, ['inbox', '--json']).stdout).items[0].reason, /Not merged automatically: the host refused the merge: .*requires 1 approving review\.$/);
+});
+
+test('the merge policy merges a gitlab MR with glab, and on any other host the PR falls back to the review queue', () => {
+  const p = project({ host: 'gitlab', config: AUTO() });
+  hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.deepEqual(hostCalls(p).filter((c) => c.args[1] === 'merge').map((c) => c.args), [['mr', 'merge', '8', '--repo=group/sub/pilot', '--yes']]);
+  assert.equal(field(p, 'T-008', 'status'), 'merged');
+
+  const q = project({ host: 'azure', config: AUTO() });
+  hostPr(q, 'T-008', { 'src/c.js': 'c\n' });
+  const r = factory(q, ['watch', '--once']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(field(q, 'T-008', 'status'), 'pr-open');
+  assert.ok(!hostCalls(q).some((c) => c.args.includes('merge') || c.args.includes('update')), 'no host merge on azure');
+  const item = JSON.parse(factory(q, ['inbox', '--json']).stdout).items[0];
+  assert.equal(item.kind, 'review');
+  assert.match(item.reason, /Not merged automatically: the merge policy merges on github and gitlab only, so merge it on azure: one click\.$/);
+});
+
+// ---------- open and console ----------
+
+function savedSession(p, id, sid) {
+  mkdirSync(join(p.home, 'factory/logs'), { recursive: true });
+  writeFileSync(join(p.home, 'factory/logs', `${id}.settings.json`), '{"permissions":{"allow":[],"deny":[]}}\n');
+  const line = { time: '2026-12-09T08:00:00Z', event: 'session-start', ticket: id, status: 'ready', cost_usd: null, detail: `pid 4242, session ${sid}, at most 2.00 USD` };
+  writeFileSync(join(p.home, 'factory/logs/events.jsonl'), `${JSON.stringify(line)}\n`, { flag: 'a' });
+}
+
+test('open resumes the ticket session in its worktree with its settings, writes a Work log line, and inside tmux opens a window', () => {
+  const p = project();
+  const sid = '0b7f6a52-1c2d-4e5f-8a9b-0c1d2e3f4a5b';
+  branch(p, 'T-002', { 'src/a.js': 'a\n' });
+  ticket(p, 'T-002', { status: 'needs-human', worktree: join(p.worktrees, 'T-002') });
+  savedSession(p, 'T-002', sid);
+  const r = factory(p, ['open', 'T-002'], { FACTORY_PLUGIN_DIR: '/opt/factory-plugin' });
+  assert.equal(r.status, 0, r.stderr);
+  const [call] = claudeCalls(p);
+  assert.deepEqual(call.args, ['--resume', sid, '--settings', join(p.home, 'factory/logs/T-002.settings.json'), '--setting-sources', 'project,local', '--plugin-dir', '/opt/factory-plugin']);
+  assert.equal(call.cwd, join(p.worktrees, 'T-002'));
+  assert.deepEqual([call.env.FACTORY_TICKET, call.env.FACTORY_HOME, call.env.FACTORY_SESSION_ID, call.env.FACTORY_WORKTREE], ['T-002', p.home, sid, join(p.worktrees, 'T-002')]);
+  assert.match(ticketText(p, 'T-002'), new RegExp(`- run\\.sh \\S+: a person opened session ${sid} with factory/run\\.sh open\\.`));
+  assert.ok(eventsOf(p).some((e) => e.event === 'session-opened' && e.ticket === 'T-002'));
+
+  const inTmux = factory(p, ['open', 'T-002'], { TMUX: '/tmp/tmux-501/default,1,0' });
+  assert.equal(inTmux.status, 0, inTmux.stderr);
+  assert.equal(claudeCalls(p).length, 1, 'inside tmux claude starts in the new window, not here');
+  const [window] = tmuxCalls(p);
+  assert.deepEqual(window.slice(0, 5), ['new-window', '-n', 'T-002', '-c', join(p.worktrees, 'T-002')]);
+  assert.match(window[5], new RegExp(`^exec env FACTORY_TICKET='T-002' .*'--resume' '${sid}' '--settings' '${join(p.home, 'factory/logs/T-002.settings.json').replaceAll('/', '\\/')}' '--setting-sources' 'project,local'$`));
+  assert.match(inTmux.stdout, /T-002: session \S+ opened in the tmux window T-002\./);
+});
+
+test('open is refused while the ticket session runs, in a factory session, and without a saved session', () => {
+  const p = project();
+  branch(p, 'T-001', { 'src/a.js': 'a\n' });
+  ticket(p, 'T-001', { status: 'running', worktree: join(p.worktrees, 'T-001') });
+  savedSession(p, 'T-001', '11111111-2222-4333-8444-555555555555');
+  const running = factory(p, ['open', 'T-001']);
+  assert.equal(running.status, 1);
+  assert.match(running.stderr, /a session works on T-001 now: its status is running\. Watch it with factory\/run\.sh follow T-001/);
+  // A live session record refuses it too, whatever the status says.
+  ticket(p, 'T-001', { status: 'needs-human', worktree: join(p.worktrees, 'T-001') });
+  mkdirSync(join(p.home, 'factory/.sessions'), { recursive: true });
+  const start = run('ps', ['-o', 'lstart=', '-p', String(process.pid)], p.home, { ...process.env, LC_ALL: 'C' }).replace(/\s+/g, ' ');
+  writeFileSync(join(p.home, 'factory/.sessions/T-001.json'), JSON.stringify({ id: 'T-001', kind: 'ticket', ticket: 'T-001', pid: process.pid, start }));
+  const live = factory(p, ['open', 'T-001']);
+  assert.equal(live.status, 1);
+  assert.match(live.stderr, new RegExp(`a session works on T-001 now \\(pid ${process.pid}\\)`));
+  assert.equal(factory(p, ['open', 'T-001'], { FACTORY_TICKET: 'T-004' }).status, 2);
+  ticket(p, 'T-005', { status: 'needs-human' });
+  assert.match(factory(p, ['open', 'T-005']).stderr, /T-005 has no saved session/);
+  assert.deepEqual(claudeCalls(p), [], 'claude never started');
+  assert.doesNotMatch(ticketText(p, 'T-001'), /opened session/);
+});
+
+test('console builds the tmux session with the board, the inbox and a window per waiting ticket, and attaches; again it only adds new tickets', () => {
+  const p = project();
+  ticket(p, 'T-002', { status: 'needs-human' });
+  ticket(p, 'T-005', { status: 'needs-human' });
+  ticket(p, 'T-006', { status: 'ready' });
+  const r = factory(p, ['console']);
+  assert.equal(r.status, 0, r.stderr);
+  const calls = tmuxCalls(p);
+  const runSh = join(p.home, 'factory/run.sh');
+  assert.deepEqual(calls[0], ['has-session', '-t', '=factory-pilot']);
+  assert.deepEqual(calls[1], ['new-session', '-d', '-s', 'factory-pilot', '-n', 'board', '-c', p.home, `'${runSh}' top`]);
+  assert.deepEqual(calls[2], ['new-window', '-d', '-t', '=factory-pilot:', '-n', 'inbox', '-c', p.home, "'claude' '/factory:inbox'"]);
+  assert.deepEqual(calls[3].slice(0, 8), ['new-window', '-d', '-t', '=factory-pilot:', '-n', 'T-002', '-c', p.home]);
+  assert.match(calls[3][8], new RegExp(`^'${runSh.replaceAll('/', '\\/')}' open T-002 --here \\|\\| `));
+  assert.equal(calls[4][5], 'T-005');
+  assert.deepEqual(calls.at(-1), ['attach-session', '-t', '=factory-pilot']);
+  assert.equal(calls.length, 6);
+  assert.match(r.stdout, /factory-pilot: board, inbox, T-002, T-005\. Detach with Ctrl-b d/);
+
+  ticket(p, 'T-006', { status: 'needs-human' });
+  const again = factory(p, ['console'], { TMUX: '/tmp/tmux-501/default,1,0' });
+  assert.equal(again.status, 0, again.stderr);
+  const more = tmuxCalls(p).slice(6);
+  assert.deepEqual(more.map((c) => c[0]), ['has-session', 'list-windows', 'new-window', 'switch-client']);
+  assert.equal(more[2][5], 'T-006', 'only the new waiting ticket gets a window');
+});
+
+test('console without tmux prints the three commands and how to install tmux; it refuses inside a session', () => {
+  const p = project();
+  ticket(p, 'T-002', { status: 'needs-human' });
+  const r = factory(p, ['console'], { FACTORY_TMUX: join(p.base, 'no-tmux-here') });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^tmux is not installed\\. Open three terminals in ${p.home.replaceAll('/', '\\/')} and run:\\n`));
+  for (const line of ['  1. factory/run.sh top            the board', '  2. claude "/factory:inbox"       the inbox']) assert.ok(r.stdout.split('\n').includes(line), line);
+  assert.match(r.stdout, /\n {2}3\. factory\/run\.sh open T-002 {4}one terminal per ticket that waits for you: T-002\n/);
+  assert.match(r.stdout, /\nInstall tmux to get them in one window: (brew install tmux|sudo apt install tmux)/);
+  assert.deepEqual(tmuxCalls(p), []);
+  assert.equal(factory(p, ['console'], { FACTORY_TICKET: 'T-002' }).status, 2);
+});
+
+// ---------- the wiring between the doctor and the runner ----------
+
+test('run.sh runs the machine fixes after the install of a fresh worktree and before the baseline test, and a failing one stops the ticket', () => {
+  const p = project({ testCommand: 'test -f fixed.txt', config: { commands: { install: 'echo installed > installed.txt', test: 'test -f fixed.txt', test_fast: '', lint: '', build: '' } } });
+  // The doctor writes factory/.machine.json, which git ignores. Its fix needs the install, and the test needs the fix.
+  writeFileSync(join(p.home, 'factory/.machine.json'), JSON.stringify({ platform: 'darwin-arm64', after_install: ['test -f installed.txt && echo fixed > fixed.txt'] }));
+  ticket(p, 'T-001');
+  const r = factory(p, ['sequential']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open', 'the baseline passed after the fix');
+  assert.ok(existsSync(join(p.worktrees, 'T-001/fixed.txt')));
+
+  writeFileSync(join(p.home, 'factory/.machine.json'), JSON.stringify({ after_install: ['exit 7'] }));
+  ticket(p, 'T-002');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.equal(field(p, 'T-002', 'status'), 'needs-human');
+  assert.match(ticketText(p, 'T-002'), /The fix for this machine `exit 7` from factory\/\.machine\.json failed/);
+  assert.equal(claudeCalls(p).length, 1, 'no session started for T-002');
+});
+
+test('run.sh passes the factory .mcp.json when Context7 is on, as for CodeGraph, and not when both are off', () => {
+  const p = project({ config: { context7: { enabled: true, api_key_env: 'CONTEXT7_KEY' } } });
+  writeFileSync(join(p.home, '.mcp.json'), JSON.stringify({ mcpServers: { context7: { command: 'npx', args: ['-y', '@upstash/context7-mcp@4.9.8'] } } }));
+  run('git', ['add', '.mcp.json'], p.home);
+  run('git', ['commit', '-q', '-m', 'mcp'], p.home);
+  run('git', ['push', '-q', 'origin', 'main'], p.home);
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const [on] = claudeCalls(p);
+  assert.equal(on.args[on.args.indexOf('--mcp-config') + 1], join(p.worktrees, 'T-001/.mcp.json'));
+  assert.ok(on.args.includes('--strict-mcp-config'));
+
+  const config = JSON.parse(readFileSync(join(p.home, 'factory/config.json'), 'utf8'));
+  config.context7.enabled = false;
+  writeFileSync(join(p.home, 'factory/config.json'), JSON.stringify(config));
+  ticket(p, 'T-002');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  assert.ok(!claudeCalls(p)[1].args.includes('--mcp-config'));
+});
+
+test('setSection keeps the ticket readable for the runner', () => {
+  // A guard for the fixture: run.sh must parse the tickets this file writes.
+  const p = project();
+  localPr(p, 'T-001', { 'a.txt': 'a\n' });
+  setSection(p, 'T-001', 'Needs human', 'none');
+  const r = factory(p, ['status']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /T-001 +small +pr-open/);
+});

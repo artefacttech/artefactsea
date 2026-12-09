@@ -50,6 +50,8 @@ const TREE = [
   'factory/session-settings.json',
   'factory/standard-check.mjs',
   'factory/monitor.mjs',
+  'factory/doctor.mjs',
+  'factory/standard-baseline.json',
   'factory/launchd/factory-watch.plist',
   'factory/usage.csv',
   'factory/BOARD.md',
@@ -60,7 +62,7 @@ const TREE = [
   'factory/archive/.gitkeep',
   'factory/seeds/.gitkeep',
 ];
-const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', '.env'];
+const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', 'factory/.machine.json', '.env'];
 // Copies that keep run-time placeholders: run.sh fills them per ticket session, and per print of the launchd agent.
 const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json', 'factory/launchd/factory-watch.plist']);
 
@@ -150,7 +152,8 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(config.default_branch, 'main');
   assert.equal(config.git_host, 'github');
   assert.equal(config.git_host_url, '', 'github.com needs no base URL');
-  assert.deepEqual(config.commands, FACTS.commands);
+  assert.deepEqual(config.commands, { ...FACTS.commands, test_fast: '', test_targeted: [], typecheck: '' });
+  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', protected_paths: [], require_ci: true }], 'the runner keys and the merge policy, manual by default');
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
   assert.deepEqual(
@@ -356,6 +359,12 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   const config = readJson(root, 'factory/config.json');
   delete config.daily_budget_usd;
   delete config.telemetry;
+  // A 1.3 project lacks the runner keys of 1.4 and the merge policy.
+  delete config.read_roots;
+  delete config.merge;
+  delete config.commands.test_targeted;
+  delete config.commands.typecheck;
+  config.commands.test_fast = 'npm run test:unit';
   config.notify_command = 'printf kept';
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   // A 1.2 project: no watch lock, no session records. factory/logs/ is ignored, so the event log needs no own line.
@@ -364,18 +373,20 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   const r = run(root, { facts: null, args: ['--mode', 'upgrade'] });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.verbs['.gitignore'], 'updated');
-  assert.equal(read(root, '.gitignore'), `${old}\nfactory/.watch.lock\nfactory/.sessions/\n`);
+  assert.equal(read(root, '.gitignore'), `${old}\nfactory/.watch.lock\nfactory/.sessions/\nfactory/.machine.json\n`);
   const upgraded = readJson(root, 'factory/config.json');
   assert.equal(upgraded.daily_budget_usd, 25);
   assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
   assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
   assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
-  assert.equal(run(root, { facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
+  assert.deepEqual(upgraded.merge, { mode: 'manual', protected_paths: [], require_ci: true }, 'the merge policy arrives manual');
+  assert.deepEqual([upgraded.read_roots, upgraded.commands.test_targeted, upgraded.commands.typecheck, upgraded.commands.test_fast], [[], [], '', 'npm run test:unit']);
+  assert.equal(run(root,{ facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
 
   // Without factory/logs/ in .gitignore, the event log gets its own line.
   writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
   run(root, { facts: null, args: ['--mode', 'upgrade'] });
-  assert.equal(read(root, '.gitignore'), 'node_modules/\n\n# factory\nfactory/.retro.lock\nfactory/.watch.lock\nfactory/.sessions/\nfactory/logs/events.jsonl\n');
+  assert.equal(read(root, '.gitignore'), 'node_modules/\n\n# factory\nfactory/.retro.lock\nfactory/.watch.lock\nfactory/.sessions/\nfactory/.machine.json\nfactory/logs/events.jsonl\n');
 });
 
 test('init records a self-hosted git host and its base URL', () => {
@@ -403,4 +414,149 @@ test('bad facts stop with exit 2 and a line per problem, before any write', () =
   assert.match(r.stderr, /facts: "stack" is missing/);
   assert.deepEqual(snapshot(root), before);
   assert.equal(run(root, { facts: null }).status, 2, 'init needs --facts');
+});
+
+// ---------- render from the doctor's JSON ----------
+
+const doctorScript = join(plugin, 'templates', 'doctor.mjs');
+const NPM_ENV = { npm_config_offline: 'true', npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false' };
+
+// A workspace repository the way the first real monorepo looked: a team .gitignore that hides .claude/ and docs/,
+// a committed TLS key fixture, an untracked dev key, a lint that cannot fail and a red suite.
+function doctorRepo() {
+  const root = repo({
+    '.gitignore': 'node_modules/\n.claude/\ndocs/\ncerts/\n',
+    'package.json': { name: 'shop', private: true, workspaces: ['packages/*'], scripts: {} },
+    'package-lock.json': {
+      name: 'shop',
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': { name: 'shop', workspaces: ['packages/*'] },
+        'node_modules/api': { resolved: 'packages/api', link: true },
+        'node_modules/web': { resolved: 'packages/web', link: true },
+        'packages/api': { version: '1.0.0' },
+        'packages/web': { version: '1.0.0' },
+      },
+    },
+    'packages/api/package.json': { name: 'api', version: '1.0.0', scripts: { 'test:unit': 'node -e ""', test: 'node -e ""', typecheck: 'node -e ""', lint: 'eslint . || true' } },
+    'packages/api/test/tls/localhost.key': 'fixture\n',
+    'packages/api/src/index.js': 'export const api = 1;\n',
+    'packages/web/package.json': { name: 'web', version: '1.0.0', scripts: { test: 'node -e "console.log(\' FAIL  a.test.ts > b > c\'); process.exit(1)"' } },
+  });
+  mkdirSync(join(root, 'certs'));
+  writeFileSync(join(root, 'certs/dev.key'), 'secret\n');
+  return root;
+}
+
+function runDoctor(root) {
+  const out = join(mkdtempSync(join(tmpdir(), 'factory-doctor-out-')), 'doctor.json');
+  const r = spawnSync(process.execPath, [doctorScript, '--root', root, '--json', '--no-ai', '--out', out], { encoding: 'utf8', env: { ...process.env, ...NPM_ENV } });
+  assert.ok(existsSync(out), r.stderr);
+  return out;
+}
+
+function renderDoctor(root, doctorFile, answers) {
+  const file = join(mkdtempSync(join(tmpdir(), 'factory-facts-')), 'init-facts.json');
+  writeFileSync(file, JSON.stringify({ naming_rules: '- Files: kebab-case', ...answers }));
+  const r = spawnSync(process.execPath, [render, '--root', root, '--doctor', doctorFile, '--facts', file], { encoding: 'utf8' });
+  const lines = r.stdout.trim().split('\n');
+  const verbs = Object.fromEntries(lines.filter((l) => !l.startsWith('render:')).map((l) => [l.slice(l.indexOf(' ') + 1), l.slice(0, l.indexOf(' '))]));
+  return { ...r, lines, verbs };
+}
+
+const ignoredBy = (root, ...paths) => spawnSync('git', ['check-ignore', ...paths], { cwd: root, encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean);
+
+test('render takes the doctor JSON: fast tests, targeted test rules, secret rules for untracked files, accepted negations', () => {
+  const root = doctorRepo();
+  const doctorFile = runDoctor(root);
+  const r = renderDoctor(root, doctorFile, { answers: { gitignore: 0, 'quarantine:packages/web': 0 }, context7: { enabled: true, api_key_env: 'CONTEXT7_KEY' } });
+  assert.equal(r.status, 0, r.stderr);
+  const config = readJson(root, 'factory/config.json');
+  assert.equal(config.commands.test_fast, 'npm run test:unit -w packages/api');
+  assert.equal(config.commands.test, 'npm test -w packages/api', 'the red web suite is quarantined');
+  assert.equal(config.commands.lint, '', 'the lint that cannot fail stays out');
+  assert.ok(Number.isInteger(config.test_timeout_seconds) && config.test_timeout_seconds >= 300);
+  assert.deepEqual(config.context7, { enabled: true, api_key_env: 'CONTEXT7_KEY' });
+  // The runner's keys come from the doctor's proposals.
+  assert.deepEqual(config.commands.typecheck, ['npm run typecheck -w packages/api']);
+  for (const pattern of ['npm test -w packages/api *', 'npm run typecheck -w packages/api *']) assert.ok(config.commands.test_targeted.includes(pattern), pattern);
+
+  const settings = readJson(root, '.claude/settings.json');
+  for (const rule of ['Bash(npm run test:unit -w packages/api)', 'Bash(npm run test:unit -w packages/api *)', 'Bash(npm test -w packages/api *)', 'Bash(npm run typecheck -w packages/api)', 'Bash(npm run typecheck -w packages/api *)', 'mcp__context7__*']) {
+    assert.ok(settings.permissions.allow.includes(rule), rule);
+  }
+  assert.ok(!settings.permissions.deny.includes('Read(**/*.key)'), 'the template rule would hide the committed fixture');
+  assert.ok(settings.permissions.deny.includes('Read(**/certs/dev.key)'), 'the untracked key gets its own rule');
+  assert.ok(settings.permissions.deny.includes('Read(**/.env)'), 'rules that hide no tracked file stay');
+
+  const ignore = read(root, '.gitignore');
+  assert.ok(ignore.indexOf('!/.claude/') < ignore.indexOf('factory/logs/'), 'the negations come before the runtime lines');
+  assert.deepEqual(ignoredBy(root, '.claude/settings.json', 'docs/adr/README.md', 'factory/tickets/T-001.md', 'factory/.machine.json'), ['factory/tickets/T-001.md', 'factory/.machine.json']);
+  assert.match(r.stdout, /render: applied \d+ \.gitignore negation lines from the doctor/);
+  assert.equal(r.verbs['factory/logs/doctor-proposed.patch'], 'proposed', 'the lint script change stays a proposal');
+  const patch = read(root, 'factory/logs/doctor-proposed.patch');
+  assert.match(patch, /packages\/api\/package\.json/);
+  assert.ok(!patch.includes('.gitignore'), 'the applied negations are not proposed again');
+
+  const mcp = readJson(root, '.mcp.json').mcpServers;
+  assert.deepEqual(mcp.context7.args, ['-y', templateJson('templates/mcp.json').mcpServers.context7.args[1], '--api-key', '${CONTEXT7_KEY}']);
+  assert.match(mcp.context7.args[1], /^@upstash\/context7-mcp@\d+\.\d+\.\d+$/, 'pinned to a version');
+  assert.equal(mcp.codegraph, undefined);
+
+  assert.equal(r.verbs['factory/doctor.mjs'], 'created');
+  assert.equal(read(root, 'factory/doctor.mjs'), template('templates/doctor.mjs'));
+  assert.equal(r.verbs['factory/standard-baseline.json'], 'created', 'an existing repository gets the baseline');
+  assert.ok(Array.isArray(readJson(root, 'factory/standard-baseline.json')));
+  const readme = read(root, 'factory/README.md');
+  assert.match(readme, /\| Fast test command \| `npm run test:unit -w packages\/api` \|/);
+  assert.match(readme, /\| Mode \| local: /);
+  assert.match(readme, /Quarantined: `npm test -w packages\/web` fails on main before any ticket: a\.test\.ts > b > c/);
+  assert.match(readme, /Dropped the deny rule `Read\(\*\*\/\*\.key\)`: the tracked file `packages\/api\/test\/tls\/localhost\.key` matches it/);
+  assert.match(readme, /Context7 is on: each documentation query sends its text to context7\.com/);
+  assert.match(readme, /\| Context7 \| on, key from \$CONTEXT7_KEY/);
+});
+
+test('render with a declined .gitignore answer writes the negations as a proposed patch and leaves .gitignore alone', () => {
+  const root = doctorRepo();
+  const doctorFile = runDoctor(root);
+  const doc = JSON.parse(readFileSync(doctorFile, 'utf8'));
+  doc.proposals.facts.machine = { platform: 'darwin-arm64', after_install: ['npm install --no-save @esbuild/darwin-arm64@0.25.0'] };
+  writeFileSync(doctorFile, JSON.stringify(doc));
+  const r = renderDoctor(root, doctorFile, { answers: { gitignore: 1 } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!read(root, '.gitignore').includes('!/.claude/'));
+  assert.ok(ignoredBy(root, '.claude/settings.json').length, 'the factory settings stay ignored until the person applies the patch');
+  const patch = read(root, 'factory/logs/doctor-proposed.patch');
+  assert.match(patch, /^--- a\/\.gitignore/m);
+  assert.match(read(root, 'factory/README.md'), /Proposed, not applied: \.gitignore: append/);
+  assert.deepEqual(readJson(root, 'factory/.machine.json').after_install, ['npm install --no-save @esbuild/darwin-arm64@0.25.0']);
+  assert.deepEqual(ignoredBy(root, 'factory/.machine.json'), ['factory/.machine.json'], 'per-machine fixes are never committed');
+  assert.ok(!JSON.stringify(readJson(root, 'factory/config.json')).includes('darwin-arm64'), 'never in the shared config');
+});
+
+test('render stops with exit 2 when the person chose to fix a red suite first, and on an unknown answer', () => {
+  const root = doctorRepo();
+  const doctorFile = runDoctor(root);
+  const before = snapshot(root);
+  const stop = renderDoctor(root, doctorFile, { answers: { 'quarantine:packages/web': 1 } });
+  assert.equal(stop.status, 2);
+  assert.match(stop.stderr, /the person chose "fix first/);
+  const unknown = renderDoctor(root, doctorFile, { answers: { nope: 0 } });
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /the doctor asked no question "nope"/);
+  assert.deepEqual(snapshot(root), before);
+});
+
+test('--mode upgrade never brings back a template deny rule that hides a tracked file', () => {
+  const root = repo({ 'test/tls/localhost.key': 'fixture\n' });
+  init(root);
+  assert.ok(!readJson(root, '.claude/settings.json').permissions.deny.includes('Read(**/*.key)'));
+  const r = run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.equal(r.status, 0, r.stderr);
+  const deny = readJson(root, '.claude/settings.json').permissions.deny;
+  assert.ok(!deny.includes('Read(**/*.key)'));
+  assert.ok(!deny.includes('Edit(**/*.key)'.replace('Edit', 'Read')));
+  assert.ok(deny.includes('Read(**/*.pem)'), 'no tracked .pem file, so its rule stays');
+  assert.equal(r.verbs['factory/doctor.mjs'], 'kept');
 });

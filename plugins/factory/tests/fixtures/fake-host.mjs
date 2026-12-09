@@ -5,7 +5,8 @@
 // State: { web, down, prs: [{ number, branch, base, state: OPEN|MERGED|CLOSED, title, body, mergeable: true|false|null,
 //          checks: [{ name, outcome: pass|fail|pending|skip, url }] }],
 //          comments: [{ id, pr, author, path, line, body, resolved }], calls: [] }
-// down: true makes every CLI call fail as on a network error and every REST call answer HTTP 503.
+// down: true makes every CLI call fail as on a network error and every REST call answer HTTP 503. refuse_merge: a
+// text, makes gh pr merge and glab mr merge fail with it, as branch protection does.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -71,6 +72,15 @@ function runCli(cli, args) {
       });
     }
     if (args[0] === 'pr' && args[1] === 'list') return out(state.prs.filter((p) => p.branch === opt('head')).map(show));
+    // Only the merge policy of run.sh watch calls this. refuse_merge makes the host refuse, as branch protection does.
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      const p = find(args[2]);
+      if (!p || p.state !== 'OPEN') fail(`GraphQL: Pull request #${args[2]} is not open (mergePullRequest)`);
+      if (state.refuse_merge) fail(`X Pull request #${p.number} is not mergeable: ${state.refuse_merge}`);
+      p.state = 'MERGED';
+      commit();
+      return out(`✓ Merged pull request #${p.number} (${p.title})\n`);
+    }
     // gh pr checks prints the JSON and exits 8 while a check is pending and 1 when one failed.
     if (args[0] === 'pr' && args[1] === 'checks') {
       const p = find(args[2]);
@@ -110,6 +120,14 @@ function runCli(cli, args) {
       detailed_merge_status: MERGE_STATUS[p.mergeable] ?? 'checking',
       head_pipeline: pipeline(p),
     });
+    if (args[0] === 'mr' && args[1] === 'merge') {
+      const p = find(args[2]);
+      if (!p || p.state !== 'OPEN') fail(`glab: merge request !${args[2]} is not open`);
+      if (state.refuse_merge) fail(`glab: 405 Method Not Allowed: ${state.refuse_merge}`);
+      p.state = 'MERGED';
+      commit();
+      return out(`✓ Merged !${p.number}\n`);
+    }
     if (args[0] === 'mr' && args[1] === 'create') {
       const p = add(state, { branch: opt('source-branch'), base: opt('target-branch'), title: opt('title'), body: opt('description') });
       commit();

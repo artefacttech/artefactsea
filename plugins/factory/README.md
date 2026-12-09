@@ -1,6 +1,6 @@
 # factory plugin
 
-The factory turns a request into tickets and runs each ticket through a production line: feature, small task or bug fix. Every line ends at one QC gate. Reviewer, security and QA check the work in parallel, then the product owner accepts or rejects it. The agent opens a PR. A human merges it. After the merge, a retro adds tests and notes to the project memory.
+The factory turns a request into tickets and runs each ticket through a production line: feature, small task or bug fix. Every line ends at one QC gate. Reviewer, security and QA check the work in parallel, then the product owner accepts or rejects it. The agent opens a PR. A person merges it with one command, or the merge policy merges it when every rule holds. After the merge, a retro adds tests and notes to the project memory.
 
 `FACTORY_BUILD.md` at the marketplace root is the full specification.
 
@@ -23,6 +23,15 @@ Run once per project, in the project root:
 ```
 
 Open `claude` once in the project root before the first factory run, and accept the trust prompt. Headless sessions in an untrusted folder ignore the project's permission rules.
+
+## Your day with the factory
+
+1. **Once per project:** `/factory:init`. The doctor checks the repository and this machine, and init writes the factory files on `factory/init`. Start the watcher with `factory/run.sh watch`, or as a launchd agent (see "Unattended mode").
+2. **Ask for work:** `/factory:new` with what you want. It writes the tickets, and the watcher starts them.
+3. **Open the console:** `factory/run.sh console`. One tmux session holds the board, the inbox and every ticket that waits for you.
+4. **Answer the inbox:** the `inbox` window runs `/factory:inbox`. It asks one question per item and carries out your answer with `run.sh`.
+5. **Merge:** `factory/run.sh approve <id>` merges a local PR with one command. A host PR merges with one click on the host. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
+6. **Read the digest:** `factory/run.sh digest` lists what the policy merged since yesterday, each with the command that reverts it.
 
 ## Normal mode and vendor mode
 
@@ -62,6 +71,112 @@ FACTORY_PLUGIN_DIR=/path/to/artefactsea/plugins/factory factory/run.sh sequentia
 ```
 
 `run.sh` passes `--plugin-dir` to each ticket session and allows reads in that folder.
+
+## Doctor
+
+The doctor answers one question: is this repository ready for the factory on this machine? It assumes nothing about the code host, the layout, the branch names or the toolchain. It detects them, verifies them, and asks a person only what it could not find out.
+
+`/factory:init` runs it from the plugin before any factory file exists. After the install it is `factory/run.sh doctor`:
+
+```
+factory/run.sh doctor                 # every phase, a readable report
+factory/run.sh doctor --json          # the same as one JSON object
+factory/run.sh doctor --fix           # also applies the safe fixes, after printing each
+factory/run.sh doctor --quick         # only the cheap checks, for a watch loop
+factory/run.sh doctor --no-verify     # detect only: no install, no test run
+```
+
+Other options: `--root <repo>`, `--base <branch or commit>`, `--timeout <seconds per step>` (default 1200), `--no-ai`, `--no-save`, `--out <file>`. Exit 0 means no check failed, 1 that a check failed, 2 a usage error.
+
+### What it does, in order
+
+1. **Detect**, from files and git only. Package managers and workspaces (npm, pnpm, yarn, bun, pip, poetry, uv, pipenv, pdm, Go, Cargo, Maven, Gradle, make) and each workspace's scripts. The team's CI files (`.gitlab-ci.yml` and its local includes and components, `.github/workflows`, Gitea and Forgejo workflows, `Jenkinsfile`, `bitbucket-pipelines.yml`, `azure-pipelines.yml`) as the ground truth for commands, versions and services. Wanted runtime versions (`.nvmrc`, `.node-version`, `.tool-versions`, `engines`, `.python-version`, `requires-python`, `go.mod`, CI images and setup actions). `.env.example` keys. Compose services and the ports they publish. Lockfile entries this platform lacks. The integration branch: `origin/HEAD`, else the one of `main`, `master`, `develop`, `dev`, `trunk` with the latest merge, and whether factory files are on it. The code host. `.gitignore` effects on every path the factory commits. Tracked and untracked files that match secret patterns. Source files and lines, CPU cores, memory and free disk.
+2. **Verify**, in a fresh git worktree of the integration branch, never in the person's checkout: install, then per workspace typecheck, lint, fast tests and full tests, each timed. It names a script that cannot fail (`|| true`, `|| :`, `exit 0`, a lint that passes while printing errors) and a red baseline with its failing tests (vitest, jest, node:test, pytest, go test, cargo test, surefire, tsc and mypy files).
+3. **Diagnose** each failure from a table of known patterns. Only an unmatched failure goes to `claude -p` with Sonnet and a 0.30 USD cap, with the output tail and the unit's manifest, test config and CI files. `--no-ai` skips it.
+4. **Fix** with `--fix`: only safe, local and reversible fixes, each printed with its undo. Then the failed step runs again. Repository changes go to `factory/logs/doctor-proposed.patch` and are never applied. The doctor never stashes, resets, checks out or edits a tracked file.
+5. **Size** the proposals from the measurements.
+6. **Decide the mode** and say why.
+
+### The checks
+
+| Check | Fails when |
+|---|---|
+| `git.base` | no integration branch is found (a guess is a warning) |
+| `git.factory` | the checkout has factory files that the integration branch lacks |
+| `git.dirty` | warning only: the person has uncommitted changes, which the doctor leaves alone |
+| `stack.*`, `ci` | unknown when nothing is found; a CI file it cannot read is a warning |
+| `versions.*` | the runtime is missing or misses a wanted version; a CI-only difference is a warning |
+| `lockfile.*` | the lockfile has no package of an optional dependency for this platform |
+| `docker`, `services.*` | Docker is missing or down while compose or CI services need it; a stopped service is a warning |
+| `gitignore` | the team's `.gitignore` ignores a path the factory commits |
+| `settings.deny.*` | a deny rule in `.claude/settings.json` hides a tracked file |
+| `secrets` | warning only: tracked files match a secret pattern and stay readable as fixtures |
+| `disk` | under 2 GB free (a warning under 10 GB) |
+| `host`, `host.adapter`, `host.login` | the host is unknown, the adapter cannot read the remote, or the CLI or credential is not signed in |
+| `tools.*` | git, node 18+, claude, a package manager or the host CLI is missing |
+| `verify.*` | an install, typecheck, lint or test step fails or times out |
+| `cannot-fail.*` | a lint, typecheck or test script cannot fail |
+
+### Known failures
+
+| Pattern | Cause | Fix |
+|---|---|---|
+| platform binary | an optional dependency's package for this platform is missing (`Cannot find module`, `Unable to resolve`, sharp, esbuild) | safe: `npm install --no-save <package>@<version from the lockfile>`, kept in `factory/.machine.json` |
+| docker down | the Docker daemon is not running | safe on macOS: `open -a Docker` |
+| refused port | the tests reach a port nobody listens on | safe when a compose file publishes it: `docker compose -f <file> up -d <service>`; otherwise start the service or give each slot its own |
+| database missing | the server runs but the test database does not exist | config: `slot_setup_command` |
+| port in use | `EADDRINUSE` | manual: find the process with `lsof` |
+| runtime version | engines, `go.mod` or `requires-python` reject this runtime | manual: install the wanted version |
+| missing env | a required variable is not set in the fresh worktree | config: a `slot_env` line |
+| lockfile sync | the lockfile does not match the manifest | repository: update the lockfile on a fix branch |
+| playwright browsers | the browsers are not installed | safe: `npx playwright install chromium` |
+| sandbox block | `Operation not permitted` | manual: `allowWrite` or `sandbox_env` |
+| disk full | `ENOSPC` | manual |
+| host login | the host CLI or credential is not signed in | manual: sign in, or local mode |
+| missing tool | `command not found` | manual: install the tool |
+| network | the registry or a host is unreachable | manual |
+| python module, module missing | a dependency is not installed or not declared | manual, or repository |
+
+### Proposals
+
+- `commands.test_fast` joins each workspace's fast suite: a script named `test:pure`, `test:unit`, `test:fast`, `test:quick` or `unit`, or a full suite that passed in under 60 seconds. Coding and commits use it.
+- `commands.test` joins the full suites that passed: the root test script first, then each workspace suite the root script does not already run. The gate uses it. A red suite is quarantined: it stays out, and the confirmation screen asks whether to install with it quarantined or to fix it first.
+- `commands.lint` and `commands.build` (the root build script, or every typecheck) keep only steps that passed and can fail.
+- Targeted test commands: each workspace's test and typecheck commands. Init allows each alone and with arguments, so agents run one file instead of the whole suite.
+- `slots.count`: a third of the CPU cores and a quarter of the memory in GB, at most 4, and at most 2 when any suite takes over 30 seconds. On the first real monorepo two 45-second frontend suites in parallel slots made timing-sensitive tests flake.
+- `test_timeout_seconds`: three times the measured `commands.test`, rounded up to a minute, from 300 to 3600.
+- `budgets_usd`: the template budgets times 1 up to 20 000 source lines, 1.3 up to 100 000, 1.6 up to 300 000, and 2 above.
+- A service the tests need on a port gets a per-slot proposal: its own container on port `1<app port>` (3101 becomes 13101), the CI setup steps (migrations) after it, and a `slot_env` line with the URL.
+- Secrets: a deny rule covers only untracked secret files and secret folders. A tracked file that matches a secret pattern is a fixture. Init drops every template deny rule that would hide a tracked file, and `--upgrade` never adds it back.
+- `.gitignore`: for each factory path the team's rules ignore, negation lines that re-include each ignored parent folder, ignore its other content again, and re-include the file. Git cannot re-include a file inside an ignored folder, so the order matters. The doctor checks the result with `git check-ignore` before it proposes it.
+
+### This machine only
+
+A fix that holds only for this machine, such as a platform package the lockfile lacks, goes to `factory/.machine.json`:
+
+```json
+{ "platform": "darwin-arm64", "after_install": ["npm install --no-save @typescript/typescript-darwin-arm64@7.0.2"] }
+```
+
+Git ignores the file. Shared config never holds a platform fix. `run.sh` runs each `after_install` command in every fresh worktree after the install command and before the baseline test: ticket worktrees, retro worktrees and the merge worktree of `approve`. A failing fix stops the ticket with a needs-human reason that names it.
+
+### Mode
+
+Host mode needs two things: the git host adapter reads the origin remote (`factory/run.sh pr repo`, or the same rules before init), and the host CLI or the git credential is signed in. Anything else is local mode, with the reason in the report and in `factory/README.md`. A host name it does not know is probed at the unauthenticated version endpoints of GitLab, Gitea and Forgejo, Bitbucket Data Center, GitHub Enterprise and Azure DevOps Server.
+
+### Output
+
+The report has one line per check with its fix, then the proposals, the proposed repository changes, the mode and the questions. `--json` prints one object with every fact, check, step (time, exit, output tail, diagnosis, failing tests), fix, proposal and question. It is saved to `factory/logs/doctor.json` when `factory/` exists, with the step logs next to it. `proposals.facts` is the input of `render.mjs --doctor`.
+
+### Context7
+
+`/factory:init` can turn on the Context7 MCP server for library docs. It is off by default: `"context7": {"enabled": false, "api_key_env": ""}` in `factory/config.json`. When it is on, `.mcp.json` gets the server pinned to one version, and its key comes only from the environment variable that `api_key_env` names. The text of each docs query leaves the machine for context7.com. Never put code, client names or secrets in a query.
+
+### Limits
+
+- The AI fallback, the host probes against real servers, `--fix` on a real Docker and the Playwright install were tested with fakes and a local HTTP server only.
+- The YAML reader covers what CI and compose files use. It does not resolve GitLab `!reference` tags or remote includes. The report lists remote includes as not readable.
+- Windows is not tested.
 
 ## Code standard (1.1.0)
 
@@ -385,6 +500,8 @@ Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print 
 | `host-down` | The git host failed 3 checks in a row |
 | `host-up` | The git host answers again after `host-down` |
 | `budget-cap` | Today's spend reached `daily_budget_usd`. Once per UTC day |
+| `merged` | A person merged a local PR with `run.sh approve`. `FACTORY_REASON` names the merge commit and its revert command |
+| `auto-merged` | The merge policy merged a PR. `FACTORY_REASON` names the merge commit and its revert command |
 
 The command gets `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. `FACTORY_REASON` holds the attention line for `needs-human`, `retro-failed`, `host-down` and `budget-cap`. `run.sh` never puts these values into the command text, so a reason cannot inject a command. Quote them in your command, as below. A failing or hanging command is logged and stopped after 30 seconds. It never stops the factory. The sequential and parallel runs notify too.
 
@@ -416,13 +533,13 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 
 ### What still needs a person
 
-- Merging every PR: ticket PRs, retro PRs, seed PRs and promotion PRs. The watcher never merges.
-- Tickets in `needs-human`. Read the reason, act on it and set `status: ready`. The next tick picks the ticket up.
+- Merging the PRs the merge policy leaves to a person. With `merge.mode` `manual`, the default, that is every ticket PR. Retro PRs, seed PRs and promotion PRs always wait for a person. "Merging" below describes `approve` and the policy.
+- Tickets in `needs-human`. `factory/run.sh inbox` lists them with the commands that answer them, and `factory/run.sh resume` sends a ticket back. The next tick picks it up.
 - Seed approvals. `/factory:seed` runs in an interactive session, and its PR waits for a person. Retros wait while it is open.
 - A retro that ended without a PR, or whose PR was closed. Fix the cause and run `factory/run.sh retro <id>`, or set the ticket `done`.
 - Local changes to tracked files in the main checkout. They block the sync until you commit or discard them.
 - A merged change to `factory/run.sh`. The log asks for a restart of the watcher. `launchctl kickstart -k gui/$(id -u)/com.factory.watch.<folder>` restarts the agent. `factory/config.json` needs no restart: each tick reads it.
-- Local-mode tickets. Their PR body is a file, so no merge check sees them.
+- Local-mode merges the policy does not make. `factory/run.sh approve <id>` merges one with one command.
 - `factory/run.sh cleanup` after retro PRs merge. The watcher removes no ticket worktree.
 
 ### Limits
@@ -435,6 +552,201 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 - Today's spend counts what `usage.csv` holds. A session that runs while the day turns counts on the day of its last activity.
 - `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks and watcher state live in `factory/.sessions/` and the lock files, which sessions cannot write.
 - The loop ran only against the fake `claude`, the fake host CLIs and the fake REST servers of the tests. See the CHANGELOG for what a live run must still prove.
+
+## Answering the factory
+
+A person keeps tickets moving with four commands. Nobody edits ticket YAML, sets an environment variable or runs git to answer the factory. `/factory:inbox` runs the same commands from a claude session and asks before each one. `resume` and `split` refuse to run inside a factory session, and the guard and the session rules deny them there: a session never raises its own budget or resets its own gate rounds.
+
+### inbox
+
+```
+factory/run.sh inbox [--json]
+```
+
+It runs the merge check, then lists what waits for a person:
+
+| kind | What it is | Its commands |
+|---|---|---|
+| `needs-human` | A ticket that stopped. A reason in the form `Question: ... Recommended: ... Other options: ...` is split into `question`, `recommended` and `options`. An older free-text reason stays whole in `reason`, with no question made up | The `factory/run.sh` commands the reason names in backticks, then the resume the ticket needs: `--budget` when the budget ran out, `--reset-loops --note` after 3 failed gate rounds, `--note` otherwise |
+| `review` | An open PR, on the host or in local mode | `factory/run.sh review <id>` |
+| `blocked` | A ready or stale ticket whose dependencies are not merged. `reason` names them with their status | `review` for a dependency with an open PR |
+| `cap` | Today's spend reached `daily_budget_usd` | None. Raise the key in `factory/config.json` |
+
+With `--json` it prints `{"items":[...],"health":{...}}`. Each item has the keys `kind`, `ticket`, `title`, `status`, `line`, `question`, `recommended`, `options`, `reason`, `pr`, `cost_usd`, `budget_usd`, `loop_count`, `gate` and `actions`, in that order. `gate` reads `R<round> <reviewer>/<security>/<qa>/<po>`, for example `R1 PASS/PASS/FAIL/-`. Each action is `{"label","command"}`. A value in angle brackets, such as `<your answer>`, is for the person to fill in. `health` holds what `run.sh status` shows. Log lines go to stderr, so stdout holds only the JSON.
+
+### resume
+
+```
+factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
+```
+
+- It takes a ticket in `needs-human`, `ready` or `stale`, and a `pr-open` ticket with a `--note` that says what to change. That is the review comment of local mode.
+- It sets `ready`, or `stale` when the ticket has a PR and its branch lacks the base, so `run.sh` rebases it first.
+- `--budget` sets `budget_usd`. `--add-budget` adds to it. It refuses a budget at or under the cost so far, and `loop_count` 3 without `--reset-loops`, and names the command that works.
+- It resets `lost_sessions`, writes the Work log lines `- person <time>: <note>` and `- run.sh <time>: resumed by a person [<key>]: <changes>`, and replaces the reason under "Needs human" with `Resolved <time>: see the Work log.`
+- The next session reads the note first and acts on it, for example by answering the findings of the last gate round.
+- The same call twice changes nothing the second time. It only reads git.
+
+### split
+
+```
+factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason "Question: ... Recommended: ... Other options: ..."]
+```
+
+It moves those acceptance criteria into a new ticket and prints the new id. The new ticket depends on the source, has the line `small` unless told, no expected files, and the budget of its line from `budgets_usd`. Its criteria are numbered from AC1 and name their old id. `--status needs-human` needs a `--reason` in the attention form. The source keeps at least one criterion and gets a Work log line. The same call twice prints the same id.
+
+### review
+
+```
+factory/run.sh review <id>
+```
+
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. With the merge policy on, it first says why the policy left the PR to a person.
+
+### Local-mode merges
+
+The merge check sees a local PR as merged when the branch `factory/<id>` is in the base: `origin/<base>` after a fetch, or the local base branch when the repository has no origin. Then it sets `merged`, releases the tickets that wait for it, and marks the other open PRs `stale`, as for a host PR. A `pr:` value in quotes counts the same as one without.
+
+### The init branch
+
+While the default branch has no `factory/run.sh` but the local branch `factory/init` has it, the init PR is not merged yet. Tickets then start from `factory/init`, so their worktrees hold the factory files. `run.sh` logs it once per run, and `run.sh status` shows it in the `base` row. Once the default branch has `factory/run.sh`, tickets start from it again. `FACTORY_BASE_BRANCH` turns the fallback off.
+
+### Fast and full tests
+
+| Key in `commands` | Default | Used by |
+|---|---|---|
+| `test` | none | qa in the gate, the baseline check of a fresh worktree |
+| `test_fast` | `test` | the coder while it works, and the commit guard |
+| `test_targeted` | `[]` | Permission patterns such as `npm run test:pure -w backend -- *` for one file or one workspace |
+| `typecheck` | `""` | A command or a list of commands |
+
+Ticket sessions may run each of them, alone or with arguments. qa may run them too.
+
+### Read guard
+
+A ticket or retro session reads only its worktree, `factory/` in the main checkout, the plugin, the temp folder, package and toolchain caches in the home folder such as `~/.npm` and `~/go/pkg/mod`, and system folders such as `/usr` and `/etc`. The guard checks the Read, Grep and Glob tools, and the file operands of Bash commands that read: `cat`, `head`, `tail`, `less`, `ls`, `wc`, `diff`, `grep`, `rg`, `find`, `sed`, `awk`, `cp` sources, input redirects and more. It resolves links, so a link in the worktree that points out of it opens no way out. A project that needs another folder, such as a library next to it, lists it in `read_roots` in `factory/config.json`. The guard reads command text. A script that opens a file itself, such as `node -e`, is not checked.
+
+## Merging (1.4.0)
+
+Code merges, never an agent. A person merges with one command, or the merge policy in `factory/config.json` lets the watcher merge what passes every rule. A session can do neither: `run.sh` refuses `approve` when `FACTORY_TICKET` is set, the session rules deny it, the guard denies it, `run.sh` drops a project rule that allows it from every session, and the host merge is no verb of `run.sh pr`.
+
+### approve
+
+```
+factory/run.sh approve <id>
+```
+
+The person's one-command merge of a local-mode PR. The ticket is `pr-open` or `stale`, and no session works on it.
+
+1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
+2. In a temporary worktree of the base, never in your checkout, it merges with `git merge --no-ff` and the message `Merge branch 'factory/<id>' into '<base>'`.
+3. It runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test` on the merge result, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, and it names `factory/run.sh resume <id> --note "<what to fix>"`.
+4. It pushes the merge to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
+5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale`, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
+
+```
+$ factory/run.sh approve T-004
+T-004: testing the merge of factory/T-004 into main in a temporary worktree. The full test command runs first.
+T-004 is merged into main as 3f2a9c1 and pushed to origin/main: Merge branch 'factory/T-004' into 'main'.
+The full test command passed on the merge result.
+Revert it with: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
+The tickets that wait for T-004 start at the next watcher tick.
+```
+
+A host PR merges on the host. `approve` says so and exits 1: one click on the host, and the watcher marks the ticket merged, starts the tickets that wait for it and runs the retro. `approve` never calls the host. One merge runs at a time: `factory/.sessions/merge.lock`.
+
+### The merge policy
+
+```json
+"merge": { "mode": "manual", "protected_paths": [], "require_ci": true }
+```
+
+`mode` is `manual` by default: the watcher merges nothing. With `auto`, each tick of `run.sh watch`, after the PR feedback, merges every `pr-open` ticket for which all of these hold:
+
+| Rule | Holds when |
+|---|---|
+| Gate | The last round under "Gate results" reads reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` |
+| Rounds | `loop_count` is under 3 |
+| Budget | `cost_usd` is not over `budget_usd` |
+| CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
+| Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
+| Host | Local mode, or `git_host` is `github` or `gitlab` |
+
+A pattern starts at the repository root. `**` crosses folders, `*` and `?` do not, and a pattern also matches every file below the folder it names. The policy of bmmb:
+
+```json
+"merge": {
+  "mode": "auto",
+  "protected_paths": ["db/migrations/**", "**/auth/**", "**/limits/**", "**/payments/**"],
+  "require_ci": true
+}
+```
+
+A migration, an auth change, a limits change or a payments change always waits for a person. Everything else that passed the gate and CI merges.
+
+How it merges. A local PR goes through the routine of `approve`. A github PR merges with `gh pr merge <number> --merge`, a gitlab MR with `glab mr merge <iid> --yes`: the host's own merge, so its branch protection still applies. Both live in an internal function of `run.sh`, never in a CLI verb. On any other host the PR waits for a person.
+
+What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
+
+### digest
+
+```
+factory/run.sh digest [--since <ISO time>]
+```
+
+The automatic merges since the time, by default the last 24 hours, oldest first, each with its revert command:
+
+```
+Automatic merges since 2026-12-08T08:00:00Z: 1
+
+T-004 Add the CSV export
+  merged 2026-12-09T07:12:03Z into main as 3f2a9c1, 1.42 USD
+  revert: git revert -m 1 3f2a9c1e5d0b8a7f6e4d3c2b1a0f9e8d7c6b5a49
+
+Run a revert in a checkout of the base branch, then push it. A revert is a new commit: nothing is rewritten.
+
+Waiting for you: T-006. factory/run.sh inbox says why.
+```
+
+## Sessions for a person (1.4.0)
+
+### open
+
+```
+factory/run.sh open <id> [--here]
+```
+
+It resumes the ticket's last session, so a person can talk to the agent that did the work. It runs `claude --resume <session id> --settings factory/logs/<id>.settings.json --setting-sources project,local` in the ticket's worktree, with `--plugin-dir` when `FACTORY_PLUGIN_DIR` is set. The session gets the ticket's variables, so the guard keeps its rules and the usage hook counts the cost on the ticket. It writes a Work log line that a person opened the session.
+
+- Inside tmux it opens a new window named after the ticket. `--here` keeps it in the current terminal.
+- It refuses while a session of the ticket runs, while a watcher may start one on a `ready` or `stale` ticket, and inside a factory session.
+- The session id comes from the ticket's last `session-start` event.
+
+### console
+
+```
+factory/run.sh console
+```
+
+One tmux session, `factory-<project folder>`, for the person's day:
+
+| Window | Runs |
+|---|---|
+| 0 `board` | `factory/run.sh top` |
+| 1 `inbox` | `claude "/factory:inbox"` in the main checkout, with the project settings |
+| one per ticket | `factory/run.sh open <id> --here` for each `needs-human` ticket |
+
+When the session exists, `console` adds a window for each new waiting ticket and attaches. Inside tmux it switches to it. Detach with Ctrl-b d. Without tmux it prints the three commands to run in separate terminals and how to install tmux:
+
+```
+tmux is not installed. Open three terminals in /Users/me/code/bmmb and run:
+  1. factory/run.sh top            the board
+  2. claude "/factory:inbox"       the inbox
+  3. factory/run.sh open T-002    one terminal per ticket that waits for you: T-002
+Install tmux to get them in one window: brew install tmux.
+```
+
+`monitor` keeps its own session, `factory-monitor-<project folder>`. `FACTORY_TMUX` names another tmux binary.
 
 ## Watching the agents
 
@@ -492,7 +804,7 @@ A live stream of one ticket log, like `tail -f`. Each event is one line: the tim
 factory/run.sh monitor
 ```
 
-With tmux, `monitor` opens the tmux session `factory-<project folder>`, or attaches to it when it runs. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
+With tmux, `monitor` opens the tmux session `factory-monitor-<project folder>`, or attaches to it when it runs. `factory-<project folder>` belongs to `console`. The first pane runs `top`. Each `running` or `qc-gate` ticket gets a `follow` pane. A small loop in the session's second window, `panes`, reads the tickets every 3 seconds. It opens a pane when a ticket starts and closes it when the ticket leaves `running` and `qc-gate`. A pane you close stays closed while its ticket runs. `q` in `top` ends the session. Detach with Ctrl-b d, and run `monitor` again to come back.
 
 Without tmux, `monitor` prints one line with the install command and runs `top`. Install tmux:
 
@@ -513,6 +825,73 @@ Without tmux, `monitor` prints one line with the install command and runs `top`.
 - The cost column is `cost_usd` of the ticket. The usage hook updates it when an agent finishes, so the main session's share arrives at its end.
 - Today's spend counts the `usage.csv` rows that finished today, local time.
 - The tests ran `top`, `follow` and `monitor` against recorded logs and a fake `tmux`. See the CHANGELOG for what a live run must still prove.
+
+## The inbox
+
+When the factory stops for a person, `/factory:inbox` settles it in one conversation. Before, the person read the ticket's YAML, decided, edited the ticket by hand, rebased the branch and reran `run.sh`.
+
+```
+/factory:inbox            every item that waits for you
+/factory:inbox T-002      one ticket
+```
+
+- It runs `factory/run.sh inbox --json` and takes the items most urgent first: tickets that need a person, PRs to review, blocked tickets, then spending caps.
+- For each item it shows at most five plain lines: what happened, why, the question, the factory's advice, and the cost against the budget. It asks one question with the AskUserQuestion tool. The advice comes first. The person can also type an answer or a question.
+- It carries out the answer only through `factory/run.sh`. `doctor --fix` repairs an environment cause, after the card showed what it changes. `split` moves criteria that no command can test into a new ticket. `resume` gives the ticket a budget and a note that tells the next session what to do. `review` prints the review pack. For a local PR the inbox shows `factory/run.sh approve <id>`, which the person runs in a terminal. The project settings deny it in a claude session.
+- It never merges, pushes, rebases or commits, and never edits a ticket file. `tests/skills.test.mjs` checks the skill text for this, and `tests/inbox-contract.test.mjs` checks that `run.sh inbox --json` prints what the skill reads.
+- At the end it runs `factory/run.sh status` and `factory/run.sh digest`, and shows each automatic merge with its revert command. A running watcher picks up the resumed tickets at its next tick. Without one, it tells the person to start `factory/run.sh watch` in a terminal.
+- With nothing waiting, it says so and shows the health block.
+
+### Example
+
+T-002 stopped with "budget reached". qa had failed in round 1 for two reasons. The sandbox could not read a TLS test key committed in the repository, so the test command failed. AC3 asked for a browser check that no command runs.
+
+```
+> /factory:inbox
+
+1 item waits for you: 1 needs a decision.
+Checking the environment first. This runs the project's commands and takes a few minutes.
+
+T-002 "Show the upload status on the dashboard" stopped: budget reached.
+Why: qa failed in round 1. The tests could not read test/helpers/tls/localhost.key in the sandbox, and AC3 needs a browser check that no command runs.
+Question: should the ticket get more budget?
+Advice: let sessions read committed test keys, move AC3 to its own ticket, resume at 5 USD.
+Spent: 1.87 of 3.00 USD, gate round 1 of 3.
+
+T-002: how should the factory go on?
+  1. Fix, split, resume (Recommended)
+     doctor --fix lets sessions read committed test keys. AC3 moves to a new ticket that waits for you. T-002 resumes at 5 USD.
+  2. Resume at 5 USD only
+     The key stays unreadable, so qa fails again.
+  3. Leave it for now
+  4. Other: type your answer
+
+> 1
+
+doctor: sessions can read the committed test key test/helpers/tls/localhost.key.
+split: T-005 holds AC3 and waits for you. It depends on T-002.
+resume: T-002 is ready at 5.00 USD.
+
+The watcher picks up the resumed tickets at its next tick.
+```
+
+The commands behind answer 1:
+
+```
+factory/run.sh doctor --fix
+factory/run.sh split T-002 --criteria AC3 --title "Upload status shows in the browser" --status needs-human --reason "Question: AC3 needs a browser, and no command runs browser tests. How should it be checked? Recommended: Add a browser test command that starts the app per slot, then set the ticket ready. Other options: Check it by hand after T-002 merges and close the ticket."
+factory/run.sh resume T-002 --budget 5 --note "doctor fixed the test key read. AC3 moved to T-005. Cover the page wiring with component tests, then rerun the QC gate."
+```
+
+### Untestable criteria at intake
+
+`/factory:new` checks every acceptance criterion against what the environment can test before it writes a ticket. It reads the commands in `factory/config.json` and, when it exists, `factory/logs/doctor.json`. A criterion that needs a browser, a device, a manual sign-off, an external system or a service the test command does not start is flagged in the confirmation step. The person keeps it and names the command that tests it, moves it to a follow-up ticket marked `needs-human`, or drops it. The follow-up ticket carries a `Question: ... Recommended: ... Other options: ...` line and shows up in the inbox. T-002's browser criterion would have been flagged there, before any budget went into it.
+
+### Limits
+
+- The inbox needs the runner commands `inbox`, `resume`, `split`, `review` and `doctor`. With an older `run.sh`, it asks for `/factory:init --upgrade`.
+- A ticket that a split creates waits for the next inbox, so one pass asks nothing twice.
+- The tests check the skill text, not a live conversation. See the CHANGELOG for what a live run must still prove.
 
 ## Models
 
@@ -546,7 +925,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | Trust | Not covered | `run.sh` copies the project's rules into each session's `--settings` | Headless sessions in an untrusted folder ignore project allow rules |
 | Force push | All force pushes denied | `git push --force-with-lease origin factory/*` allowed | A stale ticket must update its PR after a rebase |
 | Gate agents | Review the diff | Read `factory/logs/<id>-round<N>.diff` | They have no Bash, so they cannot run `git diff` |
-| qa | "Run the test command" | Bash, limited by `guard.sh` to the test and lint commands and read-only commands | Agent tool lists cannot narrow Bash |
+| qa | "Run the test command" | Bash, limited by `guard.sh` to the test, fast test, targeted test, typecheck and lint commands and read-only commands | Agent tool lists cannot narrow Bash |
 | Project files | B2.2 | Adds `factory/config.json`, `factory/session-settings.json`, `factory/audits/` | Scripts need the commands; B7.6 writes audits |
 | Hooks | `guard.sh`, `usage.sh` | Same entry points, logic in `guard.mjs` and `usage.mjs` | Hook input is JSON; Node is already required |
 | usage.csv | 10 columns | Adds `agent_id`, `cache_create_1h`, `cost_usd` | Reruns replace their row; 1-hour cache writes cost more |
@@ -569,6 +948,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
 | Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that reconciles sessions after a crash, checks merges, pulls the main checkout, routes PR feedback back to the ticket, starts retros through `run.sh retro` and fills free slots, within a daily spending cap | `run.sh` stopped at "no startable ticket left", and every merge, CI failure and review comment needed a person to rerun it |
+| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on github and gitlab. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
 
 ## Known limits
 

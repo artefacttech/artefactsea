@@ -54,7 +54,7 @@ Never edit the Usage table, `tokens_total` or `cost_usd`. The `usage.sh` hook ow
 
 | Status | Meaning | Set by |
 |---|---|---|
-| `ready` | Waiting for the dispatcher | `/factory:new`. The user may return a `needs-human` ticket to `ready` after fixing the cause |
+| `ready` | Waiting for the dispatcher | `/factory:new`, `factory/run.sh split` for a follow-up ticket, and `factory/run.sh resume` when a person answers a `needs-human` ticket |
 | `running` | A production line step is working | `/factory:ticket` at start and when the coder resumes after a failed gate |
 | `qc-gate` | The QC gate is checking | `/factory:ticket` |
 | `pr-open` | The PR is open, or written to `factory/logs/<id>-pr.md` in local mode | `/factory:ticket`, and `factory/run.sh` after a stale ticket passes again |
