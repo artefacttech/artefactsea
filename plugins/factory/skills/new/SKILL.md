@@ -12,7 +12,7 @@ You are the orchestrator. Turn the request `$ARGUMENTS` into ticket files. Chang
 ## Steps
 
 1. Read the knowledge, in this order:
-   - `factory/memory/INDEX.md`, then at most 5 notes whose topic matches the request.
+   - `factory/memory/INDEX.md`, then at most 5 notes whose topic matches the request, and `factory/memory/decisions.md` when it exists. It holds the answers to questions earlier tickets met.
    - `CONTEXT.md` for the domain language.
    - The `repo-conventions` skill for commands and hot files.
    - `factory/config.json` for `budgets_usd`, `commands` and `slot_setup_command`.
@@ -49,5 +49,6 @@ You are the orchestrator. Turn the request `$ARGUMENTS` into ticket files. Chang
 
 - Follow the `ticket-format` skill for every field.
 - Copy memory rules into "Knowledge used" with their `[[note]]` link. Agents read memory only there.
+- Copy each decision whose question the ticket may meet the same way, as `[[decisions]]` and the line. Keep its marking: the session follows a confirmed or decided line without asking, and flags an `Unreviewed` one again.
 - Write a request in the user's words. Fix spelling, not meaning.
 - Never write a ticket whose criteria no agent can check without saying so. Every such criterion is flagged in step 4, then kept with a named command, moved to a `needs-human` follow-up, or dropped.

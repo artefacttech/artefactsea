@@ -1,6 +1,6 @@
 ---
 name: retro-notes
-description: Turns a merged factory ticket into regression tests for each defect its QC gate caught, and into at most 5 rule lines in factory/memory/ notes, each tagged project or general. Adds a cost rule when one agent used more than half of the ticket's cost. Use in /factory:retro, after the ticket PR is merged.
+description: Turns a merged factory ticket into regression tests for each defect its QC gate caught, and into at most 5 rule lines in factory/memory/ notes, each tagged project or general. Adds a cost rule when one agent used more than half of the ticket's cost, and records the ticket's assumptions as decisions in factory/memory/decisions.md. Use in /factory:retro, after the ticket PR is merged.
 user-invocable: false
 ---
 
@@ -10,7 +10,7 @@ user-invocable: false
 
 ## Inputs
 
-1. The ticket: Gate results of every round, `loop_count`, Work log, Needs human, Usage table, Timestamps, Knowledge used, `files_expected`, `files_changed`, `exclusive`.
+1. The ticket: Gate results of every round, `loop_count`, Work log, Assumptions, Needs human, Usage table, Timestamps, Knowledge used, `files_expected`, `files_changed`, `exclusive`.
 2. The round diffs `factory/logs/<id>-round<N>.diff`, when they exist on this machine.
 3. `factory/memory/INDEX.md`, and every note whose topic matches a candidate lesson.
 4. The `repo-conventions` skill: test location, test naming, test command, hot files.
@@ -116,7 +116,22 @@ sources: [T-002, T-007]
 
 Tag the cost line like any other lesson.
 
-## 8. Check
+## 8. Decisions
+
+The ticket's "Assumptions" section holds the choices its session made, and what a person said about them. Carry each into `factory/memory/decisions.md`, so the next ticket follows the answer instead of asking or assuming again. Skip this section when the ticket has no assumptions.
+
+| State in the ticket | Decision line |
+|---|---|
+| `confirmed` | `- <question>: <the choice>. Confirmed in [[T-NNN]].` |
+| `rejected` | `- <question>: <the person's answer>, not <the choice>. Decided by a person in [[T-NNN]].` |
+| `unreviewed`, `open`, or a line not in the format | `- <question>: <the choice>. Unreviewed: follow it, and flag it again. Assumed in [[T-NNN]].` |
+
+- Write the question so a later ticket recognizes it: name the screen, endpoint or module, not the ticket.
+- When a line answers the same question, replace it and keep both links, unless the new state is unreviewed and the old line is confirmed or decided by a person. Then only add the new link.
+- Decision lines are project facts. They carry no tag, are never promoted, and do not count toward the limit of 5.
+- `decisions.md` is a normal note: frontmatter, `updated`, `sources` and the 40-line split as in section 6. When it is missing, create it and add `- [[decisions]]: answers to questions tickets met, confirmed, decided by a person or unreviewed` to `INDEX.md`.
+
+## 9. Check
 
 Run `factory/run.sh memcheck`. Fix every failure and run it again until it passes.
 
@@ -128,5 +143,6 @@ Return to the retro, in this order:
 2. **Lessons:** one line per rule line: the note, `new` or `updated`, the tag, and the line.
 3. **Dropped:** one line per dropped lesson, with the reason.
 4. **Promotions marked:** one line per memory line changed in step 1.
+5. **Decisions:** one line per decision line from section 8, `new` or `updated`.
 
 The retro passes every lesson tagged `general` to `lesson-promotion`.

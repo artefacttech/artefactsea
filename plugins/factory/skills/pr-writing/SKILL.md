@@ -65,6 +65,11 @@ Ticket <id>, <line> line. Opened by the factory. A person reviews and merges.
 - Open minor findings: <finding lines, or none>
 - Declined findings: <finding and reason from the Work log, or none>
 
+## Assumptions
+- A1: <question>. Assumed: <choice>. If wrong: <what must change>. State: <state>
+
+A person corrects one with `factory/run.sh resume <id> --note "A<n>: <the right choice>"`.
+
 ## Knowledge used
 - <lines copied from the ticket>
 ```
@@ -77,6 +82,7 @@ Ticket <id>, <line> line. Opened by the factory. A person reviews and merges.
 | Design | Architecture note. Leave the section out when the note is empty. |
 | Tests | Work log test results and the Step 2 run |
 | QC gate | Gate results, `loop_count`, the `declined` lines in the Work log |
+| Assumptions | Assumptions, one line per assumption with its state. Leave the section out when there are none. |
 | Knowledge used | Knowledge used |
 
 Rules:

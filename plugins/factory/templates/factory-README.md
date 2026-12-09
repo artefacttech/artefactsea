@@ -76,6 +76,16 @@ A person merges what the merge policy leaves, handles `needs-human` tickets and 
 - `factory/run.sh digest [--since <ISO time>]` lists the automatic merges of the last 24 hours, each with its `git revert -m 1 <merge commit>` command.
 - No agent and no session can merge.
 
+## Assume and flag
+
+A session that meets a small open question, such as a label text or a default page size, picks an answer and finishes the ticket. It writes one line per answer under "Assumptions" in the ticket: the question, the choice, why, what must change if it is wrong, and the state. It still asks with `needs-human` when a wrong choice is hard to undo, leaves the ticket's criteria or files, or touches a protected path, a migration or deletion, auth or permissions, money, a public API, a new dependency or a service, or could mislead a user about their data. Five open assumptions in one ticket are the limit.
+
+- `"assumptions"` in `factory/config.json` is `"ask"` (every question stops the ticket, as before), `"hold"` (the default of a new install: the merge policy holds a PR with an open assumption until you approve it) or `"merge"` (the merge policy merges it and marks the assumptions `unreviewed`).
+- `factory/run.sh review <id>`, the inbox and the PR body list them. `factory/run.sh approve <id>` confirms them and merges.
+- Correct one with `factory/run.sh resume <id> --note "A2: <the right choice>"`. The next session changes the code and reruns the gate.
+- `factory/run.sh digest` lists the unreviewed assumptions the merge policy merged.
+- The retro writes each answer to `factory/memory/decisions.md`, and `/factory:new` copies the matching ones into new tickets, so a question is not asked or assumed twice.
+
 ## Sessions for you
 
 - `factory/run.sh console` opens the tmux session `factory-<project folder>`: the board, the inbox and one window per ticket that waits for you. Without tmux it prints the commands to run in separate terminals.
@@ -143,6 +153,7 @@ A ticket over its budget stops with `needs-human` and the reason "budget reached
 
 - `factory/memory/` holds one note per topic. `factory/memory/INDEX.md` lists them.
 - `/factory:new` copies matching rules into each ticket.
+- `factory/memory/decisions.md` holds the answers to questions earlier tickets met: confirmed, decided by a person, or merged unreviewed.
 - Only `/factory:retro` and `/factory:seed` write memory, through a PR.
 - To seed lessons from an old project, put the document in `factory/seeds/` and run `/factory:seed <file>`.
 

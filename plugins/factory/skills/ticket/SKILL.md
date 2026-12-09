@@ -18,6 +18,7 @@ Run `printenv | grep ^FACTORY_`.
   - `T` is the ticket file `$FACTORY_HOME/factory/tickets/<id>.md`.
   - `W` is `$FACTORY_WORKTREE`, your working directory, on branch `factory/<id>`.
   - `D(N)` is the diff file `$FACTORY_HOME/factory/logs/<id>-round<N>.diff`.
+  - The mode is `FACTORY_ASSUMPTIONS`: `ask`, `hold` or `merge`. Missing means `ask`. "Open questions" in section 3 uses it.
 - Give every agent absolute paths. Agents cannot expand variables.
 - Write the values `printenv` showed into every command. Never write `$FACTORY_HOME` or another variable in a command: permission rules match the literal text, and a command with a variable is denied. Below, `$NAME` means "the value of NAME".
 
@@ -27,6 +28,7 @@ Run `printenv | grep ^FACTORY_`.
 2. Set `session_id` to `FACTORY_SESSION_ID`.
 3. Look for an open person note. A person answers a needs-human ticket, or asks for changes on a PR, with `factory/run.sh resume`. It writes the answer to the Work log as `- person <time>: <note>`, followed by `- run.sh <time>: resumed by a person ...`. A note is open when no later Work log line reads `- main <time>: acted on the person note of <note time>`.
    - Read an open note before anything else. It answers the question the last session wrote under "Needs human", or it asks for changes. Do what it says in the step it concerns.
+   - When the note names an assumption id, as in `A2: use the ISO date`, first set that line under "Assumptions" to `State: rejected <time>: <the answer>`. The answer is a change: the coder gets it with the rest of the note, and the gate runs again.
    - When it asks to answer the findings of a gate round, launch the coder on them first: "Answer the findings of round N in T with receiving-code-review. The person added: <note>." Then run the gate (section 5).
    - Otherwise pass the note word for word to the coder in its next launch, and to the gate agents.
    - Then add the Work log line `- main <time>: acted on the person note of <note time>: <what you did>`.
@@ -54,6 +56,19 @@ Run `printenv | grep ^FACTORY_`.
 - Every agent prompt names the ticket id, the absolute path of `T`, the absolute path of `W`, and the task. Gate prompts also name the round number and the absolute path of `D(N)`.
 - Launch only factory agents. Wait for each reply before the next step. Only the three gate checks run together.
 
+### Open questions
+
+An open question is a choice the ticket leaves open, such as a label text, a default page size, or which of two equal helpers to reuse. It shows in the Request, in the architect's or planner's reply, or in a coder report that is blocked only on such a choice. Before any needs-human for a question, decide in this order:
+
+| Case | Do |
+|---|---|
+| A `[[decisions]]` line in "Knowledge used" answers it | Follow it. Add `- main <time>: followed [[decisions]]: <the line>` to the Work log. No assumption, no question. A line marked `Unreviewed` is no person's answer: treat the question as open, and use its choice as your assumption or your recommendation |
+| The mode is `ask` | Set needs-human with the question. Never write an assumption |
+| The mode is `hold` or `merge`, and every row of "May assume" in `ticket-format` holds | Write one line under "Assumptions" in the format of `ticket-format`, pass the choice to the coder in its next launch, and go on |
+| Otherwise | Set needs-human. When the 5 open assumptions are the reason, the question says the ticket is underspecified and lists them |
+
+The budget stop, the gate round limit and a coder blocked by a failure, a tool or access stay needs-human, as below.
+
 ## 4. Production line
 
 Read `line` in `T`.
@@ -65,7 +80,7 @@ Read `line` in `T`.
 - **small**: launch the coder: "Build ticket T test first."
 - **bug**: launch the coder: "Reproduce the bug in T with a failing test. Commit it with a message that starts with test(red):. Then fix the bug in a second commit."
 
-When the coder reports blocked, set `needs-human` with the reason "Question: the coder is blocked: <its report in one sentence>. <what a person must decide>? Recommended: <your advice>, then `factory/run.sh resume <id> --note "<the decision>"`. Other options: <alternatives, such as `factory/run.sh split <id> --criteria AC<n>` for a criterion that cannot be built here>." Refresh the board and stop.
+When the coder reports blocked only on a choice the ticket leaves open, follow "Open questions" in section 3. When it reports blocked on anything else, set `needs-human` with the reason "Question: the coder is blocked: <its report in one sentence>. <what a person must decide>? Recommended: <your advice>, then `factory/run.sh resume <id> --note "<the decision>"`. Other options: <alternatives, such as `factory/run.sh split <id> --criteria AC<n>` for a criterion that cannot be built here>." Refresh the board and stop.
 
 ## 5. QC gate
 
@@ -83,6 +98,7 @@ When the coder reports blocked, set `needs-human` with the reason "Question: the
 On any FAIL or REJECT:
 
 1. Increase `loop_count` by 1.
+   - When a po finding says an assumption must be a question, set `needs-human` with that question instead of launching the coder. Its Recommended names `factory/run.sh resume <id> --note "A<n>: <the answer>"` with the assumption's id, so the answer sets that line `rejected`. Refresh the board and stop.
 2. When `loop_count` is 3, set `needs-human` with the reason "Question: the QC gate failed 3 rounds. <the open blocker and major findings>. Can the coder fix them at all? Recommended: <your advice>, then `factory/run.sh resume <id> --reset-loops --note "<what the coder should change>"`. Other options: `factory/run.sh split <id> --criteria <the criteria that cannot pass>`, or close the ticket." Refresh the board and stop. A PR feedback round from `run.sh` counts as a failed round too: `run.sh` raised `loop_count` for it.
 3. Otherwise set `running` and launch the coder: "Answer the findings of round N in T with receiving-code-review."
 4. Return to section 5 for the next round.

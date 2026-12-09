@@ -589,7 +589,7 @@ It runs the merge check, then lists what waits for a person:
 | kind | What it is | Its commands |
 |---|---|---|
 | `needs-human` | A ticket that stopped. A reason in the form `Question: ... Recommended: ... Other options: ...` is split into `question`, `recommended` and `options`. An older free-text reason stays whole in `reason`, with no question made up | The `factory/run.sh` commands the reason names in backticks, then the resume the ticket needs: `--budget` when the budget ran out, `--reset-loops --note` after 3 failed gate rounds, `--note` otherwise |
-| `review` | An open PR, on the host or in local mode | `factory/run.sh review <id>` |
+| `review` | An open PR, on the host or in local mode. When the ticket has assumptions, `reason` lists them with their state | `factory/run.sh review <id>`, `factory/run.sh approve <id>` for the person, and with assumptions `factory/run.sh resume <id> --note "A<n>: <the right choice>"` |
 | `blocked` | A ready or stale ticket whose dependencies are not merged. `reason` names them with their status | `review` for a dependency with an open PR |
 | `cap` | Today's spend reached `daily_budget_usd` | None. Raise the key in `factory/config.json` |
 
@@ -622,7 +622,7 @@ It moves those acceptance criteria into a new ticket and prints the new id. The 
 factory/run.sh review <id>
 ```
 
-For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the gate the hooks recorded for the branch head, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. The rounds are what the session wrote. The line `Recorded verdicts:` is what `approve` and the merge policy go by: `commit 3f2a9c1 passed`, or what is missing. With the merge policy on, it first says why the policy left the PR to a person.
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the gate the hooks recorded for the branch head, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. The rounds are what the session wrote. The line `Recorded verdicts:` is what `approve` and the merge policy go by: `commit 3f2a9c1 passed`, or what is missing. With the merge policy on, it first says why the policy left the PR to a person. When the ticket has assumptions, it lists them next, with the command that corrects one.
 
 ### Local-mode merges
 
@@ -663,7 +663,7 @@ The person's one-command merge of an open PR, local or on the git host, in any m
 |---|---|
 | A failed gate: a recorded FAIL or REJECT for the head, CI of a host PR, the merge-result test | always hold |
 | Missing gate evidence: no recorded verdict for the head, or only one for an older commit | set aside, named in the output and the Work log. The person who approves is the reviewer then |
-| Rounds, Budget, Protected paths | set aside, each named in the output and the Work log |
+| Rounds, Budget, Assumptions, Protected paths | set aside, each named in the output and the Work log. Each open assumption becomes `confirmed` in the name of `git config user.name` |
 | A merge the policy tried and the host refused | tried again |
 | `mode` `manual` | approve merges anyway |
 
@@ -718,6 +718,7 @@ A host that cannot be reached stops `approve` with the host's error and changes 
 | Gate | The hooks recorded reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` for the head commit that would merge. See "The gate evidence" below |
 | Rounds | `loop_count` is under 3 |
 | Budget | `cost_usd` is not over `budget_usd` |
+| Assumptions | No open assumption, unless `assumptions` is `merge`, and no line in the ticket's "Assumptions" that `run.sh` cannot read. See "Assume and flag" |
 | CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
 | Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
 | Sandbox | The merge-result test can run in a sandbox, or `confine_tests` is `off`. See "The tests of a ticket branch run in a sandbox" |
@@ -853,6 +854,93 @@ Run a revert in a checkout of the base branch, then push it. A revert is a new c
 
 Waiting for you: T-006. factory/run.sh inbox says why.
 ```
+
+A merge that took assumptions in mode `merge` adds the line `  unreviewed assumptions: A1 <question>; A2 <question>` under its revert command.
+
+## Assume and flag
+
+A ticket session that meets a small open question, such as a label text, a default page size or which of two equal helpers to reuse, picks an answer, records it in the ticket, and finishes the ticket. A person checks the answer later. Only a question the rules below forbid stops the ticket with `needs-human`.
+
+`assumptions` in `factory/config.json` picks the mode:
+
+| Value | The session | The merge |
+|---|---|---|
+| `ask` | Sets `needs-human` for every open question, as before | As before |
+| `hold`, the default of a new install | Assumes and flags | The merge policy holds a PR with an open assumption until a person approves it |
+| `merge` | Assumes and flags | The merge policy merges it and marks the open assumptions `unreviewed`. `digest` lists them |
+
+`/factory:init --upgrade` writes `"ask"` into an existing project and prints how to switch. A missing or unknown value means `ask`. `run.sh` passes the mode to a ticket session as `FACTORY_ASSUMPTIONS`, as it passes `FACTORY_LOCAL`.
+
+### What a session may assume
+
+The main session first looks in "Knowledge used" for a `[[decisions]]` line that answers the question. It follows a confirmed line, or one a person decided, without asking, and writes a Work log line that names it. An `Unreviewed` line is no person's answer: the session flags its choice again, or recommends it in mode `ask`. Otherwise, in mode `hold` or `merge`, it assumes only when every row of this table in the `ticket-format` skill holds:
+
+| Check | Holds when |
+|---|---|
+| Reversible | A later small change undoes a wrong choice |
+| Inside the ticket | It stays within the acceptance criteria and `files_expected`, and changes the meaning of no criterion |
+| Not sensitive | It touches no protected path, no data migration or deletion, no auth or permission rule, no money or pricing, no public API or contract shape, no new dependency or external service |
+| Honest | A wrong choice would not mislead a user about their data |
+| Few | It would be at most the fifth open assumption of the ticket. A sixth means the ticket is underspecified |
+
+Otherwise it sets `needs-human` with the question. The budget stop, the gate round limit and a coder blocked by a failure stay as they were. po reads the assumptions in the gate. One that changes a criterion's meaning or breaks the table is a REJECT finding, and the main session then asks it as a question.
+
+### The line
+
+The main session writes one line per assumption under `## Assumptions`, before `## Needs human`:
+
+```
+- A1 2026-12-09T10:02:11Z: Which page size does the export list use? The ticket names none. Assumed: 20 rows. Why: the other lists use 20. If wrong: change PAGE_SIZE in src/export.js. State: open
+```
+
+| State | Written by | When |
+|---|---|---|
+| `open` | The main session | It assumed |
+| `confirmed <who> <time>` | `approve` | A person merged the PR. `<who>` is `git config user.name`, or `person` |
+| `unreviewed <time>` | The merge policy | It merged the PR in mode `merge` |
+| `rejected <time>: <the answer>` | The main session | A person's note named the id |
+
+`run.sh` reads a line it cannot parse as open and malformed. It holds the merge in every mode, and `review` shows the line as the session wrote it.
+
+### Where a person sees them
+
+- `factory/run.sh review <id>` lists each assumption with its state, its reason and what must change, then the command that corrects one:
+
+  ```
+  Assumptions the session made:
+    A1 open: Which page size does the export list use? The ticket names none. Assumed: 20 rows. Why: the other lists use 20. If wrong: change PAGE_SIZE in src/export.js.
+  Correct one:
+    factory/run.sh resume T-004 --note "A<n>: <the right choice>"
+  ```
+
+- The inbox review item lists them in `reason` and adds the action `Correct an assumption` with the same command.
+- The PR body has an "Assumptions" section, so a host PR shows them.
+- In merge mode `auto`, the hold reads `2 assumptions wait for your confirmation: A1 <question>; A2 <question>`, each question cut to 80 characters, followed by the commands that answer it. It goes out as the `merge-held` event and notification, once per new reason, like every other hold.
+- `digest` lists the `unreviewed` ones under the merge that took them.
+
+### Confirm or correct
+
+- Confirm with `factory/run.sh approve <id>`. It sets the hold aside, merges, sets every open assumption to `confirmed`, prints each, and writes one Work log line.
+- Correct one with `factory/run.sh resume <id> --note "A2: use the ISO date"`. The next session sets A2 to `rejected` with your answer, the coder makes the change, and the gate runs again. A rejected assumption never holds the merge.
+- An `unreviewed` assumption that turns out wrong is already merged. Revert the merge with the command `digest` prints, or ask for the change with `/factory:new`.
+
+### Decision memory
+
+`run.sh` never writes `factory/memory/`. The retro carries each assumption of the merged ticket into `factory/memory/decisions.md`, a normal topic note listed in `INDEX.md`:
+
+```
+- Page size of the export list: 20 rows. Confirmed in [[T-004]].
+- Label of the export button: "Download CSV", not "Export CSV". Decided by a person in [[T-004]].
+- Date helper of the export: formatDate. Unreviewed: follow it, and flag it again. Assumed in [[T-004]].
+```
+
+A `rejected` assumption becomes the person's answer. An `open` one counts as unreviewed. A merge by hand on the host leaves its assumptions open, and so does a merge the host completes later after the policy sent it. A newer answer to the same question replaces the old line, unless it is unreviewed and the old one is not. Decision lines carry no tag and are never promoted. `/factory:new` reads `decisions.md` and copies the lines a ticket may meet into its "Knowledge used", where the session finds them.
+
+### Limits
+
+- The rules are text the main session follows. `run.sh` cannot tell a choice the session made without a line from no choice at all, and it does not check who wrote a state. po's check in the gate is the only review of the lines before the merge.
+- A merge the host completes later, after the policy sent it, writes no `auto-merged` event, so `digest` lists neither the merge nor its assumptions. `approve` confirms the assumptions when the host accepts such a merge, before it completes.
+- A line can be cut short when its "If wrong" text holds `State: open`: `run.sh` reads the first `State:` that names a state.
 
 ## Sessions for a person (1.4.0)
 

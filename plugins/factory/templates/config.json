@@ -49,6 +49,7 @@
   "sandbox_local_binding": true,
   "confine_tests": "prefer",
   "read_roots": [],
+  "assumptions": "hold",
   "merge": {
     "mode": "manual",
     "method": "merge",
