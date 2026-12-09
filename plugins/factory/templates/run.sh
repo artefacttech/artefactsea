@@ -16,7 +16,7 @@
 # The pr verbs are the only way agents and skills reach the git host. No pr verb merges, closes, approves or deletes.
 # Exit codes of the pr verbs: 0 done, 1 no pull request, 2 a usage, configuration or host error such as a network failure.
 # approve is the person's one-command merge of a local PR. watch merges by the merge policy, the config's merge block (manual
-# by default), with the host's own merge on github and gitlab only. No verb exposes the host merge.
+# by default), with the host's own merge through the adapter of any git host. No pr verb exposes the host merge.
 # watch, retro, resume, split, approve, open and console are for a person. They refuse to run inside a factory session.
 # resume, split, review, approve and open exit 1 when the ticket's state refuses the request, and 2 on a usage error.
 #
@@ -557,6 +557,12 @@ function github(repo) {
     get,
     byBranch: (branch) => cliJson('gh', ['pr', 'list', R, `--head=${branch}`, '--state=all', FIELDS, '--limit=100'], env).map(norm),
     checks: (pr) => ghChecks(['pr', 'checks', String(pr.number), R, '--json=name,bucket,link'], env).map((c) => ({ name: c.name, url: c.link, outcome: GH_BUCKETS[c.bucket] ?? 'pending' })),
+    // --match-head-commit makes GitHub refuse a branch that moved. gh deletes no branch without --delete-branch.
+    merge: (pr, { method, sha }) => {
+      cli('gh', ['pr', 'merge', String(pr.number), R, method === 'squash' ? '--squash' : '--merge', `--match-head-commit=${sha}`], env);
+      const p = cliJson('gh', ['pr', 'view', String(pr.number), R, '--json=state,mergeCommit'], env);
+      return { merged: String(p.state).toUpperCase() === 'MERGED', sha: p.mergeCommit?.oid ?? null };
+    },
     comments: (n) => {
       const p = cliJson('gh', ['pr', 'view', String(n), R, '--json=comments,reviews'], env);
       const inline = cliJson('gh', ['api', `--hostname=${repo.host}`, `repos/${repo.owner}/${repo.repo}/pulls/${n}/comments?per_page=100`], env);
@@ -601,6 +607,12 @@ function gitlab(repo) {
       return m && norm(m);
     },
     byBranch: (branch) => api(`${project}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=all&per_page=100`).map(norm),
+    // sha makes GitLab refuse a source branch that moved (HTTP 409). The source branch stays.
+    merge: (pr, { method, sha }) => {
+      const q = new URLSearchParams({ sha, squash: String(method === 'squash'), should_remove_source_branch: 'false' });
+      const m = cliJson('glab', ['api', `--hostname=${repo.host}`, '--method=PUT', `${project}/merge_requests/${pr.number}/merge?${q}`], env);
+      return { merged: m.state === 'merged', sha: (method === 'squash' ? m.squash_commit_sha : null) ?? m.merge_commit_sha ?? null };
+    },
     // The merge request's head pipeline. A failed pipeline names its failed jobs, except those allowed to fail.
     checks: (pr) => {
       const pipeline = api(`${project}/merge_requests/${pr.number}`).head_pipeline;
@@ -672,6 +684,27 @@ function azure(repo) {
     get: (n) => {
       const p = cliJson('az', ['repos', 'pr', 'show', `--id=${n}`, ...common], {}, { missingIsNull: true });
       return p && norm(p);
+    },
+    // az repos pr update takes no expected head, so the REST update goes through az devops invoke and names the tested
+    // head in lastMergeSourceCommit: Azure DevOps refuses a branch that moved. Completion can finish a moment later.
+    merge: async (pr, { method, sha, message }) => {
+      const file = join(tmpdir(), `factory-azure-merge-${process.pid}-${pr.number}.json`);
+      const body = { status: 'completed', lastMergeSourceCommit: { commitId: sha }, completionOptions: { mergeStrategy: method === 'squash' ? 'squash' : 'noFastForward', deleteSourceBranch: false, mergeCommitMessage: message } };
+      writeFileSync(file, JSON.stringify(body));
+      try {
+        cliJson('az', ['devops', 'invoke', '--area=git', '--resource=pullRequests', '--route-parameters', `project=${repo.project}`, `repositoryId=${repo.repo}`, `pullRequestId=${pr.number}`, '--http-method=PATCH', `--in-file=${file}`, ...common]);
+      } finally {
+        rmSync(file, { force: true });
+      }
+      for (let i = 0; i < 5; i++) {
+        const p = cliJson('az', ['repos', 'pr', 'show', `--id=${pr.number}`, ...common]);
+        if (p.status === 'completed') return { merged: true, sha: p.lastMergeCommit?.commitId ?? null };
+        if (p.status !== 'active' || ['conflicts', 'failure', 'rejectedByPolicy'].includes(p.mergeStatus)) {
+          throw new HostError(`Azure DevOps did not complete the pull request: status ${p.status}, merge status ${p.mergeStatus}${p.mergeFailureMessage ? `: ${p.mergeFailureMessage}` : ''}`);
+        }
+        await new Promise((done) => setTimeout(done, 2000));
+      }
+      return { merged: false, sha: null };
     },
     byBranch: (branch) =>
       cliJson('az', ['repos', 'pr', 'list', ...scope, `--source-branch=${branch}`, '--status=all', '--top=100', ...common])
@@ -796,6 +829,14 @@ function bitbucketCloud(repo) {
       const reason = (checks?.values ?? []).find((c) => c.type === 'git_mergeability_check')?.reason;
       return reason === 'conflicts' ? false : reason === 'clean' ? true : null;
     },
+    // The merge endpoint takes no expected head, so the head is checked right before the call. Cloud gives short hashes.
+    // A merge that runs past Bitbucket's time limit answers 202 and finishes later: the merge check records it.
+    merge: async (pr, { method, sha, message }) => {
+      const head = (await request('GET', `${path}/pullrequests/${pr.number}`))?.source?.commit?.hash ?? '';
+      if (!head || !sha.startsWith(head)) throw new HostError(`the PR head on Bitbucket is ${head || 'unknown'}, not the tested ${sha}: the branch moved.`);
+      const done = await request('POST', `${path}/pullrequests/${pr.number}/merge`, { type: 'pullrequest', merge_strategy: method === 'squash' ? 'squash' : 'merge_commit', close_source_branch: false, message });
+      return { merged: done?.state === 'MERGED', sha: done?.merge_commit?.hash ?? null };
+    },
     // The build statuses of the PR's head commit.
     checks: async (pr) => {
       const sha = (await request('GET', `${path}/pullrequests/${pr.number}`))?.source?.commit?.hash;
@@ -840,6 +881,13 @@ function bitbucketDataCenter(repo) {
       if (!m) return null;
       if (m.conflicted === true || m.outcome === 'CONFLICTED') return false;
       return m.outcome === 'CLEAN' ? true : null;
+    },
+    // version is the pull request's optimistic lock: a push after the head check raises it, and the merge answers 409.
+    merge: async (pr, { method, sha, message }) => {
+      const p = await request('GET', `${path}/pull-requests/${pr.number}`);
+      if (p?.fromRef?.latestCommit !== sha) throw new HostError(`the PR head on Bitbucket is ${p?.fromRef?.latestCommit ?? 'unknown'}, not the tested ${sha}: the branch moved.`);
+      const done = await request('POST', `${path}/pull-requests/${pr.number}/merge?version=${p.version ?? 0}`, { version: p.version ?? 0, message, strategyId: method === 'squash' ? 'squash' : 'no-ff' });
+      return { merged: done?.state === 'MERGED', sha: done?.properties?.mergeCommit?.id ?? null };
     },
     // The build statuses of the PR's latest source commit. The build-status API is the one that lists every status of a
     // commit: the newer .../commits/{id}/builds returns one status for a given key.
@@ -890,6 +938,12 @@ function gitea(repo) {
       return p && norm(p);
     },
     byBranch: async (branch) => (await pages(`${path}/pulls?state=all`)).filter((p) => p.head?.ref === branch).map(norm),
+    // head_commit_id makes Gitea refuse a branch that moved. The merge answers with no body, so a second call reads it.
+    merge: async (pr, { method, sha, message }) => {
+      await request('POST', `${path}/pulls/${pr.number}/merge`, { do: method === 'squash' ? 'squash' : 'merge', head_commit_id: sha, delete_branch_after_merge: false, merge_title_field: message });
+      const p = await request('GET', `${path}/pulls/${pr.number}`);
+      return { merged: Boolean(p?.merged), sha: p?.merge_commit_sha ?? null };
+    },
     // The combined status of the PR's head commit: the latest status per context.
     checks: async (pr) => {
       const sha = (await request('GET', `${path}/pulls/${pr.number}`))?.head?.sha;
@@ -3376,14 +3430,16 @@ const MERGE_LOCK = join(SESSIONS, 'merge.lock');
 // The merge test runs next to ticket sessions and a retro, so it takes the slot after the retro's.
 const mergeSlot = () => SLOTS + 2;
 const mergeMessage = (id, base) => `Merge branch 'factory/${id}' into '${base}'`;
-const revertCommand = (sha) => `git revert -m 1 ${sha}`;
-// The hosts whose own merge the policy calls. A PR on any other host waits for a person.
-const POLICY_HOSTS = new Set(['github', 'gitlab']);
+// A squash merge has one parent, so its revert takes no -m.
+const revertCommand = (sha, squash = false) => (squash ? `git revert ${sha}` : `git revert -m 1 ${sha}`);
+// A host error with one of these is the host being unreachable, which the watcher's back-off retries. Any other host
+// error on a merge is the host refusing it.
+const HOST_DOWN = /error connecting|dial tcp|i\/o timeout|could not resolve|connection refused|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|HTTP 5\d\d/i;
 const testTimeout = () => Math.max(60, Number(config.test_timeout_seconds) || 600) * 1000;
 const headOf = (id) => git(['rev-parse', '--verify', '--quiet', `refs/heads/factory/${id}`]).out;
 
 // Why a merge stopped. kind: conflict (the rebase stopped on conflicts), tests (a command failed on the merge
-// result), git, or refused (the ticket or the host does not allow it now).
+// result), git, or refused (the ticket or the host does not allow it now). pair is the head:base pair it tried.
 class MergeStop extends Error {
   constructor(message, kind) {
     super(message);
@@ -3395,6 +3451,8 @@ function mergePolicy() {
   const m = config.merge ?? {};
   return {
     mode: m.mode === 'auto' ? 'auto' : 'manual',
+    // How the host merges a host PR. A local PR always gets a merge commit.
+    method: m.method === 'squash' ? 'squash' : 'merge',
     protected: list(m.protected_paths).map((p) => String(p).trim()).filter(Boolean),
     requireCi: m.require_ci !== false,
   };
@@ -3428,8 +3486,8 @@ function branchFiles(id) {
 
 // The merge policy's verdict on a pr-open ticket: null when every rule holds, else the first rule that fails. The last
 // gate round passed (reviewer, security and qa PASS, po ACCEPT), the gate round limit and the budget hold, a host PR's
-// CI is green or none (red never merges; require_ci false lets pending through), the branch changes no protected
-// path, and the host is one whose merge the policy calls.
+// CI is green or none (red never merges; require_ci false lets pending through), and the branch changes no protected
+// path.
 function policyRefusal(t, policy) {
   const round = gateRounds(t.text).at(-1);
   if (!round) return 'no gate round is recorded';
@@ -3452,7 +3510,6 @@ function policyRefusal(t, policy) {
     const hits = files.filter((file) => re.test(file));
     if (hits.length) return `it changes the protected path ${pattern}: ${hits.slice(0, 3).join(', ')}${hits.length > 3 ? ', ...' : ''}`;
   }
-  if (isUrl(t.pr) && !POLICY_HOSTS.has(config.git_host)) return `the merge policy merges on github and gitlab only, so merge it on ${config.git_host}: one click`;
   return null;
 }
 
@@ -3606,19 +3663,23 @@ function mergeLocal(t) {
   }
 }
 
-// A merge run.sh made: the ticket is merged, the event and the notification name the merge commit and its revert, and
-// the other open PRs go stale. A merged ticket's dependents start at the next tick.
-function recordMerge(t, { sha, base }, auto) {
-  const revert = revertCommand(sha);
-  update(t, { status: 'merged' }, { workLog: `- run.sh ${stamp()}: ${auto ? 'merged by the merge policy' : 'merged by a person with factory/run.sh approve'} into ${base} as ${sha.slice(0, 7)}. Revert: \`${revert}\`.` });
+// A merge run.sh made, locally or on the host: the ticket is merged, the event and the notification name the merge
+// commit and its revert, and the other open PRs go stale. A merged ticket's dependents start at the next tick. sha is
+// empty when a host merged and git cannot find the commit yet.
+function recordMerge(t, { sha, base, squash = false }, auto) {
+  const host = isUrl(t.pr) ? ` on the host, ${t.pr}` : '';
+  const as = sha ? ` as ${sha.slice(0, 7)}` : '';
+  const revert = sha ? revertCommand(sha, squash) : `git log --first-parent ${base} shows the merge of factory/${t.id}; revert it with git revert${squash ? '' : ' -m 1'} <commit>`;
+  const who = auto ? 'merged by the merge policy' : 'merged by a person with factory/run.sh approve';
+  update(t, { status: 'merged' }, { workLog: `- run.sh ${stamp()}: ${who}${host ? ' on the host' : ''} into ${base}${as}. Revert: \`${revert}\`.` });
   event(auto ? 'auto-merged' : 'merged', {
     ticket: t.id,
     status: 'merged',
     cost_usd: t.cost_usd,
-    detail: `merge ${sha} into ${base}${auto ? '' : ' by a person'}. Revert: ${revert}`,
-    message: `${t.id} is merged into ${base} as ${sha.slice(0, 7)}${auto ? ' by the merge policy' : ''}`,
+    detail: `merge ${sha || 'unknown'} into ${base}${auto ? '' : ' by a person'}${host}. Revert: ${revert}`,
+    message: `${t.id} is merged into ${base}${host ? ' on the host' : ''}${as}${auto ? ' by the merge policy' : ''}`,
   });
-  notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base} as ${sha.slice(0, 7)}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
+  notify(auto ? 'auto-merged' : 'merged', { id: t.id, status: 'merged', reason: `merged into ${base}${host ? ' on the host' : ''}${as}. Revert: ${revert}`, url: isUrl(t.pr) ? t.pr : '' });
   setPolicyState(t.id, null);
   staleAfter([t.id]);
 }
@@ -3688,13 +3749,18 @@ function approve(args) {
   }
 }
 
-// The host's own merge, for the merge policy only: no run.sh verb calls it, so neither a person's command nor a session
-// reaches it. github: gh pr merge --merge. gitlab: glab mr merge. Throws HostError when the host refuses.
-function hostMerge(repo, number) {
-  if (repo.kind === 'github') return cli('gh', ['pr', 'merge', String(number), `--repo=${repo.host}/${repo.owner}/${repo.repo}`, '--merge'], { GH_HOST: repo.host, GH_PROMPT_DISABLED: '1' });
-  if (repo.kind === 'gitlab') return cli('glab', ['mr', 'merge', String(number), `--repo=${repo.path}`, '--yes'], { GITLAB_HOST: repo.host });
-  throw new HostError(`the merge policy merges on github and gitlab only, not on ${repo.kind}`);
+const revParse = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).out || null;
+
+// The two commits a merge joins: the base branch's head, fetched when it lives on origin, and the ticket branch's head.
+// A host PR merges the branch the host has, so its head comes from origin when the fetch works.
+function mergePair(t) {
+  const { branch: base, ref } = baseInfo();
+  if (ref.startsWith('origin/')) git(['fetch', 'origin', base, '--quiet']);
+  const remote = `refs/remotes/origin/factory/${t.id}`;
+  const fetched = isUrl(t.pr) && git(['fetch', 'origin', `+refs/heads/factory/${t.id}:${remote}`, '--quiet']).ok;
+  return { base, ref, baseSha: revParse(ref), headSha: revParse(fetched ? remote : `refs/heads/factory/${t.id}`) };
 }
+const pairKey = (pair) => `${pair.headSha}:${pair.baseSha}`;
 
 // The merge commit on the first-parent line of ref whose second parent holds head, among the last 200 merges.
 function mergeCommitOf(head, ref) {
@@ -3706,32 +3772,39 @@ function mergeCommitOf(head, ref) {
   return null;
 }
 
-// A host PR the policy accepted: the host merges it. The merge check then marks the ticket merged.
-async function mergeOnHost(t, repo) {
-  const pr = await viewPr(adapter(repo), repo, t.pr);
+// A host PR the merge accepted: the host merges it through the adapter of its git host, with the head that was
+// checked, so a host refuses a branch that moved since. An unreachable host throws HostError, so the watcher backs
+// off. A host that refuses throws MergeStop. No pr verb reaches it. Returns { sha, base, squash }, or null when the PR
+// is no longer open or the host completes the merge later: the merge check records it then.
+async function mergeOnHost(t, repo, pair) {
+  if (!pair.headSha) throw new MergeStop(`git cannot read factory/${t.id} on origin or here`, 'refused');
+  const host = adapter(repo);
+  const pr = await viewPr(host, repo, t.pr);
   if (!pr || pr.state !== 'OPEN') return null;
-  if (pr.mergeable === false) throw new MergeStop(`the host reports a conflict with ${baseBranch()}`, 'refused');
+  if (pr.mergeable === false) throw new MergeStop(`the host reports a conflict with ${pair.base}`, 'refused');
+  const { method } = mergePolicy();
+  let done;
   try {
-    hostMerge(repo, pr.number);
+    done = await host.merge(pr, { method, sha: pair.headSha, message: mergeMessage(t.id, pair.base) });
   } catch (error) {
-    if (!(error instanceof HostError)) throw error;
+    if (!(error instanceof HostError) || HOST_DOWN.test(error.message)) throw error;
     throw new MergeStop(`the host refused the merge: ${error.message.split('\n').filter(Boolean).at(-1)}`, 'refused');
   }
-  const base = baseBranch();
-  git(['fetch', 'origin', base, '--quiet']);
-  const sha = mergeCommitOf(headOf(t.id), refOf(base)) ?? '';
-  const revert = sha ? revertCommand(sha) : `git log --merges --first-parent ${base} shows the merge commit of factory/${t.id}; revert it with git revert -m 1 <commit>`;
-  update(t, {}, { workLog: `- run.sh ${stamp()}: merged by the merge policy on the host into ${base}${sha ? ` as ${sha.slice(0, 7)}` : ''}. Revert: \`${revert}\`.` });
-  event('auto-merged', { ticket: t.id, status: 'merged', cost_usd: t.cost_usd, detail: `merge ${sha || 'unknown'} into ${base} on the host, ${t.pr}. Revert: ${revert}`, message: `${t.id} is merged on the host by the merge policy: ${t.pr}` });
-  notify('auto-merged', { id: t.id, status: 'merged', reason: `merged into ${base} on the host. Revert: ${revert}`, url: t.pr });
-  setPolicyState(t.id, null);
-  return { sha, base };
+  if (!done.merged) {
+    update(t, {}, { workLog: `- run.sh ${stamp()}: the host accepted the merge of ${t.pr} and completes it later. The merge check marks the ticket merged then.` });
+    return null;
+  }
+  git(['fetch', 'origin', pair.base, '--quiet']);
+  // A host that names no merge commit, or a short hash, is completed from the fetched base.
+  const sha = (done.sha && revParse(done.sha)) || done.sha || (method === 'merge' ? mergeCommitOf(pair.headSha, pair.ref) : null) || '';
+  return { sha, base: pair.base, squash: method === 'squash' };
 }
 
 // The merge policy in the watcher, after the PR feedback of a tick brought the CI states up to date. mode manual does
-// nothing. mode auto merges each pr-open ticket the rules accept: a local PR with the routine of approve, a github or
-// gitlab PR with the host's own merge. A refused ticket waits in the inbox with the reason, logged once per change.
-// A host lookup failure throws HostError, so the host back-off applies. Returns the ids it merged.
+// nothing. mode auto merges each pr-open ticket the rules accept: a local PR with the routine of approve, a host PR
+// with the host's own merge. A refused ticket waits in the inbox with the reason, logged once per change, and the same
+// head and base pair is not tried again. An unreachable host throws HostError, so the host back-off applies. Returns
+// the ids it merged.
 async function autoMerge() {
   const policy = mergePolicy();
   if (policy.mode !== 'auto') return [];
@@ -3751,7 +3824,8 @@ async function autoMerge() {
       }
       continue;
     }
-    const attempt = `${headOf(t.id)}:${git(['rev-parse', baseRef()]).out}`;
+    const pair = mergePair(t);
+    const attempt = pairKey(pair);
     if (state?.tried === attempt) continue;
     const lock = takeMergeLock(`merge policy ${t.id}`);
     if (!lock.ok) continue;
@@ -3761,12 +3835,16 @@ async function autoMerge() {
         merged.push(t.id);
       } else {
         repo ??= hostRepo();
-        if (await mergeOnHost(t, repo)) merged.push(t.id);
+        const done = await mergeOnHost(t, repo, pair);
+        if (done) {
+          recordMerge(t, done, true);
+          merged.push(t.id);
+        } else setPolicyState(t.id, { at: stamp(), tried: attempt });
       }
     } catch (error) {
       if (!(error instanceof MergeStop)) throw error;
       mergeStopped(t, error, true);
-      setPolicyState(t.id, { why: error.message.split('\n')[0], at: stamp(), tried: attempt });
+      setPolicyState(t.id, { why: error.message.split('\n')[0], at: stamp(), tried: error.pair ?? attempt });
     } finally {
       releaseLock(MERGE_LOCK);
     }

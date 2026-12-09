@@ -658,7 +658,7 @@ A host PR merges on the host. `approve` says so and exits 1: one click on the ho
 ### The merge policy
 
 ```json
-"merge": { "mode": "manual", "protected_paths": [], "require_ci": true }
+"merge": { "mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true }
 ```
 
 `mode` is `manual` by default: the watcher merges nothing. With `auto`, each tick of `run.sh watch`, after the PR feedback, merges every `pr-open` ticket for which all of these hold:
@@ -670,7 +670,6 @@ A host PR merges on the host. `approve` says so and exits 1: one click on the ho
 | Budget | `cost_usd` is not over `budget_usd` |
 | CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
 | Protected paths | No file the branch changes against the base matches a pattern in `protected_paths` |
-| Host | Local mode, or `git_host` is `github` or `gitlab` |
 
 A pattern starts at the repository root. `**` crosses folders, `*` and `?` do not, and a pattern also matches every file below the folder it names. The policy of bmmb:
 
@@ -684,7 +683,20 @@ A pattern starts at the repository root. `**` crosses folders, `*` and `?` do no
 
 A migration, an auth change, a limits change or a payments change always waits for a person. Everything else that passed the gate and CI merges.
 
-How it merges. A local PR goes through the routine of `approve`. A github PR merges with `gh pr merge <number> --merge`, a gitlab MR with `glab mr merge <iid> --yes`: the host's own merge, so its branch protection still applies. Both live in an internal function of `run.sh`, never in a CLI verb. On any other host the PR waits for a person.
+How it merges. A local PR goes through the routine of `approve`. A host PR merges with the host's own merge, through the adapter of its git host, so its branch protection still applies. Each merge names the head commit `run.sh` checked, and the host refuses a branch that moved since:
+
+| git_host | The merge call | The expected head |
+|---|---|---|
+| github | `gh pr merge <number> --merge` or `--squash` | `--match-head-commit <sha>` |
+| gitlab | `PUT /projects/:id/merge_requests/:iid/merge` through `glab api` | `sha` |
+| azure | `PATCH .../pullRequests/<id>` with status `completed` through `az devops invoke` | `lastMergeSourceCommit` |
+| bitbucket (Cloud) | `POST .../pullrequests/<id>/merge` | the head is compared right before the call |
+| bitbucket (Data Center) | `POST .../pull-requests/<id>/merge?version=<n>` | the head is compared first, and `version` refuses a push after that |
+| gitea | `POST .../pulls/<index>/merge` | `head_commit_id` |
+
+`method` picks how the host merges: `merge`, the default, makes a merge commit, and `squash` one squashed commit. A local PR always gets a merge commit. No call deletes the branch. The calls live in the adapters inside `run.sh`, never in a CLI verb.
+
+A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The same branch head and base pair is never sent again, so a refusal is no loop.
 
 What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
 
@@ -948,7 +960,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 | /factory:init check | Check that the plugin is enabled | No separate check | The command exists only while the plugin is enabled |
 | Promotion | A5: the retro opens a promotion PR | The retro prints the commands (B6.7) | B6.7 step 4: a person checks the draft for client data first |
 | Orchestration | A person runs `run.sh` and `/factory:retro` after each merge (B8) | `run.sh watch`: a fixed loop that reconciles sessions after a crash, checks merges, pulls the main checkout, routes PR feedback back to the ticket, starts retros through `run.sh retro` and fills free slots, within a daily spending cap | `run.sh` stopped at "no startable ticket left", and every merge, CI failure and review comment needed a person to rerun it |
-| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on github and gitlab. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
+| Merging | A human merges every PR (A5, B8) | `run.sh approve` merges a local PR with one command, after a test run on the merge result. The merge policy, off by default, lets `run.sh watch` merge what passes fixed rules, with the host's own merge on every git host. No agent and no session can merge | The person asked for an autopilot: every merge was a set of hand-typed git commands, and a clean PR waited for a person who only clicked |
 
 ## Known limits
 

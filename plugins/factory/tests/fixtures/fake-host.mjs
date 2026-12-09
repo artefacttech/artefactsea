@@ -2,11 +2,13 @@
 //   node fake-host.mjs <gh|glab|az> <args...>   acts as that CLI
 //   startServer()                               serves the Bitbucket Cloud, Bitbucket Data Center and Gitea REST APIs
 //                                               from the state file set with use(file)
-// State: { web, down, prs: [{ number, branch, base, state: OPEN|MERGED|CLOSED, title, body, mergeable: true|false|null,
-//          checks: [{ name, outcome: pass|fail|pending|skip, url }] }],
+// State: { web, down, refuse_merge, prs: [{ number, branch, base, state: OPEN|MERGED|CLOSED, title, body,
+//          mergeable: true|false|null, checks: [{ name, outcome: pass|fail|pending|skip, url }], head, merge_refusal }],
 //          comments: [{ id, pr, author, path, line, body, resolved }], calls: [] }
-// down: true makes every CLI call fail as on a network error and every REST call answer HTTP 503. refuse_merge: a
-// text, makes gh pr merge and glab mr merge fail with it, as branch protection does.
+// down: true makes every CLI call fail as on a network error and every REST call answer HTTP 503.
+// A merge succeeds only with the PR's head sha (head, default abc<n>def): it sets state MERGED, merged_head, merged_with
+// and merge_commit, and counts merge_attempts. merge_refusal, or refuse_merge for every PR, makes the host refuse it
+// with that text, as branch protection does.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +28,18 @@ function add(state, pr) {
 }
 
 const commentsOf = (state, n) => state.comments.filter((c) => c.pr === n);
-const sha = (p) => `abc${p.number}def`;
+const sha = (p) => p.head ?? `abc${p.number}def`;
+const mergeCommit = (p) => `${'f'.repeat(32)}${String(p.number).padStart(8, '0')}`;
+
+// The host's merge: null when it merged, else the refusal.
+function merge(state, p, head, method) {
+  p.merge_attempts = (p.merge_attempts ?? 0) + 1;
+  const refusal = p.merge_refusal ?? state.refuse_merge;
+  if (refusal) return refusal;
+  if (head !== sha(p)) return `the head moved: expected ${head}, the branch is at ${sha(p)}`;
+  Object.assign(p, { state: 'MERGED', merged_head: head, merged_with: method, merge_commit: mergeCommit(p) });
+  return null;
+}
 const checksOf = (p) => p.checks ?? [];
 const buildId = (p, i) => p.number * 100 + i;
 
@@ -64,6 +77,7 @@ function runCli(cli, args) {
     if (args[0] === 'pr' && args[1] === 'view') {
       const p = find(args[2]);
       if (!p) fail(`GraphQL: Could not resolve to a PullRequest with the number of ${args[2]}. (repository.pullRequest)`);
+      if (opt('json').includes('mergeCommit')) return out({ state: p.state, mergeCommit: p.merge_commit ? { oid: p.merge_commit } : null });
       if (!opt('json').includes('comments')) return out(show(p));
       const general = commentsOf(state, p.number).filter((c) => !c.path);
       return out({
@@ -72,14 +86,13 @@ function runCli(cli, args) {
       });
     }
     if (args[0] === 'pr' && args[1] === 'list') return out(state.prs.filter((p) => p.branch === opt('head')).map(show));
-    // Only the merge policy of run.sh watch calls this. refuse_merge makes the host refuse, as branch protection does.
     if (args[0] === 'pr' && args[1] === 'merge') {
       const p = find(args[2]);
       if (!p || p.state !== 'OPEN') fail(`GraphQL: Pull request #${args[2]} is not open (mergePullRequest)`);
-      if (state.refuse_merge) fail(`X Pull request #${p.number} is not mergeable: ${state.refuse_merge}`);
-      p.state = 'MERGED';
+      const refused = merge(state, p, opt('match-head-commit'), args.includes('--squash') ? 'squash' : args.includes('--merge') ? 'merge' : 'unknown');
       commit();
-      return out(`✓ Merged pull request #${p.number} (${p.title})\n`);
+      if (refused) fail(`X Pull request acme/pilot#${p.number} is not mergeable: ${refused}`);
+      return out(`✓ Merged pull request acme/pilot#${p.number} (${p.title})\n`);
     }
     // gh pr checks prints the JSON and exits 8 while a check is pending and 1 when one failed.
     if (args[0] === 'pr' && args[1] === 'checks') {
@@ -119,15 +132,9 @@ function runCli(cli, args) {
       has_conflicts: p.mergeable === false,
       detailed_merge_status: MERGE_STATUS[p.mergeable] ?? 'checking',
       head_pipeline: pipeline(p),
+      merge_commit_sha: p.merged_with === 'merge' ? p.merge_commit : null,
+      squash_commit_sha: p.merged_with === 'squash' ? p.merge_commit : null,
     });
-    if (args[0] === 'mr' && args[1] === 'merge') {
-      const p = find(args[2]);
-      if (!p || p.state !== 'OPEN') fail(`glab: merge request !${args[2]} is not open`);
-      if (state.refuse_merge) fail(`glab: 405 Method Not Allowed: ${state.refuse_merge}`);
-      p.state = 'MERGED';
-      commit();
-      return out(`✓ Merged !${p.number}\n`);
-    }
     if (args[0] === 'mr' && args[1] === 'create') {
       const p = add(state, { branch: opt('source-branch'), base: opt('target-branch'), title: opt('title'), body: opt('description') });
       commit();
@@ -135,7 +142,17 @@ function runCli(cli, args) {
     }
     if (args[0] === 'api') {
       const endpoint = args.at(-1);
-      let m = /merge_requests\/(\d+)\/discussions/.exec(endpoint);
+      let m = /merge_requests\/(\d+)\/merge\?(.*)$/.exec(endpoint);
+      if (m && opt('method') === 'PUT') {
+        const p = find(m[1]);
+        const q = new URLSearchParams(m[2]);
+        if (q.get('should_remove_source_branch') !== 'false') fail('glab: the fake expects should_remove_source_branch=false');
+        const refused = merge(state, p, q.get('sha'), q.get('squash') === 'true' ? 'squash' : 'merge');
+        commit();
+        if (refused) fail(`glab: 405 Method Not Allowed {"message":"${refused}"}`);
+        return out(show(p));
+      }
+      m = /merge_requests\/(\d+)\/discussions/.exec(endpoint);
       if (m) {
         const notes = commentsOf(state, Number(m[1])).map((c) => ({
           id: c.id,
@@ -170,7 +187,14 @@ function runCli(cli, args) {
   if (cli === 'az') {
     const STATES = { OPEN: 'active', MERGED: 'completed', CLOSED: 'abandoned' };
     const MERGE_STATUS = { true: 'succeeded', false: 'conflicts' };
-    const show = (p) => ({ pullRequestId: p.number, status: STATES[p.state], mergeStatus: MERGE_STATUS[p.mergeable] ?? 'queued', sourceRefName: `refs/heads/${p.branch}`, repository: { webUrl: state.web } });
+    const show = (p) => ({
+      pullRequestId: p.number,
+      status: STATES[p.state],
+      mergeStatus: MERGE_STATUS[p.mergeable] ?? 'queued',
+      sourceRefName: `refs/heads/${p.branch}`,
+      repository: { webUrl: state.web },
+      ...(p.merge_commit ? { lastMergeCommit: { commitId: p.merge_commit } } : {}),
+    });
     const verb = args.slice(0, 3).join(' ');
     if (verb === 'repos pr create') {
       const at = args.indexOf('--description');
@@ -197,6 +221,15 @@ function runCli(cli, args) {
       // A reviewer policy waits for people, not for CI. The adapter leaves it out.
       evaluations.push({ configuration: { type: { id: 'fa4e907d-c16b-4a4c-9dfa-4906e5d171dd', displayName: 'Minimum number of reviewers' }, settings: {} }, status: 'rejected' });
       return out(evaluations);
+    }
+    if (args[0] === 'devops' && args[1] === 'invoke' && opt('resource') === 'pullRequests' && opt('http-method') === 'PATCH') {
+      const p = find(args.find((a) => a.startsWith('pullRequestId=')).split('=')[1]);
+      const body = JSON.parse(readFileSync(opt('in-file'), 'utf8'));
+      if (body.status !== 'completed' || body.completionOptions?.deleteSourceBranch !== false) fail('ERROR: the fake expects status completed and deleteSourceBranch false');
+      const refused = merge(state, p, body.lastMergeSourceCommit?.commitId, body.completionOptions.mergeStrategy === 'squash' ? 'squash' : 'merge');
+      commit();
+      if (refused) fail(`ERROR: TF401027: ${refused}`);
+      return out(show(p));
     }
     if (args[0] === 'devops' && args[1] === 'invoke') {
       const n = Number(args.find((a) => a.startsWith('pullRequestId=')).split('=')[1]);
@@ -234,7 +267,7 @@ export function startServer() {
       if (req.headers.authorization !== AUTH) return send(401, { error: 'unauthorized' });
       const body = raw ? JSON.parse(raw) : null;
       const find = (n) => state.prs.find((p) => p.number === Number(n));
-      const bySha = (value) => state.prs.find((p) => sha(p) === value);
+      const bySha = (value) => state.prs.find((p) => sha(p).startsWith(value));
       const commit = (pr) => {
         save(file, { ...load(file), prs: state.prs });
         return pr;
@@ -261,9 +294,23 @@ export function startServer() {
         if (p.mergeable === false) git.reason = 'conflicts';
         return send(200, { size: 2, values: [{ type: 'pullrequest_state_check', status: 'PASSED', required: true, blocking: true }, git] });
       }
+      // Bitbucket Cloud answers with 12-character hashes.
+      const cloudShow = (p) => ({
+        id: p.number,
+        state: { OPEN: 'OPEN', MERGED: 'MERGED', CLOSED: 'DECLINED' }[p.state],
+        links: { html: { href: `${state.web}/pull-requests/${p.number}` } },
+        source: { branch: { name: p.branch }, commit: { hash: sha(p).slice(0, 12) } },
+        ...(p.merge_commit ? { merge_commit: { hash: p.merge_commit.slice(0, 12) } } : {}),
+      });
+      if ((m = /^\/2\.0\/repositories\/acme\/pilot\/pullrequests\/(\d+)\/merge$/.exec(path)) && req.method === 'POST') {
+        const p = find(m[1]);
+        if (body.close_source_branch !== false) return send(400, { type: 'error', error: { message: 'the fake expects close_source_branch false' } });
+        const refused = merge(state, p, sha(p), body.merge_strategy === 'squash' ? 'squash' : 'merge');
+        commit(p);
+        return refused ? send(400, { type: 'error', error: { message: refused } }) : send(200, cloudShow(p));
+      }
       if ((m = /^\/2\.0\/repositories\/acme\/pilot\/pullrequests(?:\/(\d+))?(\/comments)?$/.exec(path))) {
-        const STATES = { OPEN: 'OPEN', MERGED: 'MERGED', CLOSED: 'DECLINED' };
-        const show = (p) => ({ id: p.number, state: STATES[p.state], links: { html: { href: `${state.web}/pull-requests/${p.number}` } }, source: { branch: { name: p.branch }, commit: { hash: sha(p) } } });
+        const show = cloudShow;
         if (req.method === 'POST' && !m[1]) {
           return send(201, show(commit(add(state, { branch: body.source.branch.name, base: body.destination.branch.name, title: body.title, body: body.description }))));
         }
@@ -292,10 +339,25 @@ export function startServer() {
       }
       if ((m = /^\/rest\/api\/1\.0\/projects\/PRJ\/repos\/pilot\/pull-requests(?:\/(\d+))?(\/activities|\/merge)?$/.exec(path))) {
         const STATES = { OPEN: 'OPEN', MERGED: 'MERGED', CLOSED: 'DECLINED' };
-        const show = (p) => ({ id: p.number, state: STATES[p.state], fromRef: { id: `refs/heads/${p.branch}`, latestCommit: sha(p) }, toRef: { id: `refs/heads/${p.base}` }, links: { self: [{ href: `${state.web}/pull-requests/${p.number}/overview` }] } });
+        const show = (p) => ({
+          id: p.number,
+          version: p.version ?? 0,
+          state: STATES[p.state],
+          fromRef: { id: `refs/heads/${p.branch}`, latestCommit: sha(p) },
+          toRef: { id: `refs/heads/${p.base}` },
+          links: { self: [{ href: `${state.web}/pull-requests/${p.number}/overview` }] },
+          ...(p.merge_commit ? { properties: { mergeCommit: { id: p.merge_commit, displayId: p.merge_commit.slice(0, 11) } } } : {}),
+        });
         if (req.method === 'POST' && !m[1]) {
           if (body.fromRef.repository.slug !== 'pilot' || body.toRef.repository.project.key !== 'PRJ') return send(400, { errors: [{ message: 'bad ref' }] });
           return send(201, show(commit(add(state, { branch: body.fromRef.id.replace('refs/heads/', ''), base: body.toRef.id.replace('refs/heads/', ''), title: body.title, body: body.description }))));
+        }
+        if (m[2] === '/merge' && req.method === 'POST') {
+          const p = find(m[1]);
+          if (url.searchParams.get('version') !== String(p.version ?? 0)) return send(409, { errors: [{ message: 'You are attempting to modify a pull request based on out-of-date information.' }] });
+          const refused = merge(state, p, sha(p), body?.strategyId === 'squash' ? 'squash' : 'merge');
+          commit(p);
+          return refused ? send(409, { errors: [{ message: refused }] }) : send(200, show(p));
         }
         if (m[2] === '/merge') {
           const p = find(m[1]);
@@ -323,6 +385,15 @@ export function startServer() {
         const statuses = checksOf(bySha(m[1])).map((c) => ({ context: c.name, status: STATUS[c.outcome], target_url: c.url }));
         return send(200, { state: statuses.length ? 'pending' : '', statuses, total_count: statuses.length, sha: m[1] });
       }
+      if ((m = /^\/api\/v1\/repos\/acme\/pilot\/pulls\/(\d+)\/merge$/.exec(path)) && req.method === 'POST') {
+        const p = find(m[1]);
+        if (body.delete_branch_after_merge !== false) return send(422, { message: 'the fake expects delete_branch_after_merge false' });
+        const refused = merge(state, p, body.head_commit_id, body.do);
+        commit(p);
+        if (refused) return send(405, { message: refused });
+        res.writeHead(200);
+        return res.end();
+      }
       if ((m = /^\/api\/v1\/repos\/acme\/pilot\/(pulls|issues)(?:\/(\d+))?(\/reviews(?:\/(\d+)\/comments)?|\/comments)?$/.exec(path))) {
         const show = (p) => ({
           number: p.number,
@@ -331,6 +402,7 @@ export function startServer() {
           mergeable: p.mergeable === true,
           html_url: `${state.web}/pulls/${p.number}`,
           head: { ref: p.branch, sha: sha(p) },
+          merge_commit_sha: p.merge_commit ?? null,
         });
         const n = Number(m[2]);
         const notes = commentsOf(state, n);

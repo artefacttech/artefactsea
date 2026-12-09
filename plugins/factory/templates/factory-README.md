@@ -68,7 +68,7 @@ A person merges what the merge policy leaves, handles `needs-human` tickets and 
 ## Merging
 
 - `factory/run.sh approve <id>` merges a local PR with one command. It rebases the branch when the base moved, runs the full test command on the merge result in a temporary worktree, merges with `--no-ff`, pushes the base when an origin exists, and marks the ticket merged. A failing test run stops it and changes nothing. A host PR merges with one click on the host.
-- The merge policy in `factory/config.json`: `"merge": {"mode": "manual", "protected_paths": [], "require_ci": true}`. With `"mode": "auto"` the watcher merges every open PR whose last gate round passed, whose CI is green or none, whose budget and gate rounds hold, and which changes no protected path. It merges local PRs like `approve`, and github and gitlab PRs with the host's own merge. The rest waits in the inbox with the reason.
+- The merge policy in `factory/config.json`: `"merge": {"mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true}`. With `"mode": "auto"` the watcher merges every open PR whose last gate round passed, whose CI is green or none, whose budget and gate rounds hold, and which changes no protected path. It merges local PRs like `approve`, and host PRs with the host's own merge on any git host, naming the head it checked so the host refuses a branch that moved. `"method": "squash"` squashes host PRs. A host that refuses waits in the inbox with its reason, and the same head is not tried again. The rest waits in the inbox with the reason.
 - `factory/run.sh digest [--since <ISO time>]` lists the automatic merges of the last 24 hours, each with its `git revert -m 1 <merge commit>` command.
 - No agent and no session can merge.
 
@@ -87,7 +87,7 @@ They only read files. They do not run inside a factory session.
 
 ## Git host
 
-`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge, or the merge policy of the watcher does on github and gitlab.
+`git_host` in `factory/config.json` is `github`, `gitlab`, `bitbucket`, `azure` or `gitea`. `git_host_url` holds the base URL of a self-hosted or enterprise host. Agents and skills reach the host only through `factory/run.sh pr create`, `pr view`, `pr checks` and `pr comments`. None of them can merge, close, approve or delete. You merge, or the merge policy of the watcher does.
 
 ## Status values
 

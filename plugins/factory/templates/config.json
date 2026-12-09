@@ -49,6 +49,7 @@
   "read_roots": [],
   "merge": {
     "mode": "manual",
+    "method": "merge",
     "protected_paths": [],
     "require_ci": true
   },

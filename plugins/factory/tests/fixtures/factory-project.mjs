@@ -170,15 +170,18 @@ export function localPr(p, id, files, { verdicts = ['PASS', 'PASS', 'PASS', 'ACC
   return branch(p, id, files, { worktree });
 }
 
-// A ticket with an open PR on the host: the fake host knows the PR with its checks, and the branch exists locally.
+// A ticket with an open PR on the host: the branch exists locally and on origin, as a session pushed it, and the fake
+// host knows the PR with its checks and that head. Returns the head.
 export function hostPr(p, id, files, { checks = [{ name: 'unit', outcome: 'pass', url: 'https://ci.example/unit' }], verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], fields = {} } = {}) {
   const n = Number(id.slice(2));
-  const state = JSON.parse(readFileSync(p.state, 'utf8'));
-  state.prs.push({ number: n, branch: `factory/${id}`, base: 'main', state: 'OPEN', title: `${id}: ticket`, mergeable: true, checks });
-  writeFileSync(p.state, JSON.stringify(state));
   ticket(p, id, { status: 'pr-open', pr: p.pr(n), cost_usd: '0.50', ...fields });
   gate(p, id, 1, ...verdicts);
-  return branch(p, id, files);
+  const head = branch(p, id, files);
+  if (existsSync(p.origin)) run('git', ['push', '-q', 'origin', `factory/${id}`], p.home);
+  const state = JSON.parse(readFileSync(p.state, 'utf8'));
+  state.prs.push({ number: n, branch: `factory/${id}`, base: 'main', state: 'OPEN', title: `${id}: ticket`, mergeable: true, checks, head });
+  writeFileSync(p.state, JSON.stringify(state));
+  return head;
 }
 
 // A commit on the base, pushed to origin: the base moves under the open PRs.

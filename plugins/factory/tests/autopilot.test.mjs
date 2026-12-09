@@ -217,7 +217,7 @@ test('the merge policy holds a protected path, a failed gate round, an over-budg
   assert.ok(!eventsOf(q).some((e) => /merge/.test(e.event)));
 });
 
-test('the merge policy merges a green github PR with the host merge, holds red and pending CI, and a failed merge is not retried', () => {
+test('the merge policy merges a green github PR with the host merge and its tested head, holds red and pending CI, and a refused merge is not retried', () => {
   const failed = { name: 'unit', outcome: 'fail', url: 'https://ci.example/3/unit' };
   const p = project({ config: AUTO() });
   hostPr(p, 'T-003', { 'src/a.js': 'a\n' }, { checks: [failed] });
@@ -226,20 +226,21 @@ test('the merge policy merges a green github PR with the host merge, holds red a
   ticket(p, 'T-003', { status: 'pr-open', pr: p.pr(3), cost_usd: '0.50', feedback_fp: `[${fp}]` });
   gate(p, 'T-003', 1, 'PASS', 'PASS', 'PASS', 'ACCEPT');
   hostPr(p, 'T-007', { 'src/b.js': 'b\n' }, { checks: [{ name: 'unit', outcome: 'pending', url: 'https://ci.example/7/unit' }] });
-  hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  const head = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
   const r = factory(p, ['watch', '--once']);
   assert.equal(r.status, 0, r.stderr);
   const merges = hostCalls(p).filter((c) => c.args[1] === 'merge');
-  assert.deepEqual(merges.map((c) => c.args), [['pr', 'merge', '8', '--repo=github.com/acme/pilot', '--merge']]);
+  assert.deepEqual(merges.map((c) => c.args), [['pr', 'merge', '8', '--repo=github.com/acme/pilot', '--merge', `--match-head-commit=${head}`]]);
   assert.equal(merges[0].env.GH_PROMPT_DISABLED, '1');
-  assert.equal(field(p, 'T-008', 'status'), 'merged', 'the merge check saw the host merge');
-  assert.ok(eventsOf(p).some((e) => e.event === 'auto-merged' && e.ticket === 'T-008' && /^merge \S+ into main on the host, https:\/\/github\.com\/acme\/pilot\/pull\/8\. Revert: /.test(e.detail)));
+  assert.equal(field(p, 'T-008', 'status'), 'merged');
+  const commit = JSON.parse(readFileSync(p.state, 'utf8')).prs.find((x) => x.number === 8).merge_commit;
+  assert.ok(eventsOf(p).some((e) => e.event === 'auto-merged' && e.ticket === 'T-008' && e.detail === `merge ${commit} into main on the host, https://github.com/acme/pilot/pull/8. Revert: git revert -m 1 ${commit}`));
   assert.ok(notified(p).some((line) => line.startsWith('auto-merged|T-008|')));
   const held = Object.fromEntries(eventsOf(p).filter((e) => e.event === 'merge-held').map((e) => [e.ticket, e.detail]));
   assert.equal(held['T-003'], 'CI is red');
   assert.equal(held['T-007'], 'CI is pending, and require_ci needs green or none');
 
-  // The host refuses: the ticket waits with the reason, and the same head is not tried again.
+  // The host refuses: the ticket waits with the reason, and the same head and base pair is not tried again.
   const q = project({ config: AUTO() });
   hostPr(q, 'T-008', { 'src/c.js': 'c\n' });
   writeFileSync(q.state, JSON.stringify({ ...JSON.parse(readFileSync(q.state, 'utf8')), refuse_merge: 'the base branch requires 1 approving review' }));
@@ -248,24 +249,42 @@ test('the merge policy merges a green github PR with the host merge, holds red a
   assert.equal(hostCalls(q).filter((c) => c.args[1] === 'merge').length, 1, 'no second try on the same head');
   assert.equal(field(q, 'T-008', 'status'), 'pr-open');
   assert.match(JSON.parse(factory(q, ['inbox', '--json']).stdout).items[0].reason, /Not merged automatically: the host refused the merge: .*requires 1 approving review\.$/);
+  assert.ok(!eventsOf(q).some((e) => e.event === 'host-failure'), 'a refusal is no host failure');
 });
 
-test('the merge policy merges a gitlab MR with glab, and on any other host the PR falls back to the review queue', () => {
-  const p = project({ host: 'gitlab', config: AUTO() });
-  hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+test('an unreachable host during the merge is a host failure that backs off, not a refusal, and a later tick merges', () => {
+  const p = project({ config: AUTO({ method: 'squash' }) });
+  const head = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  // The PR reads fine, then the host goes away at the merge: gh pr merge fails as on a network error.
+  const state = JSON.parse(readFileSync(p.state, 'utf8'));
+  writeFileSync(p.state, JSON.stringify({ ...state, refuse_merge: 'error connecting to api.github.com: dial tcp: i/o timeout' }));
   assert.equal(factory(p, ['watch', '--once']).status, 0);
-  assert.deepEqual(hostCalls(p).filter((c) => c.args[1] === 'merge').map((c) => c.args), [['mr', 'merge', '8', '--repo=group/sub/pilot', '--yes']]);
+  assert.equal(field(p, 'T-008', 'status'), 'pr-open');
+  assert.ok(eventsOf(p).some((e) => e.event === 'host-failure' && /i\/o timeout/.test(e.detail)), 'the watcher backs off');
+  assert.equal(JSON.parse(readFileSync(join(p.home, 'factory/.sessions/watch-state.json'), 'utf8')).merge_policy?.['T-008']?.tried, undefined, 'no pair is remembered as refused');
+
+  writeFileSync(p.state, JSON.stringify({ ...JSON.parse(readFileSync(p.state, 'utf8')), refuse_merge: null }));
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  const pr = JSON.parse(readFileSync(p.state, 'utf8')).prs.find((x) => x.number === 8);
+  assert.deepEqual([pr.state, pr.merged_head, pr.merged_with], ['MERGED', head, 'squash'], 'merge.method squash');
+  assert.match(ticketText(p, 'T-008'), new RegExp(`Revert: \`git revert ${pr.merge_commit}\``), 'a squash commit reverts without -m');
+});
+
+test('the merge policy merges a gitlab MR and an azure PR through their adapters, each with the tested head', () => {
+  const p = project({ host: 'gitlab', config: AUTO() });
+  const head = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  const put = hostCalls(p).filter((c) => c.args.includes('--method=PUT')).map((c) => c.args);
+  assert.deepEqual(put, [['api', '--hostname=gitlab.acme.io', '--method=PUT', `projects/group%2Fsub%2Fpilot/merge_requests/8/merge?sha=${head}&squash=false&should_remove_source_branch=false`]]);
   assert.equal(field(p, 'T-008', 'status'), 'merged');
 
   const q = project({ host: 'azure', config: AUTO() });
-  hostPr(q, 'T-008', { 'src/c.js': 'c\n' });
+  const azureHead = hostPr(q, 'T-008', { 'src/c.js': 'c\n' });
   const r = factory(q, ['watch', '--once']);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(field(q, 'T-008', 'status'), 'pr-open');
-  assert.ok(!hostCalls(q).some((c) => c.args.includes('merge') || c.args.includes('update')), 'no host merge on azure');
-  const item = JSON.parse(factory(q, ['inbox', '--json']).stdout).items[0];
-  assert.equal(item.kind, 'review');
-  assert.match(item.reason, /Not merged automatically: the merge policy merges on github and gitlab only, so merge it on azure: one click\.$/);
+  assert.equal(field(q, 'T-008', 'status'), 'merged');
+  assert.ok(hostCalls(q).some((c) => c.args.includes('--http-method=PATCH') && c.args.includes('pullRequestId=8')), 'az devops invoke completes the PR');
+  assert.equal(JSON.parse(readFileSync(q.state, 'utf8')).prs.find((x) => x.number === 8).merged_head, azureHead);
 });
 
 // ---------- open and console ----------

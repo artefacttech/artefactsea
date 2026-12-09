@@ -305,35 +305,12 @@ test('the pr verbs have no merge, close, approve or delete, and only approve and
     assert.equal(r.status, 2, verb);
     assert.match(r.stderr, /^usage: factory\/run\.sh pr create/);
   }
-  assert.equal(hostState(p).calls.length, 0);
-  // The checkout sync fast-forwards the local default branch to origin. That one local git call merges no PR.
-  const fastForward = "git(['merge', '--ff-only', '--quiet', target])";
+  assert.equal(hostState(p).calls.length, 0, 'agents reach the host only through the pr verbs, and none of them merges');
+  // One caller chain reaches an adapter's merge: mergeOnHost, from the merge policy and approve. No pr verb reaches it.
   const source = readFileSync(join(plugin, 'templates/run.sh'), 'utf8');
-  assert.equal(source.split(fastForward).length, 2, 'the checkout sync has exactly one fast-forward call');
-  // Bitbucket Data Center reports mergeability on GET .../pull-requests/{id}/merge. A POST there would merge.
-  const mergeCheck = "request('GET', `${path}/pull-requests/${pr.number}/merge`)";
-  assert.equal(source.split(mergeCheck).length, 2, 'the Data Center merge check is one GET');
-  // The merges of 1.4: the local merge of approve and the merge policy, the fast-forward of a base without an origin,
-  // and the host's own merge on github and gitlab, which only the merge policy of the watcher calls.
-  const merges = [
-    "git(['merge', '--no-ff', '-m', mergeMessage(t.id, base), head], dir)",
-    "git(['merge', '--ff-only', '--quiet', sha], at)",
-    "cli('gh', ['pr', 'merge', String(number)",
-    "cli('glab', ['mr', 'merge', String(number)",
-  ];
-  let rest = source.replace(fastForward, '').replace(mergeCheck, '');
-  for (const call of merges) {
-    assert.equal(rest.split(call).length, 2, `one call: ${call}`);
-    rest = rest.replace(call, '');
-  }
-  assert.doesNotMatch(rest, /'merge'|"merge"|set-vote|--status=completed|\/merge\b/, 'no adapter and no verb calls another merge');
-  // One caller chain each: hostMerge from mergeOnHost, mergeOnHost from autoMerge, autoMerge from the watcher tick,
-  // mergeLocal from approve and autoMerge. No pr verb reaches them.
   const count = (text) => source.split(text).length - 1;
-  assert.deepEqual([count('hostMerge('), count('mergeOnHost('), count('autoMerge()'), count('mergeLocal(')], [2, 2, 2, 3]);
-  assert.match(source, /async function autoMerge\(\)[^]*?\n}\n/);
-  assert.match(source, /const hostWork = async \(\) => \{[^]*await autoMerge\(\)[^]*?\n {2}\};/);
-  assert.doesNotMatch(/async function pr\(\[verb, \.\.\.args\]\) \{[^]*?\n}\n/.exec(source)[0], /\bmerge\b|hostMerge|mergeLocal|mergeOnHost|autoMerge/, 'the pr verbs never reach a merge');
+  assert.equal(count('host.merge('), 1, 'mergeOnHost is the one caller of an adapter merge');
+  assert.doesNotMatch(/async function pr\(\[verb, \.\.\.args\]\) \{[^]*?\n}\n/.exec(source)[0], /\bmerge\b|mergeLocal|mergeOnHost|autoMerge|approve/, 'the pr verbs never reach a merge');
 });
 
 test('a PR URL on another host or of another repository is refused before any call', () => {
@@ -434,3 +411,83 @@ test('the merge check finds a merge through the Gitea REST adapter', async () =>
     await server.close();
   }
 });
+
+// A real origin for the merge tests: the base and one branch per name, each with its own file. Returns the head shas.
+function withOrigin(p, remote, branches) {
+  const origin = join(p.base, 'origin.git');
+  git(p.base, 'init', '-q', '--bare', '-b', 'main', origin);
+  git(p.home, 'config', '--unset', `url.${join(p.base, 'nowhere.git')}.insteadOf`);
+  git(p.home, 'config', `url.${origin}.insteadOf`, remote);
+  writeFileSync(join(p.home, '.gitignore'), 'factory/tickets/T-*.md\nfactory/logs/\nfactory/.sessions/\nfactory/BOARD.md\n.env\n');
+  git(p.home, 'add', '-A');
+  git(p.home, 'commit', '-q', '-m', 'baseline');
+  git(p.home, 'push', '-q', 'origin', 'main');
+  const heads = {};
+  for (const branch of branches) {
+    git(p.home, 'switch', '-q', '-c', branch, 'main');
+    writeFileSync(join(p.home, `${branch.replace('/', '-')}.txt`), `${branch}\n`);
+    git(p.home, 'add', '-A');
+    git(p.home, 'commit', '-q', '-m', `feat: ${branch}`);
+    git(p.home, 'push', '-q', 'origin', branch);
+    heads[branch] = git(p.home, 'rev-parse', 'HEAD');
+    git(p.home, 'switch', '-q', 'main');
+  }
+  return heads;
+}
+
+const GATE = '\n## Gate results\n### Round 1\n- reviewer: PASS\n- security: PASS\n- qa: PASS\n- po: ACCEPT\nFindings: none\n';
+const REFUSAL = 'At least 1 approving review is required by reviewers with write access.';
+
+for (const host of HOSTS) {
+  test(`${host.name}: the merge policy holds a refused PR and a moved head without a retry, then merges the head that moved on with that head`, async () => {
+    await withHost(host, async (p, { pr, extra }) => {
+      const config = JSON.parse(readFileSync(join(p.home, 'factory/config.json'), 'utf8'));
+      Object.assign(config, { auto_retro: false, commands: { install: '', test: 'true', lint: '', build: '' }, merge: { mode: 'auto', protected_paths: [], require_ci: true } });
+      writeFileSync(join(p.home, 'factory/config.json'), JSON.stringify(config, null, 2));
+      const heads = withOrigin(p, git(p.home, 'config', '--get', 'remote.origin.url'), ['factory/T-010', 'factory/T-011']);
+      const state = hostState(p);
+      const open = (number, fields) => ({ number, branch: `factory/T-0${number}`, base: 'main', state: 'OPEN', title: `T-0${number}`, mergeable: true, checks: [], ...fields });
+      // PR 10: branch protection refuses it. PR 11: the host has a head the factory never saw.
+      state.prs.push(open(10, { head: heads['factory/T-010'], merge_refusal: REFUSAL }), open(11, { head: 'f00d'.repeat(10) }));
+      writeFileSync(p.state, JSON.stringify(state));
+      for (const [id, n] of [['T-010', 10], ['T-011', 11]]) {
+        ticket(p, id, { status: 'pr-open', pr: pr(n), ci: 'none' });
+        const file = join(p.home, 'factory/tickets', `${id}.md`);
+        writeFileSync(file, readFileSync(file, 'utf8').replace(/\n## Gate results\n[^]*?(?=\n## )/, GATE));
+      }
+      const watch = () => factory(p, ['watch', '--once'], { ...extra, FACTORY_WATCH_SECONDS: '1' });
+      const prOf = (n) => hostState(p).prs.find((x) => x.number === n);
+
+      const r = await watch();
+      assert.equal(r.status, 0, r.stderr);
+      for (const [id, n] of [['T-010', 10], ['T-011', 11]]) assert.deepEqual([prOf(n).state, field(p, id, 'status')], ['OPEN', 'pr-open'], id);
+      // Bitbucket's merge takes no expected head, so its adapter compares the head first and never sends the merge.
+      const tries = [prOf(10).merge_attempts, prOf(11).merge_attempts];
+      assert.deepEqual(tries, [1, host.name.startsWith('bitbucket') ? undefined : 1]);
+      const stopped = Object.fromEntries(
+        readFileSync(join(p.home, 'factory/logs/events.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter((e) => e.event === 'merge-stopped').map((e) => [e.ticket, e.detail]),
+      );
+      assert.ok(stopped['T-010'].includes(REFUSAL), stopped['T-010']);
+      assert.match(stopped['T-011'], /moved/, 'the host refused a head that is not the checked one');
+
+      assert.equal((await watch()).status, 0);
+      assert.deepEqual([prOf(10).merge_attempts, prOf(11).merge_attempts], tries, 'a refused head and base pair is not sent again');
+
+      // The branch moves on for real: a new push, which the host shows. The new pair merges with that head.
+      git(p.home, 'switch', '-q', 'factory/T-011');
+      writeFileSync(join(p.home, 'more.txt'), 'more\n');
+      git(p.home, 'add', 'more.txt');
+      git(p.home, 'commit', '-q', '-m', 'feat: more');
+      git(p.home, 'push', '-q', 'origin', 'factory/T-011');
+      const moved = git(p.home, 'rev-parse', 'HEAD');
+      git(p.home, 'switch', '-q', 'main');
+      const later = hostState(p);
+      later.prs.find((x) => x.number === 11).head = moved;
+      writeFileSync(p.state, JSON.stringify(later));
+      assert.equal((await watch()).status, 0);
+      assert.deepEqual([prOf(11).state, prOf(11).merged_head, prOf(11).merged_with, field(p, 'T-011', 'status')], ['MERGED', moved, 'merge', 'merged']);
+      assert.match(readFileSync(join(p.home, 'factory/tickets/T-011.md'), 'utf8'), /merged by the merge policy on the host into main as f{7}/, 'the merge commit the host reported');
+      assert.equal(prOf(10).merge_attempts, 1);
+    });
+  });
+}

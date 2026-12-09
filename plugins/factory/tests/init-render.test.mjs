@@ -153,7 +153,7 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(config.git_host, 'github');
   assert.equal(config.git_host_url, '', 'github.com needs no base URL');
   assert.deepEqual(config.commands, { ...FACTS.commands, test_fast: '', test_targeted: [], typecheck: '' });
-  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', protected_paths: [], require_ci: true }], 'the runner keys and the merge policy, manual by default');
+  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true }], 'the runner keys and the merge policy, manual by default');
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
   assert.deepEqual(
@@ -381,9 +381,14 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
   assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
   assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
-  assert.deepEqual(upgraded.merge, { mode: 'manual', protected_paths: [], require_ci: true }, 'the merge policy arrives manual');
+  assert.deepEqual(upgraded.merge, { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true }, 'the merge policy arrives manual');
   assert.deepEqual([upgraded.read_roots, upgraded.commands.test_targeted, upgraded.commands.typecheck, upgraded.commands.test_fast], [[], [], '', 'npm run test:unit']);
   assert.equal(run(root,{ facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
+
+  // A 1.4 project's own merge block keeps its values and gets the method.
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify({ ...readJson(root, 'factory/config.json'), merge: { mode: 'auto', protected_paths: ['db/**'], require_ci: false } }, null, 2));
+  run(root, { facts: null, args: ['--mode', 'upgrade'] });
+  assert.deepEqual(readJson(root, 'factory/config.json').merge, { mode: 'auto', protected_paths: ['db/**'], require_ci: false, method: 'merge' });
 
   // Without factory/logs/ in .gitignore, the event log gets its own line.
   writeFileSync(join(root, '.gitignore'), 'node_modules/\n');
