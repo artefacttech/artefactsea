@@ -51,6 +51,7 @@ const TREE = [
   'factory/standard-check.mjs',
   'factory/monitor.mjs',
   'factory/doctor.mjs',
+  'factory/confine.mjs',
   'factory/standard-baseline.json',
   'factory/launchd/factory-watch.plist',
   'factory/usage.csv',
@@ -64,7 +65,7 @@ const TREE = [
 ];
 const IGNORED = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', 'factory/.machine.json', '.env'];
 // Copies that keep run-time placeholders: run.sh fills them per ticket session, and per print of the launchd agent.
-const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json', 'factory/launchd/factory-watch.plist']);
+const RUNTIME_PLACEHOLDERS = new Set(['factory/run.sh', 'factory/session-settings.json', 'factory/confine.mjs', 'factory/launchd/factory-watch.plist']);
 
 function git(root, ...args) {
   const r = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -292,6 +293,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   writeFileSync(join(root, 'factory/run.sh'), '#!/bin/sh\n# factory/run.sh from the factory plugin 1.0.0.\n');
   rmSync(join(root, 'factory/standard-check.mjs'));
   rmSync(join(root, 'factory/monitor.mjs'));
+  rmSync(join(root, 'factory/confine.mjs'));
   rmSync(join(root, 'factory/launchd'), { recursive: true });
   const settings = readJson(root, '.claude/settings.json');
   settings.permissions.allow.push('Bash(make deploy-preview)');
@@ -303,7 +305,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   delete config.standard;
   delete config.codegraph_update_command;
   delete config.git_host_url;
-  for (const key of ['watch_interval_seconds', 'auto_retro', 'retro_budget_usd', 'notify_command', 'session_bash']) delete config[key];
+  for (const key of ['watch_interval_seconds', 'auto_retro', 'retro_budget_usd', 'notify_command', 'session_bash', 'confine_tests']) delete config[key];
   config.budgets_usd.small = 9;
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   writeFileSync(join(root, 'factory/integrations/board_sync.sh'), '#!/bin/sh\ncurl https://jira.example.com\n');
@@ -347,6 +349,10 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   );
   assert.equal(r.verbs['factory/launchd/factory-watch.plist'], 'created', 'and the launchd template');
   assert.equal(r.verbs['factory/monitor.mjs'], 'created', 'a 1.3 project gets the monitor');
+  assert.equal(r.verbs['factory/confine.mjs'], 'created', 'a 1.4 project gets the sandbox for the tests of ticket branches');
+  assert.equal(read(root, 'factory/confine.mjs'), template('templates/confine.mjs'));
+  assert.equal(upgraded.confine_tests, 'prefer');
+  assert.match(r.stdout, /^render: factory\/config\.json got "confine_tests": "prefer": .* Set it to "require" .* or "off" /m);
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
   assert.equal(upgraded.session_bash, 'sandbox', 'a sandboxed project gets session_bash');
   assert.match(r.stdout, /render: factory\/config\.json got "session_bash": "sandbox": a sandboxed session now runs any Bash command the sandbox holds without an allow rule\..* Set it to "allowlist"/);
@@ -357,7 +363,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   const again = run(root, { facts: null, args: ['--mode', 'upgrade'] });
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(new Set(Object.values(again.verbs)), new Set(['kept']));
-  assert.doesNotMatch(again.stdout, /gate_evidence/, 'the key is there now: no second note');
+  assert.doesNotMatch(again.stdout, /gate_evidence|confine_tests/, 'the keys are there now: no second note');
 });
 
 test('--mode upgrade appends the runtime lines an older .gitignore lacks and adds the 1.3 config keys', () => {

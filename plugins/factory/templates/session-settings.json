@@ -20,6 +20,7 @@
       "Edit(/{{ROOT}}/.claude/**)",
       "Edit(/{{ROOT}}/vendor/**)",
       "Edit(/{{ROOT}}/factory/run.sh)",
+      "Edit(/{{ROOT}}/factory/confine.mjs)",
       "Edit(/{{ROOT}}/factory/config.json)",
       "Edit(/{{ROOT}}/factory/prices.json)",
       "Edit(/{{ROOT}}/factory/usage.csv)",
