@@ -459,6 +459,11 @@ test('run.sh env need leaves the sandbox only as a bare command with the absolut
     assert.equal(result.status, 2, command);
     assert.match(result.stderr, /as a command on its own/);
   }
+  for (const command of [`${need} $(touch ~/x)`, `${need} \`id\``, `${need} postgres extra`, `${need} "postgres"`]) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /with one kind such as postgres and nothing after it/);
+  }
   const spoofed = bash(f, `FACTORY_TICKET=T-002 ${need} postgres`);
   assert.equal(spoofed.status, 2);
   assert.match(spoofed.stderr, /without a variable assignment in front of it/);

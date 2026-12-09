@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STARTABLE, envName, envPlan, serviceKind, slotPort, urlKind } from '../templates/services.mjs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { STARTABLE, envName, envPlan, serviceKind, slotPort, slotServiceEnv, urlKind } from '../templates/services.mjs';
 
 // The ladder of `run.sh env need` as a pure function of the facts run.sh probes, and the table it shares with the doctor.
 const facts = (over = {}) => ({ platform: 'darwin', record: null, configured: [], compose: null, docker: 'up', local: false, failed: {}, ...over });
@@ -52,4 +55,19 @@ test('the URL names the kind, the variable follows the env example, and each kin
   assert.equal(envName('redis', { DB_URL: '' }), 'REDIS_URL', 'a database key is no redis key');
   assert.deepEqual(STARTABLE.map((kind) => slotPort(kind, 3101)), [23101, 33101, 43101, 53101]);
   assert.equal(slotPort('mongo', 16000), null);
+  assert.equal(envName('mongo', { MONGO_INITDB_ROOT_PASSWORD: 'x', MONGO_URL: '' }), 'MONGO_URL', 'a password is no URL');
+});
+
+test('a slot\'s tests get the variables of its finished services, and a sandbox opening only for what run.sh started', () => {
+  const home = mkdtempSync(join(tmpdir(), 'factory-services-'));
+  mkdirSync(join(home, 'factory/.sessions'), { recursive: true });
+  const record = (slot, kind, port, extra) => ({ ticket: 'T-001', slot, kind, how: 'docker', host: '127.0.0.1', port, env: { [`${kind.toUpperCase()}_URL`]: `${kind}://127.0.0.1:${port}` }, started_at: 't', stop: { container: kind }, ...extra });
+  const services = [
+    record(1, 'postgres', 23101),
+    record(1, 'redis', 6379, { how: 'existing', stop: null }),
+    record(1, 'mongo', 53101, { started_at: null }),
+    record(2, 'mysql', 33102),
+  ];
+  writeFileSync(join(home, 'factory/.sessions/services.json'), JSON.stringify({ services, learned: [] }));
+  assert.deepEqual(slotServiceEnv(home, 1), { env: { POSTGRES_URL: 'postgres://127.0.0.1:23101', REDIS_URL: 'redis://127.0.0.1:6379' }, ports: [23101] });
 });

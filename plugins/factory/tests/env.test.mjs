@@ -1,6 +1,6 @@
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
@@ -134,10 +134,12 @@ test('compose: the compose service of the main checkout runs per slot with its o
   assert.match(project_, /^factory-pilot-[0-9a-f]{6}-postgres-slot2$/);
   assert.deepEqual(up.slice(up.indexOf('up')), ['up', '-d', '--no-deps', '--no-build', 'db']);
   assert.equal(up[up.indexOf('-f') + 1], join(p.home, 'docker-compose.yml'), 'the main checkout\'s file, never the worktree\'s');
-  assert.equal(
-    dockerState(p).projects[project_].override,
-    'services:\n  "db":\n    ports: !override\n      - "127.0.0.1:23102:5432"\n    container_name: !reset null\n    environment:\n      POSTGRES_DB: "app"\n',
-  );
+  const override = dockerState(p).projects[project_].override;
+  assert.match(override, /^services:\n  "db":\n    ports: !override\n      - "127\.0\.0\.1:23102:5432"\n/);
+  for (const reset of ['container_name: !reset null', 'network_mode: !reset null', 'privileged: !reset null', 'volumes: !reset []', 'cap_add: !reset []', 'devices: !reset []']) {
+    assert.ok(override.includes(`\n    ${reset}\n`), `the slot's copy shares nothing with the host or your stack: ${reset}`);
+  }
+  assert.ok(override.endsWith('    environment:\n      POSTGRES_DB: "app"\n'));
   assert.equal(services(p).services[0].how, 'compose');
 
   writeFileSync(join(p.home, 'factory/tickets/T-001.md'), ticketText(p, 'T-001').replace(/^status:.*$/m, 'status: merged'));
@@ -310,17 +312,23 @@ test('the merge-result test gets the needed service in its own slot, by env and 
   assert.ok(eventsOf(p).some((e) => e.event === 'env-stopped' && e.ticket === 'T-001' && /slot 1/.test(e.detail)));
 });
 
-test('the next slot start provisions a learned need up front, and the baseline test gets it', () => {
+test('the next slot start removes what another ticket left in the slot, provisions a learned need up front, and the baseline gets it', () => {
   const p = project({ testCommand: 'test "$DATABASE_URL" = "postgresql://postgres:postgres@127.0.0.1:23101/app"' });
   withDocker(p);
+  // T-001 used slot 1 and left a postgres with its own migrations in it.
+  const left = { ticket: 'T-001', slot: 1, kind: 'postgres', how: 'docker', host: '127.0.0.1', port: 23101, env: { DATABASE_URL: 'x' }, started_at: '2026-12-09T10:00:00Z', stop: { container: 'left-by-T-001' } };
   mkdirSync(join(p.home, 'factory/.sessions'), { recursive: true });
-  writeFileSync(join(p.home, 'factory/.sessions/services.json'), JSON.stringify({ services: [], learned: ['postgres'] }));
+  writeFileSync(join(p.home, 'factory/.sessions/services.json'), JSON.stringify({ services: [left], learned: ['postgres'] }));
+  const state = dockerState(p);
+  state.containers['left-by-T-001'] = { running: true };
+  writeFileSync(join(p.base, 'docker-state.json'), JSON.stringify(state));
   ticket(p, 'T-002');
   const r = factory(p, ['sequential', '--local'], env(p));
   assert.equal(r.status, 0, r.stderr);
   assert.equal(field(p, 'T-002', 'status'), 'pr-open', 'the baseline passed with the service\'s variables, and the session ran');
+  assert.ok(calls(p, 'rm').some((c) => c.at(-1) === 'left-by-T-001'), 'T-002 does not get T-001\'s database');
   assert.equal(calls(p, 'run').length, 1);
-  assert.equal(services(p).services[0].ticket, 'T-002');
+  assert.deepEqual(services(p).services.map((s) => [s.ticket, s.stop.container === 'left-by-T-001']), [['T-002', false]]);
   assert.match(readFileSync(join(p.worktrees, 'T-002/.env'), 'utf8'), /^DATABASE_URL=postgresql:\/\/postgres:postgres@127\.0\.0\.1:23101\/app$/m);
 });
 
@@ -343,6 +351,27 @@ test('cannot test here: untested criteria hold the merge for a person, review na
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.match(r.stdout, /^Set aside by your approve: AC2, AC3 were not tested here: no postgres\.$/m);
   assert.equal(field(p, 'T-001', 'status'), 'merged');
+});
+
+test('env need never writes through a link the session put at the env file', () => {
+  const p = project();
+  withDocker(p);
+  ticket(p, 'T-001', { status: 'running' });
+  branch(p, 'T-001', {});
+  session(p, 'T-001');
+  const outside = join(p.base, 'authorized_keys');
+  writeFileSync(outside, 'ssh-ed25519 AAAA person\n');
+  symlinkSync(outside, join(p.worktrees, 'T-001/.env'));
+  const hard = join(p.base, 'profile');
+  writeFileSync(hard, 'export PATH\n');
+  assert.equal(need(p, 'postgres').status, 0);
+  assert.equal(readFileSync(outside, 'utf8'), 'ssh-ed25519 AAAA person\n', 'the link target is untouched');
+  assert.ok(!lstatSync(join(p.worktrees, 'T-001/.env')).isSymbolicLink(), 'the link was replaced by the env file');
+  rmSync(join(p.worktrees, 'T-001/.env'));
+  linkSync(hard, join(p.worktrees, 'T-001/.env'));
+  assert.equal(need(p, 'postgres').status, 0);
+  assert.equal(readFileSync(hard, 'utf8'), 'export PATH\n', 'a hard link is replaced, not written through');
+  assert.match(readFileSync(join(p.worktrees, 'T-001/.env'), 'utf8'), /^DATABASE_URL=/m);
 });
 
 test('env status shows each slot\'s services, whom they serve, and what each slot start provisions', () => {
