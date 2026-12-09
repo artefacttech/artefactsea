@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+The engineer's own machine says when the factory needs a person. Before, a stopped ticket was seen only by someone who looked at the board, the inbox or the log.
+
+- `run.sh` shows a native desktop notification: Notification Center on macOS, a toast on Windows (also from WSL and Git Bash), `notify-send` on Linux. It names the repository and the ticket, holds the reason and ends with `Answer with: factory/run.sh inbox`. With `terminal-notifier` on macOS a click opens the inbox in a terminal.
+- New config key `desktop_notify`: `"attention"` (default: `needs-human`, `merge-held`, `budget-cap`, `host-down`, `retro-failed`), `"all"` or `"off"`. `FACTORY_DESKTOP_NOTIFY` overrides it for one run.
+- New event `merge-held` for `notify_command` and the desktop: the merge policy left a PR for a person, because a rule refused it or the merge stopped on the tests or on the host. Before, only the log and the inbox said so.
+- A missing or failing notifier writes one log line and stops nothing.
+
+What a live run must still prove: the toast on a real Windows machine, from PowerShell, WSL and Git Bash; a notification from a watcher that launchd started; the click action with `terminal-notifier`.
+
 ## 1.4.0 (2026-12-09)
 
 A person answers the factory with commands. Before, continuing a needs-human ticket meant hand-editing its YAML, a local merge was never seen, and a session could read other projects on the machine.

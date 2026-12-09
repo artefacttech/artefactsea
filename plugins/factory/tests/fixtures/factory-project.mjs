@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 export const plugin = join(import.meta.dirname, '..', '..');
 const fakeHost = join(import.meta.dirname, 'fake-host.mjs');
 // Every spawned process has a hard timeout, so no test can hang.

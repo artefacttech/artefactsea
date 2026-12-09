@@ -240,6 +240,7 @@ function sectionLine(text, name) {
 // config.json notify_command runs through /bin/sh with the event in its environment. The values are never put into
 // the command text, so a reason or a URL cannot inject a command. A failure is logged and never stops the factory.
 function notify(kind, { id = '', status = '', reason = '', url = '' } = {}) {
+  desktopNotify(kind, { id, reason, url });
   const command = String(config.notify_command ?? '').trim();
   if (!command) return;
   const r = spawnSync('/bin/sh', ['-c', command], {
@@ -253,6 +254,101 @@ function notify(kind, { id = '', status = '', reason = '', url = '' } = {}) {
     const detail = `notify_command failed for ${kind} ${id}: ${why} ${`${r.stderr ?? ''}`.trim().split('\n').slice(-2).join(' ')}`.trim();
     event('notify-failed', { ticket: id, status, detail, message: detail });
   }
+}
+
+// ---------- Desktop notifications: the engineer's own machine says when the factory needs a person ----------
+
+// The events that wait for a person. desktop_notify "attention" (the default) shows only these, "all" every event.
+const ATTENTION_EVENTS = new Set(['needs-human', 'merge-held', 'budget-cap', 'host-down', 'retro-failed']);
+const DESKTOP_TITLES = {
+  'needs-human': (id) => `${id} needs you`,
+  'merge-held': (id) => `${id} waits for your approval`,
+  'budget-cap': () => 'the daily budget is reached',
+  'host-down': () => 'the git host does not answer',
+  'host-up': () => 'the git host answers again',
+  'retro-failed': (id) => `the retro of ${id} failed`,
+  'pr-opened': (id) => `${id} opened its PR`,
+  'pr-ready': (id) => `the PR of ${id} is ready`,
+  'retro-pr-opened': (id) => `the retro of ${id} opened its PR`,
+  merged: (id) => `${id} is merged`,
+  'auto-merged': (id) => `${id} was merged by the factory`,
+};
+
+function desktopMode() {
+  const value = process.env.FACTORY_DESKTOP_NOTIFY ?? config.desktop_notify ?? 'attention';
+  if (value === false || value === 'off') return 'off';
+  return value === 'all' ? 'all' : 'attention';
+}
+
+// wsl is Linux inside Windows: the toast goes through powershell.exe, as on Windows itself.
+function desktopPlatform() {
+  if (process.env.FACTORY_NOTIFY_PLATFORM) return process.env.FACTORY_NOTIFY_PLATFORM;
+  if (process.platform === 'win32') return 'windows';
+  if (process.platform === 'darwin') return 'macos';
+  if (existsSync('/proc/version') && /microsoft/i.test(readFileSync('/proc/version', 'utf8'))) return 'wsl';
+  return 'linux';
+}
+
+function onPath(name) {
+  return (process.env.PATH ?? '').split(delimiter).some((dir) => dir && existsSync(join(dir, name)));
+}
+
+// The file a click on the notification opens: a terminal that shows the inbox. Sessions cannot write in factory/.sessions.
+function inboxLauncher() {
+  const file = join(SESSIONS, 'inbox.command');
+  const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
+  const text = `#!/bin/sh\ncd ${quote(HOME)} && exec factory/run.sh inbox\n`;
+  mkdirSync(SESSIONS, { recursive: true });
+  if (!existsSync(file) || readFileSync(file, 'utf8') !== text) writeFileSync(file, text, { mode: 0o755 });
+  return file;
+}
+
+// The program and arguments that show one notification. The title and the body are arguments or quoted literals,
+// never script text, so a reason cannot inject a command. Returns null when the machine has nothing to show it with.
+function desktopCommand(platform, { title, body, group }) {
+  if (platform === 'macos') {
+    // terminal-notifier can open the inbox on a click. AppleScript's own notification cannot.
+    if (onPath('terminal-notifier')) {
+      const launcher = inboxLauncher();
+      return ['terminal-notifier', ['-title', title, '-message', body, '-group', group, '-execute', `open '${launcher.replaceAll("'", "'\\''")}'`]];
+    }
+    return ['osascript', ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv)', '-e', 'end run', title, body]];
+  }
+  if (platform === 'windows' || platform === 'wsl') {
+    const ps = (text) => `'${String(text).replaceAll("'", "''")}'`;
+    const script = [
+      '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
+      '$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)',
+      "$t = $x.GetElementsByTagName('text')",
+      `$t.Item(0).AppendChild($x.CreateTextNode(${ps(title)})) | Out-Null`,
+      `$t.Item(1).AppendChild($x.CreateTextNode(${ps(body)})) | Out-Null`,
+      "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('factory').Show([Windows.UI.Notifications.ToastNotification]::new($x))",
+    ].join('\n');
+    return ['powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]];
+  }
+  if (platform === 'linux' && onPath('notify-send')) return ['notify-send', ['--app-name=factory', title, body]];
+  return null;
+}
+
+// Shows the event on this machine. FACTORY_NOTIFY_LOG (tests) records what would run and runs nothing.
+function desktopNotify(kind, { id = '', reason = '', url = '' } = {}) {
+  const mode = desktopMode();
+  if (mode === 'off' || (mode === 'attention' && !ATTENTION_EVENTS.has(kind))) return;
+  const repo = basename(HOME);
+  const title = `factory ${repo}: ${(DESKTOP_TITLES[kind] ?? (() => kind))(id)}`;
+  const text = String(reason || url).replace(/\s+/g, ' ').trim();
+  const answer = ATTENTION_EVENTS.has(kind) ? 'Answer with: factory/run.sh inbox' : '';
+  const body = [text.length > 220 ? `${text.slice(0, 219)}…` : text, answer].filter(Boolean).join(' ') || kind;
+  const platform = desktopPlatform();
+  if (process.env.FACTORY_NOTIFY_LOG) {
+    const made = desktopCommand(platform, { title, body, group: `factory-${repo}-${id || kind}` });
+    appendFileSync(process.env.FACTORY_NOTIFY_LOG, JSON.stringify({ kind, platform, title, body, command: made?.[0] ?? null, args: made?.[1] ?? [] }) + '\n');
+    return;
+  }
+  const made = desktopCommand(platform, { title, body, group: `factory-${repo}-${id || kind}` });
+  if (!made) return note('desktop-notify', `no desktop notification: this ${platform} machine has no notifier. Install one, or set desktop_notify to "off" in factory/config.json.`);
+  const r = spawnSync(made[0], made[1], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'ignore', 'pipe'] });
+  if (r.status !== 0) note('desktop-notify', `the desktop notification failed (${made[0]}): ${r.error ? r.error.code ?? r.error.message : `${r.stderr ?? ''}`.trim().split('\n').at(-1) || `exit ${r.status}`}`);
 }
 
 function timestamps(ticket) {
@@ -3603,6 +3699,9 @@ function mergeStopped(t, error, auto) {
   const back = error.kind === 'conflict' && now.status === 'pr-open';
   if (back) update(now, { status: 'stale' }, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message}. Status stale: the next session rebases and resolves the conflicts.` });
   event('merge-stopped', { ticket: t.id, status: back ? 'stale' : now.status, cost_usd: t.cost_usd, detail: `${who}: ${error.message.split('\n')[0]}`, message: `${t.id} is not merged: ${error.message.split('\n')[0]}` });
+  // The policy stopped and no session takes it from here, so a person must hear of it. After approve the person is
+  // at the terminal and reads the stop there.
+  if (auto && !back) notify('merge-held', { id: t.id, status: back ? 'stale' : now.status, reason: `not merged: ${error.message.split('\n')[0]}`, url: isUrl(t.pr) ? t.pr : '' });
 }
 
 // run.sh approve <id>: the person's one-command merge of a local-mode PR, with the routine of mergeLocal. A host PR
@@ -3720,6 +3819,7 @@ async function autoMerge() {
       if (state?.why !== why) {
         setPolicyState(t.id, { why, at: stamp() });
         event('merge-held', { ticket: t.id, status: t.status, cost_usd: t.cost_usd, detail: why, message: `${t.id} waits for a person: ${why}` });
+        notify('merge-held', { id: t.id, status: t.status, reason: why, url: isUrl(t.pr) ? t.pr : '' });
       }
       continue;
     }

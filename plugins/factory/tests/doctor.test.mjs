@@ -23,6 +23,8 @@ import {
   splitRemote,
 } from '../templates/doctor.mjs';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const plugin = join(import.meta.dirname, '..');
 const doctor = join(plugin, 'templates', 'doctor.mjs');
 const test = (name, fn) => nodeTest(name, { timeout: 120000 }, fn);
