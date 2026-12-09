@@ -1270,7 +1270,7 @@ function machineFixes() {
 // Runs the machine fixes in dir with run(command, network). Returns null, or the command that failed with its result.
 function afterInstall(run) {
   for (const command of machineFixes()) {
-    const result = run(command, 'registry');
+    const result = run(command, 'any');
     if (!result.ok) return { command, result };
   }
   return null;
@@ -1288,7 +1288,7 @@ function confinement() {
 }
 
 // A command that runs the code of ticket t in dir: the install, a fix for this machine, the tests or the CodeGraph
-// index of a ticket branch or a merge result. It runs confined per confine_tests, with the network "registry" for an
+// index of a ticket branch or a merge result. It runs confined per confine_tests, with the network "any" for an
 // install or "local" for tests. It fails when it changed the ticket's gate evidence, factory/config.json or
 // factory/run.sh, which tampered names, and when confine_tests "require" finds no sandbox.
 function ticketCommand(t, command, dir, { network, timeout = 0 }) {
@@ -1344,7 +1344,7 @@ function prepare(ticket, slot, local) {
   const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (fresh && config.commands?.install) {
-    const r = run(config.commands.install, 'registry');
+    const r = run(config.commands.install, 'any');
     if (!r.ok) {
       needsHuman(ticket, {
         question: `The install command failed in the fresh worktree ${dir}. Is the dependency setup broken on the base branch or on this machine?`,
@@ -1379,7 +1379,7 @@ function prepare(ticket, slot, local) {
   }
   if (config.codegraph) {
     const command = fresh ? config.codegraph_index_command : config.codegraph_update_command;
-    if (command) run(command, 'registry');
+    if (command) run(command, 'any');
   }
   if (fresh && config.commands?.test) {
     const r = run(config.commands.test, 'local');
@@ -2460,7 +2460,7 @@ function prepareRetro(id) {
   const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
   if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
   if (config.commands?.install) {
-    const install = run(config.commands.install, 'registry');
+    const install = run(config.commands.install, 'any');
     if (!install.ok) return { dir, error: `install failed in ${dir}: ${tail(install, 3)}` };
   }
   const fix = afterInstall(run);
@@ -3795,8 +3795,8 @@ function mergePlan() {
   const test = String(config.commands?.test ?? '').trim();
   const setup = config.slot_setup_command ? fillSlot(config.slot_setup_command, slot, port) : '';
   const steps = [
-    ['install command', config.commands?.install, 'registry'],
-    ...machineFixes().map((c) => ['fix for this machine', c, 'registry']),
+    ['install command', config.commands?.install, 'any'],
+    ...machineFixes().map((c) => ['fix for this machine', c, 'any']),
     ['slot_setup_command', setup, null],
     ['test command', test, 'local'],
   ];

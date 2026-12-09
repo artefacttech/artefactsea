@@ -44,7 +44,7 @@ const real = (path) => (existsSync(path) ? realpathSync(path) : path);
 
 // The spawn of command confined to cwd: { file, args, env }. env holds the package cache variables of the session
 // sandbox (sandbox_env in factory/session-settings.json), which move the caches into the temp folder. network: "none";
-// "local", localhost only, and only with localBinding; "registry", any host, for installs. home is the main checkout.
+// "local", localhost only, and only with localBinding; "any", every host, for installs. home is the main checkout.
 export function confined(command, { cwd, home, network, localBinding = true, tool }) {
   const folder = realpathSync(cwd);
   const main = realpathSync(home);
@@ -142,12 +142,12 @@ const SEATBELT_BASE = [
 ];
 
 const LOCAL_TCP = ['(allow network-bind (local ip "*:*"))', '(allow network-inbound (local ip "*:*"))', '(allow network-outbound (remote ip "localhost:*"))'];
-// Seatbelt filters by address and port, never by host name: "registry" reaches every host. Name lookups go through
+// Seatbelt filters by address and port, never by host name, so installs get "any": every host. Name lookups go through
 // mDNSResponder's socket, and Go's TLS checks certificates through trustd. No other Unix socket opens, Docker's neither.
 const SEATBELT_NETWORK = {
   none: () => [],
   local: (binding) => (binding ? LOCAL_TCP : []),
-  registry: (binding) => [
+  any: (binding) => [
     ...(binding ? LOCAL_TCP : []),
     '(allow network-outbound (remote ip "*:*"))',
     '(allow system-socket (socket-domain AF_UNIX))',
