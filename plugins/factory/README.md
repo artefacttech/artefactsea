@@ -859,7 +859,6 @@ Waiting for you: T-006. factory/run.sh inbox says why.
 
 A merge that took assumptions in mode `merge` adds the line `  unreviewed assumptions: A1 <question>; A2 <question>` under its revert command.
 
-
 ### autonomy
 
 ```
