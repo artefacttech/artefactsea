@@ -1,10 +1,12 @@
 // Factory guard, FACTORY_BUILD.md B4. Runs as a PreToolUse hook inside factory ticket and retro sessions.
-// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch.
+// Mode "scope": Edit, Write, MultiEdit, NotebookEdit. Mode "bash": every Bash command. Mode "agent": every subagent launch:
+// the gate round limit, and a gate agent's prompt, which it records and which must hold no verdict.
 // Mode "read": Read, Grep and Glob. Bash commands that read files get the same read check in mode "bash".
 // Exit 2 with a reason on stderr blocks the tool call. Exit 0 lets the normal permission rules decide.
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 
 const mode = process.argv[2];
@@ -626,9 +628,39 @@ if (mode === 'bash') {
 // The QC gate stops after 3 failed rounds (ticket skill, section 6). The main session counts the rounds in
 // loop_count. This hook keeps a fourth coder round from starting even when the session does not act on the count.
 const GATE_ROUNDS = 3;
+const GATE_AGENTS = new Set(['reviewer', 'security', 'qa', 'po']);
+const VERDICT_LINE = /\b(reviewer|security|qa|po)\s*:\s*(pass|fail|accept|reject)\b/i;
+
+// Each gate agent launch goes into the gate evidence file next to the verdicts the usage hook records: the hash and the
+// start of the prompt, so a person can audit how the session steered the agent. A failed write never blocks the launch.
+function recordLaunch(agent, prompt, denied) {
+  const record = {
+    time: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    kind: 'launch',
+    agent,
+    prompt_sha256: createHash('sha256').update(prompt).digest('hex'),
+    prompt_start: prompt.slice(0, 300),
+    session_id: String(input.session_id ?? process.env.FACTORY_SESSION_ID ?? ''),
+    ...(denied ? { denied } : {}),
+  };
+  try {
+    mkdirSync(`${home}/factory/.sessions`, { recursive: true });
+    appendFileSync(`${home}/factory/.sessions/gate-${ticket}.jsonl`, `${JSON.stringify(record)}\n`);
+  } catch (error) {
+    process.stderr.write(`factory guard (${ticket}): the ${agent} launch was not recorded: ${error.message}\n`);
+  }
+}
 
 if (mode === 'agent') {
   const type = String(input.tool_input?.subagent_type ?? '').split(':').pop();
+  if (GATE_AGENTS.has(type)) {
+    const prompt = String(input.tool_input?.prompt ?? '');
+    const steer = VERDICT_LINE.exec(prompt)?.[0];
+    recordLaunch(type, prompt, steer ? `the prompt holds the verdict "${steer}"` : '');
+    if (steer) {
+      deny(`the prompt of the ${type} agent holds the verdict "${steer}". A gate agent reaches its verdict on its own. Name the ticket file, the worktree, the round and the diff file, and launch it again without any verdict.`);
+    }
+  }
   if (type === 'coder') {
     const file = resolve(home, 'factory/tickets', `${ticket}.md`);
     const loops = Number(/^loop_count:[ \t]*(\d+)/m.exec(existsSync(file) ? readFileSync(file, 'utf8') : '')?.[1] ?? 0);

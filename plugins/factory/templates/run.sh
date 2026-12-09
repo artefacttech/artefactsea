@@ -3411,6 +3411,12 @@ function gateSummary(t) {
     if (r.findings.length) out.push(`    ${label}:`, ...r.findings.map((f) => `    - ${f}`));
     else out.push(`    ${label}: none`);
   });
+  // The rounds above are what the session wrote. The merge policy and approve go by the hooks' records.
+  if (mergePolicy().gateEvidence === 'recorded') {
+    const head = headOf(t.id);
+    const gate = gateEvidence(gateRecords(t.id), head);
+    out.push(`  Recorded verdicts: ${gate.passed ? `commit ${shortSha(head)} passed` : gate.why}.`);
+  }
   return out;
 }
 
@@ -3500,6 +3506,7 @@ function mergePolicy() {
     method: m.method === 'squash' ? 'squash' : 'merge',
     protected: list(m.protected_paths).map((p) => String(p).trim()).filter(Boolean),
     requireCi: m.require_ci !== false,
+    gateEvidence: m.gate_evidence === 'ticket' ? 'ticket' : 'recorded',
   };
 }
 
@@ -3529,18 +3536,63 @@ function branchFiles(id) {
   return r.ok ? r.out.split('\n').filter(Boolean) : null;
 }
 
-// The holds on an open PR, in the order the merge policy checks them: { why, waivable }. The policy merges a PR with
-// none. A person's approve sets aside the waivable ones: the gate round limit, the budget and the protected paths. The
-// gate, CI and a branch git cannot read always hold. The last gate round must read reviewer, security and qa PASS and po
-// ACCEPT, and a host PR's CI green or none: red never merges, and require_ci false lets pending through. ci is the
-// ticket's field, which the tick's PR feedback just brought up to date, or the host's state now for approve.
-function mergeHolds(t, policy, ci = t.ci) {
+// factory/.sessions/gate-<id>.jsonl, the gate evidence. No session can write it. Its lines, by kind: verdict, a gate
+// agent's own verdict line or NONE and the worktree's head when the agent stopped, from the usage hook; launch, the hash
+// and start of a gate agent's prompt, from the guard; rebase, a head run.sh moved onto a new base without a conflict.
+const gateFile = (id) => join(SESSIONS, `gate-${id}.jsonl`);
+const gateRecords = (id) => (existsSync(gateFile(id)) ? jsonLines(readFileSync(gateFile(id), 'utf8')).filter(Boolean) : []);
+const GATE_PASS = { reviewer: 'PASS', security: 'PASS', qa: 'PASS', po: 'ACCEPT' };
+const shortSha = (sha) => (sha ? sha.slice(0, 7) : 'none');
+const orList = (names) => (names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names.at(-1)}` : names[0]);
+
+// The gate of commit head from the records alone: { passed, failed, missing, why }. Only verdicts on head, or on a head
+// that a clean rebase by run.sh turned into head, given with a clean tree, count, and the latest of each agent decides. It passed when that is
+// PASS for reviewer, security and qa and ACCEPT for po. failed names the agents at FAIL or REJECT, missing the others
+// without a pass.
+function gateEvidence(records, head) {
+  const heads = new Set([head]);
+  for (const r of [...records].reverse()) if (r.kind === 'rebase' && heads.has(r.to)) heads.add(r.from);
+  const latest = {};
+  const counted = {};
+  for (const r of records) {
+    if (r.kind !== 'verdict' || !(r.agent in GATE_PASS)) continue;
+    latest[r.agent] = r;
+    if (heads.has(r.head) && !r.dirty) counted[r.agent] = r;
+  }
+  const agents = Object.keys(GATE_PASS);
+  const failed = agents.filter((a) => ['FAIL', 'REJECT'].includes(counted[a]?.verdict));
+  const missing = agents.filter((a) => !failed.includes(a) && counted[a]?.verdict !== GATE_PASS[a]);
+  if (failed.length) return { passed: false, failed, missing, why: `the recorded gate of commit ${shortSha(head)} reads ${failed.map((a) => `${a} ${counted[a].verdict}`).join(', ')}` };
+  const reasons = new Map();
+  for (const a of missing) {
+    const r = latest[a];
+    const reason = !r ? 'no gate of this ticket was recorded' : !heads.has(r.head) ? `the last gate ran on ${shortSha(r.head)}` : r.dirty ? 'it ran with uncommitted changes in the worktree' : 'its last run gave no verdict line';
+    reasons.set(reason, [...(reasons.get(reason) ?? []), a]);
+  }
+  const why = [...reasons].map(([reason, names]) => `no recorded ${orList(names)} verdict for commit ${shortSha(head)}: ${reason}`).join('; ');
+  return { passed: !missing.length, failed, missing, why };
+}
+
+// The holds on an open PR, in the order the merge policy checks them: { why, waivable, next }. The policy merges a PR
+// with none. A person's approve sets aside the waivable ones: missing gate evidence, the gate round limit, the budget
+// and the protected paths. A failed gate, CI and a branch git cannot read always hold. merge.gate_evidence "recorded"
+// takes the gate from the records of head, the commit that would merge. "ticket" takes the last round under "Gate
+// results", which the ticket's own session writes. A host PR's CI must be green or none: red never merges, and
+// require_ci false lets pending through. ci is the ticket's field, which the tick's PR feedback just brought up to
+// date, or the host's state now for approve. head is the PR head the merge would take.
+function mergeHolds(t, policy, { ci = t.ci, head }) {
   const holds = [];
-  const hold = (why, waivable = false) => holds.push({ why, waivable });
-  const round = gateRounds(t.text).at(-1);
-  if (!round) hold('no gate round is recorded');
-  else if (!(['reviewer', 'security', 'qa'].every((a) => round.verdicts[a] === 'PASS') && round.verdicts.po === 'ACCEPT')) {
-    hold(`the last gate round reads ${gateLine(round)}, not PASS/PASS/PASS/ACCEPT`);
+  const hold = (why, waivable = false, next = '') => holds.push({ why, waivable, next });
+  if (policy.gateEvidence === 'ticket') {
+    const round = gateRounds(t.text).at(-1);
+    if (!round) hold('no gate round is recorded');
+    else if (!(['reviewer', 'security', 'qa'].every((a) => round.verdicts[a] === 'PASS') && round.verdicts.po === 'ACCEPT')) {
+      hold(`the last gate round reads ${gateLine(round)}, not PASS/PASS/PASS/ACCEPT`);
+    }
+  } else {
+    const gate = gateEvidence(gateRecords(t.id), head);
+    const next = `Rerun the gate with \`factory/run.sh resume ${t.id} --note "rerun the gate"\`, or review the PR and approve it with \`factory/run.sh approve ${t.id}\``;
+    if (!gate.passed) hold(gate.why, !gate.failed.length, gate.failed.length ? '' : next);
   }
   const loops = Number(t.loop_count) || 0;
   if (loops >= GATE_ROUNDS) hold(`loop_count ${loops} reached the limit of ${GATE_ROUNDS} gate rounds`, true);
@@ -3565,8 +3617,12 @@ function mergeHolds(t, policy, ci = t.ci) {
   return holds;
 }
 
-// The merge policy's verdict on a pr-open ticket: null when it may merge, else the first hold.
-const policyRefusal = (t, policy) => mergeHolds(t, policy)[0]?.why ?? null;
+// The merge policy's verdict on a pr-open ticket at the head it would merge: null when it may merge, else the first
+// hold and what answers it.
+function policyRefusal(t, policy, head) {
+  const first = mergeHolds(t, policy, { head })[0];
+  return first ? [first.why, first.next].filter(Boolean).join('. ') : null;
+}
 
 // A host PR's CI state now, for approve, which may run while no watcher keeps the ci field current. A head without
 // checks counts as none at once: a person asked for the merge, and the merge-result test still runs.
@@ -3628,7 +3684,8 @@ function tempTree(name, options, commitish) {
 }
 
 // Moves factory/<id> onto the base before the merge: in the ticket's worktree, which has the branch checked out, or in
-// a temporary worktree when none does. A conflict stops the merge.
+// a temporary worktree when none does. A conflict stops the merge. A clean rebase links the new head to the reviewed one
+// in the gate evidence: no session follows it, and a merge that stops after it may be tried again with that head.
 function rebaseForMerge(t, ref) {
   const head = `factory/${t.id}`;
   const at = worktreeOf(head);
@@ -3636,10 +3693,12 @@ function rebaseForMerge(t, ref) {
     const dirty = git(['status', '--porcelain', '--untracked-files=no'], at);
     if (!dirty.ok || dirty.out) throw new MergeStop(`the worktree ${at} has uncommitted changes to tracked files, so run.sh cannot rebase ${head} onto ${ref}`, 'refused');
   }
+  const from = headOf(t.id);
   const dir = at ?? tempTree(`rebase-${t.id}`, [], head);
   try {
     const r = git(['rebase', ref], dir);
     if (r.ok) {
+      appendFileSync(gateFile(t.id), `${JSON.stringify({ time: stamp(), kind: 'rebase', from, to: headOf(t.id) })}\n`);
       update(t, {}, { workLog: `- run.sh ${stamp()}: rebased onto ${ref} for the merge.` });
       return;
     }
@@ -3844,13 +3903,14 @@ async function approve(args) {
   const lock = takeMergeLock(`approve ${t.id}`);
   if (!lock.ok) throw new PersonError(`another merge runs now: ${lock.held?.owner || 'unknown'}, pid ${lock.held?.pid || 'unknown'}. Try again when it ends.`);
   try {
-    const holds = mergeHolds(t, mergePolicy(), isUrl(t.pr) ? await hostCi(t) : t.ci);
+    const pair = mergePair(t);
+    const holds = mergeHolds(t, mergePolicy(), { ci: isUrl(t.pr) ? await hostCi(t) : t.ci, head: pair.headSha });
     const held = holds.find((h) => !h.waivable);
-    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside the gate round limit, the budget and the protected paths, never the gate, CI or the merge-result test.`);
+    if (held) throw new PersonError(`${t.id} is not merged: ${held.why}. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate, CI or the merge-result test.`);
     const waived = holds.map((h) => h.why);
     for (const why of waived) console.log(`Set aside by your approve: ${why}.`);
     console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
-    const done = await mergeTicket(t, mergePair(t), { person: true });
+    const done = await mergeTicket(t, pair, { person: true });
     if (!done) throw new PersonError(`${t.id}'s PR is not open on the host: ${t.pr}. The next watcher tick or factory/run.sh status records a merge or a close.`);
     if (done.pending) {
       console.log(`${t.id}: the host accepted the merge and completes it later. The next watcher tick or factory/run.sh status marks the ticket merged.`);
@@ -3973,7 +4033,8 @@ async function autoMerge() {
     const t = parseTicket(listed.file);
     if (t.status !== 'pr-open' || !hasPr(t)) continue;
     const state = policyState()[t.id];
-    const why = policyRefusal(t, policy);
+    const pair = mergePair(t);
+    const why = policyRefusal(t, policy, pair.headSha);
     if (why) {
       if (state?.why !== why) {
         setPolicyState(t.id, { why, at: stamp() });
@@ -3981,7 +4042,6 @@ async function autoMerge() {
       }
       continue;
     }
-    const pair = mergePair(t);
     const attempt = pairKey(pair);
     if (state?.tried === attempt) continue;
     const lock = takeMergeLock(`merge policy ${t.id}`);

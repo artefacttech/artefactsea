@@ -2,7 +2,7 @@
 // and fake claude, tmux and host CLIs. No network: the origin URL of the host is rewritten to the bare repository,
 // and the host CLIs are tests/fixtures/fake-host.mjs with one JSON state file.
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -145,6 +145,16 @@ export function gate(p, id, round, reviewer, security, qa, po) {
   setSection(p, id, 'Gate results', `### Round ${round}\n- reviewer: ${reviewer}\n- security: ${security}\n- qa: ${qa}\n- po: ${po}\nFindings: none`);
 }
 
+// The gate evidence the hooks record in factory/.sessions/gate-<id>.jsonl: one verdict line per agent for commit head,
+// in the order reviewer, security, qa, po. An agent with verdict '-' gets no line. extra goes into every line.
+export function recordGate(home, id, head, verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], extra = {}) {
+  mkdirSync(join(home, 'factory/.sessions'), { recursive: true });
+  const lines = ['reviewer', 'security', 'qa', 'po']
+    .map((agent, i) => ({ time: '2026-12-09T10:00:00Z', kind: 'verdict', agent, verdict: verdicts[i], head, dirty: false, agent_id: `${agent}-1`, session_id: 'session-1', ...extra }))
+    .filter((record) => record.verdict !== '-');
+  appendFileSync(join(home, 'factory/.sessions', `gate-${id}.jsonl`), lines.map((record) => `${JSON.stringify(record)}\n`).join(''));
+}
+
 // The branch factory/<id> with one commit per file, from the base. With worktree, checked out in the ticket's worktree
 // the way run.sh creates it. Returns the branch head.
 export function branch(p, id, files, { worktree = true, from = 'main' } = {}) {
@@ -162,21 +172,25 @@ export function branch(p, id, files, { worktree = true, from = 'main' } = {}) {
   return head;
 }
 
-// A ticket with an open local PR on factory/<id>, its gate round passed unless told otherwise.
-export function localPr(p, id, files, { verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], fields = {}, worktree = true } = {}) {
+// A ticket with an open local PR on factory/<id>, its gate round passed unless told otherwise: in the ticket text, and
+// in the records of the hooks for the branch head unless evidence is false.
+export function localPr(p, id, files, { verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], fields = {}, worktree = true, evidence = true } = {}) {
   ticket(p, id, { status: 'pr-open', pr: `"local: factory/logs/${id}-pr.md"`, local_mode: 'true', cost_usd: '0.50', ...(worktree ? { worktree: join(p.worktrees, id) } : {}), ...fields });
   writeFileSync(join(p.home, 'factory/logs', `${id}-pr.md`), `## ${id}\nWhat changed and why.\n`);
   gate(p, id, 1, ...verdicts);
-  return branch(p, id, files, { worktree });
+  const head = branch(p, id, files, { worktree });
+  if (evidence) recordGate(p.home, id, head, verdicts);
+  return head;
 }
 
 // A ticket with an open PR on the host: the branch exists locally and on origin, as a session pushed it, and the fake
-// host knows the PR with its checks and that head. Returns the head.
-export function hostPr(p, id, files, { checks = [{ name: 'unit', outcome: 'pass', url: 'https://ci.example/unit' }], verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], fields = {} } = {}) {
+// host knows the PR with its checks and that head. The gate as for localPr. Returns the head.
+export function hostPr(p, id, files, { checks = [{ name: 'unit', outcome: 'pass', url: 'https://ci.example/unit' }], verdicts = ['PASS', 'PASS', 'PASS', 'ACCEPT'], fields = {}, evidence = true } = {}) {
   const n = Number(id.slice(2));
   ticket(p, id, { status: 'pr-open', pr: p.pr(n), cost_usd: '0.50', ...fields });
   gate(p, id, 1, ...verdicts);
   const head = branch(p, id, files);
+  if (evidence) recordGate(p.home, id, head, verdicts);
   if (existsSync(p.origin)) run('git', ['push', '-q', 'origin', `factory/${id}`], p.home);
   const state = JSON.parse(readFileSync(p.state, 'utf8'));
   state.prs.push({ number: n, branch: `factory/${id}`, base: 'main', state: 'OPEN', title: `${id}: ticket`, mergeable: true, checks, head });

@@ -153,7 +153,7 @@ test('init writes the B2.2 tree with the plugin version, the ignore lines and th
   assert.equal(config.git_host, 'github');
   assert.equal(config.git_host_url, '', 'github.com needs no base URL');
   assert.deepEqual(config.commands, { ...FACTS.commands, test_fast: '', test_targeted: [], typecheck: '' });
-  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true }], 'the runner keys and the merge policy, manual by default');
+  assert.deepEqual([config.read_roots, config.merge], [[], { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true, gate_evidence: 'recorded' }], 'the runner keys and the merge policy, manual by default, trusting only the recorded gate');
   assert.equal(config.standard.mode, 'report');
   assert.equal(config.codegraph, false);
   assert.deepEqual(
@@ -298,6 +298,8 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   settings.permissions.deny = settings.permissions.deny.filter((rule) => rule !== 'Bash(gh api *)');
   writeFileSync(join(root, '.claude/settings.json'), JSON.stringify(settings, null, 2));
   const config = readJson(root, 'factory/config.json');
+  assert.equal(config.merge.gate_evidence, 'recorded', 'a new install trusts only the gate verdicts the hooks record');
+  delete config.merge;
   delete config.standard;
   delete config.codegraph_update_command;
   delete config.git_host_url;
@@ -348,11 +350,14 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
   assert.equal(upgraded.session_bash, 'sandbox', 'a sandboxed project gets session_bash');
   assert.match(r.stdout, /render: factory\/config\.json got "session_bash": "sandbox": a sandboxed session now runs any Bash command the sandbox holds without an allow rule\..* Set it to "allowlist"/);
+  assert.deepEqual(upgraded.merge, { ...templateJson('templates/config.json').merge, gate_evidence: 'ticket' }, 'an older project keeps the gate of the ticket text');
+  assert.match(r.stdout, /^render: factory\/config\.json got "merge": \{"gate_evidence": "ticket"\}: .* Set it to "recorded" /m);
   for (const [rel, content] of Object.entries(untouched)) assert.equal(read(root, rel), content, `${rel} changed`);
 
   const again = run(root, { facts: null, args: ['--mode', 'upgrade'] });
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(new Set(Object.values(again.verbs)), new Set(['kept']));
+  assert.doesNotMatch(again.stdout, /gate_evidence/, 'the key is there now: no second note');
 });
 
 test('--mode upgrade appends the runtime lines an older .gitignore lacks and adds the 1.3 config keys', () => {
@@ -381,14 +386,18 @@ test('--mode upgrade appends the runtime lines an older .gitignore lacks and add
   assert.deepEqual(upgraded.telemetry, templateJson('templates/config.json').telemetry);
   assert.equal(upgraded.telemetry.enabled, false, 'telemetry stays off until a person turns it on');
   assert.equal(upgraded.notify_command, 'printf kept', 'an existing value stays');
-  assert.deepEqual(upgraded.merge, { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true }, 'the merge policy arrives manual');
+  assert.deepEqual(upgraded.merge, { mode: 'manual', method: 'merge', protected_paths: [], require_ci: true, gate_evidence: 'ticket' }, 'the merge policy arrives manual, with the gate of the ticket text its open PRs have');
   assert.deepEqual([upgraded.read_roots, upgraded.commands.test_targeted, upgraded.commands.typecheck, upgraded.commands.test_fast], [[], [], '', 'npm run test:unit']);
   assert.equal(run(root,{ facts: null, args: ['--mode', 'upgrade'] }).verbs['.gitignore'], 'kept', 'a second upgrade appends nothing');
 
-  // A 1.4 project's own merge block keeps its values and gets the method.
+  // A 1.4 project's own merge block keeps its values and gets the method, and the gate of the ticket text.
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify({ ...readJson(root, 'factory/config.json'), merge: { mode: 'auto', protected_paths: ['db/**'], require_ci: false } }, null, 2));
   run(root, { facts: null, args: ['--mode', 'upgrade'] });
-  assert.deepEqual(readJson(root, 'factory/config.json').merge, { mode: 'auto', protected_paths: ['db/**'], require_ci: false, method: 'merge' });
+  assert.deepEqual(readJson(root, 'factory/config.json').merge, { mode: 'auto', protected_paths: ['db/**'], require_ci: false, method: 'merge', gate_evidence: 'ticket' });
+  // A project that chose the recorded gate keeps it.
+  writeFileSync(join(root, 'factory/config.json'), JSON.stringify({ ...readJson(root, 'factory/config.json'), merge: { mode: 'auto', protected_paths: [], require_ci: true, method: 'merge', gate_evidence: 'recorded' } }, null, 2));
+  assert.doesNotMatch(run(root, { facts: null, args: ['--mode', 'upgrade'] }).stdout, /gate_evidence/);
+  assert.equal(readJson(root, 'factory/config.json').merge.gate_evidence, 'recorded');
 
   // Without factory/logs/ in .gitignore, the event log gets its own line.
   writeFileSync(join(root, '.gitignore'), 'node_modules/\n');

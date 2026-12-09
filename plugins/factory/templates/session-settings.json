@@ -23,6 +23,7 @@
       "Edit(/{{ROOT}}/factory/config.json)",
       "Edit(/{{ROOT}}/factory/prices.json)",
       "Edit(/{{ROOT}}/factory/usage.csv)",
+      "Edit(/{{ROOT}}/factory/.sessions/**)",
       "Edit(/{{ROOT}}/factory/VERSION)",
       "Edit(/{{ROOT}}/factory/README.md)",
       "Edit(/{{ROOT}}/factory/BOARD.md)",

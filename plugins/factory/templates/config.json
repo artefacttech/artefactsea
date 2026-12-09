@@ -51,7 +51,8 @@
     "mode": "manual",
     "method": "merge",
     "protected_paths": [],
-    "require_ci": true
+    "require_ci": true,
+    "gate_evidence": "recorded"
   },
   "standard": {
     "mode": "report",

@@ -19,6 +19,7 @@ import {
   originLog,
   plugin,
   project,
+  recordGate,
   run,
   setSection,
   ticket,
@@ -184,7 +185,7 @@ test('the merge policy holds a protected path, a failed gate round, an over-budg
   localPr(p, 'T-002', { 'src/auth/session.js': 'export {};\n' });
   localPr(p, 'T-003', { 'src/limits/index.js': 'export {};\n' });
   localPr(p, 'T-004', { 'src/payments/stripe.js': 'export {};\n' });
-  localPr(p, 'T-005', { 'src/export.js': 'x\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] });
+  const t5 = localPr(p, 'T-005', { 'src/export.js': 'x\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] }).slice(0, 7);
   localPr(p, 'T-006', { 'src/report.js': 'x\n' }, { fields: { cost_usd: '2.40', budget_usd: '2.00' } });
   localPr(p, 'T-007', { 'src/oauth/readme.md': 'not the auth folder\n' }, { fields: { loop_count: '3' } });
   const before = originLog(p, '%H');
@@ -197,7 +198,7 @@ test('the merge policy holds a protected path, a failed gate round, an over-budg
     'T-002': 'it changes the protected path **/auth/**: src/auth/session.js',
     'T-003': 'it changes the protected path src/limits: src/limits/index.js',
     'T-004': 'it changes the protected path **/payments/**: src/payments/stripe.js',
-    'T-005': 'the last gate round reads R1 PASS/PASS/FAIL/-, not PASS/PASS/PASS/ACCEPT',
+    'T-005': `the recorded gate of commit ${t5} reads qa FAIL`,
     'T-006': 'the cost 2.40 USD is over budget_usd 2.00',
     'T-007': 'loop_count 3 reached the limit of 3 gate rounds',
   });
@@ -207,7 +208,7 @@ test('the merge policy holds a protected path, a failed gate round, an over-budg
   assert.equal(t1.kind, 'review');
   assert.match(t1.reason, /Not merged automatically: it changes the protected path db\/migrations\/\*\*: db\/migrations\/001_add_limits\.sql\.$/);
   assert.deepEqual(t1.actions.map((a) => a.command), ['factory/run.sh review T-001', 'factory/run.sh approve T-001']);
-  assert.match(factory(p, ['review', 'T-005']).stdout, /^Not merged automatically: the last gate round reads R1 PASS\/PASS\/FAIL\/-/m);
+  assert.match(factory(p, ['review', 'T-005']).stdout, new RegExp(`^Not merged automatically: the recorded gate of commit ${t5} reads qa FAIL\\.$`, 'm'));
 
   // manual mode, the default: the watcher merges nothing and holds nothing.
   const q = project({ testCommand: 'true' });
@@ -404,7 +405,7 @@ test('approve sets aside a protected path and a refusal the policy remembered, r
 test('approve never sets aside a failed gate, red CI or a failing merge-result test, and an unreachable host is a host failure', () => {
   const p = project();
   const log = join(p.base, 'merge-tests.log');
-  hostPr(p, 'T-005', { 'src/a.js': 'a\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] });
+  const t5 = hostPr(p, 'T-005', { 'src/a.js': 'a\n' }, { verdicts: ['PASS', 'PASS', 'FAIL', '-'] }).slice(0, 7);
   hostPr(p, 'T-006', { 'src/b.js': 'b\n' }, { checks: [{ name: 'unit', outcome: 'fail', url: 'https://ci.example/6/unit' }] });
   hostPr(p, 'T-007', { 'src/broken.js': 'x\n' });
   hostPr(p, 'T-008', { 'src/c.js': 'c\n' }, { fields: { loop_count: '3', cost_usd: '9.00' } });
@@ -412,7 +413,7 @@ test('approve never sets aside a failed gate, red CI or a failing merge-result t
   setCommands(p, { test: loggedTest(log) });
   const gateFail = factory(p, ['approve', 'T-005']);
   assert.equal(gateFail.status, 1);
-  assert.match(gateFail.stderr, /T-005 is not merged: the last gate round reads R1 PASS\/PASS\/FAIL\/-, not PASS\/PASS\/PASS\/ACCEPT\. approve sets aside the gate round limit, the budget and the protected paths, never the gate, CI or the merge-result test\./);
+  assert.match(gateFail.stderr, new RegExp(`T-005 is not merged: the recorded gate of commit ${t5} reads qa FAIL\\. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate, CI or the merge-result test\\.`));
   assert.match(factory(p, ['approve', 'T-006']).stderr, /T-006 is not merged: CI is red\./);
   assert.equal(runsOf(log), 0, 'no test ran for a hold approve keeps');
   const failing = factory(p, ['approve', 'T-007']);
@@ -425,6 +426,117 @@ test('approve never sets aside a failed gate, red CI or a failing merge-result t
   assert.equal(down.status, 1);
   assert.match(down.stderr, /the git host failed: .*i\/o timeout.* Try again when it answers\./);
   assert.equal(field(p, 'T-008', 'status'), 'pr-open');
+});
+
+// ---------- the recorded gate ----------
+
+const gateLines = (p, id) => readFileSync(join(p.home, 'factory/.sessions', `gate-${id}.jsonl`), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const heldFor = (p, id) => eventsOf(p).filter((e) => e.event === 'merge-held' && e.ticket === id).map((e) => e.detail);
+function setGateEvidence(p, mode) {
+  const file = join(p.home, 'factory/config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...config, merge: { ...config.merge, gate_evidence: mode } }, null, 2));
+}
+// A commit on the ticket branch in its worktree after the gate ran. Returns the new head.
+function commitAfterGate(p, id, path, content) {
+  const dir = join(p.worktrees, id);
+  writeFileSync(join(dir, path), content);
+  run('git', ['add', path], dir);
+  run('git', ['commit', '-q', '-m', `feat: ${path} after the gate`], dir);
+  return run('git', ['rev-parse', 'HEAD'], dir);
+}
+
+test('in recorded mode a ticket whose own text reads PASS but has no recorded verdicts waits with the reason and the answer; ticket mode merges it', () => {
+  const p = project({ testCommand: 'true', config: AUTO() });
+  const head = localPr(p, 'T-001', { 'src/export.js': 'x\n' }, { evidence: false });
+  assert.match(ticketText(p, 'T-001'), /- reviewer: PASS\n- security: PASS\n- qa: PASS\n- po: ACCEPT/, 'the session wrote a passing round');
+  const before = originLog(p, '%H');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(originLog(p, '%H'), before, 'nothing merged');
+  const why = `no recorded reviewer, security, qa or po verdict for commit ${head.slice(0, 7)}: no gate of this ticket was recorded. Rerun the gate with \`factory/run.sh resume T-001 --note "rerun the gate"\`, or review the PR and approve it with \`factory/run.sh approve T-001\``;
+  assert.deepEqual(heldFor(p, 'T-001'), [why]);
+  assert.equal(JSON.parse(factory(p, ['inbox', '--json']).stdout).items.find((i) => i.ticket === 'T-001').reason, `T-001 waits for your review and merge: the local PR factory/logs/T-001-pr.md. Not merged automatically: ${why}.`);
+  assert.match(factory(p, ['review', 'T-001']).stdout, new RegExp(`\\n {2}Recorded verdicts: no recorded reviewer, security, qa or po verdict for commit ${head.slice(0, 7)}: no gate of this ticket was recorded\\.\\n`));
+
+  setGateEvidence(p, 'ticket');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'merged', 'ticket mode trusts the text, as before');
+});
+
+test('verdicts recorded for an older commit or with uncommitted changes do not count, and the reason names both commits', () => {
+  const p = project({ testCommand: 'true', config: AUTO() });
+  const gated = localPr(p, 'T-001', { 'src/export.js': 'x\n' });
+  const later = commitAfterGate(p, 'T-001', 'src/after.js', 'unreviewed\n');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.match(heldFor(p, 'T-001')[0], new RegExp(`^no recorded reviewer, security, qa or po verdict for commit ${later.slice(0, 7)}: the last gate ran on ${gated.slice(0, 7)}\\. Rerun the gate`));
+
+  recordGate(p.home, 'T-001', later, ['PASS', 'PASS', 'PASS', 'ACCEPT'], { dirty: true });
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.match(heldFor(p, 'T-001').at(-1), new RegExp(`^no recorded reviewer, security, qa or po verdict for commit ${later.slice(0, 7)}: it ran with uncommitted changes in the worktree\\.`));
+
+  recordGate(p.home, 'T-001', later);
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'merged', 'a gate on the head that merges counts');
+});
+
+test('a host PR is judged by the head on origin: a commit pushed after its gate holds it, and the host never sees a merge call', () => {
+  const p = project({ config: AUTO() });
+  const gated = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  // Another clone pushes to the PR branch after the gate: origin moves, the local branch does not.
+  const other = join(p.base, 'other');
+  run('git', ['clone', '-q', '-b', 'factory/T-008', p.origin, other], p.base);
+  writeFileSync(join(other, 'src/late.js'), 'pushed after the gate\n');
+  run('git', ['add', '-A'], other);
+  run('git', ['-c', 'user.email=late@example.com', '-c', 'user.name=late', 'commit', '-q', '-m', 'feat: late'], other);
+  run('git', ['push', '-q', 'origin', 'factory/T-008'], other);
+  const pushed = run('git', ['rev-parse', 'HEAD'], other);
+  setHostPr(p, 8, { head: pushed });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(field(p, 'T-008', 'status'), 'pr-open');
+  assert.equal(hostPrOf(p, 8).merge_attempts, undefined);
+  assert.match(heldFor(p, 'T-008')[0], new RegExp(`^no recorded reviewer, security, qa or po verdict for commit ${pushed.slice(0, 7)}: the last gate ran on ${gated.slice(0, 7)}\\.`));
+});
+
+test('the latest recorded verdict of each agent decides: a FAIL after a PASS on the same commit holds, and approve never sets it aside', () => {
+  const p = project({ testCommand: 'true', config: AUTO() });
+  const head = localPr(p, 'T-001', { 'src/export.js': 'x\n' });
+  recordGate(p.home, 'T-001', head, ['FAIL', '-', '-', '-']);
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.deepEqual(heldFor(p, 'T-001'), [`the recorded gate of commit ${head.slice(0, 7)} reads reviewer FAIL`]);
+  const refused = factory(p, ['approve', 'T-001']);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, new RegExp(`T-001 is not merged: the recorded gate of commit ${head.slice(0, 7)} reads reviewer FAIL\\. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate`));
+  assert.match(ticketText(p, 'T-001'), /- reviewer: PASS/, 'the ticket text the session wrote still reads PASS: it does not decide');
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+});
+
+test('approve sets aside missing gate evidence and names it, because the person is the reviewer then', () => {
+  const p = project({ testCommand: 'true' });
+  const head = localPr(p, 'T-001', { 'src/export.js': 'x\n' }, { evidence: false });
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 0, r.stderr);
+  const why = `no recorded reviewer, security, qa or po verdict for commit ${head.slice(0, 7)}: no gate of this ticket was recorded`;
+  assert.ok(r.stdout.split('\n').includes(`Set aside by your approve: ${why}.`), r.stdout);
+  assert.equal(field(p, 'T-001', 'status'), 'merged');
+  assert.match(ticketText(p, 'T-001'), new RegExp(`It set aside: ${why}\\.`));
+});
+
+test('run.sh links its own clean rebase to the reviewed head, so a merge that stopped after the rebase merges later without a new gate', () => {
+  // The merge-result test fails while base.txt reads broken. The policy rebases T-001 onto that base first.
+  const p = project({ testCommand: '! grep -q broken base.txt', config: AUTO() });
+  const gated = localPr(p, 'T-001', { 'src/export.js': 'x\n' });
+  moveBase(p, 'base.txt', 'broken\n');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  const rebased = run('git', ['rev-parse', 'factory/T-001'], p.home);
+  assert.notEqual(rebased, gated, 'the policy rebased the branch before its merge-result test');
+  assert.equal(field(p, 'T-001', 'status'), 'pr-open');
+  assert.deepEqual(gateLines(p, 'T-001').filter((r) => r.kind === 'rebase').map((r) => [r.from, r.to]), [[gated, rebased]]);
+
+  moveBase(p, 'base.txt', 'fixed\n');
+  assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
+  assert.equal(field(p, 'T-001', 'status'), 'merged', 'the gate of the reviewed head carried over two clean rebases');
+  assert.deepEqual(heldFor(p, 'T-001'), []);
 });
 
 // ---------- which open PRs a merge makes stale ----------
@@ -611,6 +723,9 @@ test('session_bash "sandbox" lets a sandboxed session run any Bash command the s
   for (const rule of ['Bash(git merge *)', 'Bash(gh pr merge *)', 'Bash(glab mr merge *)', 'Bash(az repos pr update *)', 'Bash(git push * main)', 'Bash(git push *:refs/heads/main *)', 'Bash(git credential *)']) {
     assert.ok(permissions.deny.includes(rule), rule);
   }
+  // The gate evidence in factory/.sessions: an Edit rule denies it, and the sandbox write list names no folder above it.
+  assert.ok(permissions.deny.includes(`Edit(/${p.home}/factory/.sessions/**)`));
+  for (const dir of [p.home, join(p.home, 'factory'), join(p.home, 'factory/.sessions')]) assert.ok(!sandbox.filesystem.allowWrite.includes(dir), dir);
 });
 
 test('session_bash "allowlist" keeps one allow rule per command, and without the sandbox the session has no sandbox block whatever session_bash says', () => {
