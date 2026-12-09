@@ -75,7 +75,7 @@ When the coder reports blocked, set `needs-human` with the reason "Question: the
 4. When `standard.mode` in `factory/config.json` is `report` or `gate` and `factory/standard-check.mjs` exists, run `node factory/standard-check.mjs --base <FACTORY_BASE_REF value> --out <FACTORY_HOME value>/factory/logs/<id>-round<N>-standard.md` in `W`. Its exit code does not stop the gate. The reviewer turns its failures into findings.
 5. Launch reviewer, security and qa in one message with three Agent calls, so they run in parallel. Give the reviewer the path of the standard report too, when step 4 wrote one. Wait for all three.
 6. Add `### Round N` under "Gate results". Copy each reply unchanged, in the order reviewer, security, qa. Keep qa's Criteria lines.
-7. When reviewer, security and qa all say PASS, launch po. Copy its reply below the others.
+7. When reviewer, security and qa all say PASS, launch po. Copy its reply below the others. No gate prompt holds a verdict, such as the other agents' results: po reads them in T, and the guard denies a gate launch whose prompt holds one.
 8. The round passes when reviewer, security and qa say PASS and po says ACCEPT.
 
 ## 6. Gate loop

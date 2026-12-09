@@ -550,7 +550,7 @@ node -e 'const e = process.env; process.stdout.write(JSON.stringify({ text: `fac
 - The adapter reads at most 100 review threads of 100 comments each through `gh api graphql`, 100 failed jobs on GitLab, and the page limits of each REST host.
 - The coder cannot open CI log links from the sandbox. It reproduces a failure with the local test, lint and build commands, and records `unclear` when it cannot.
 - Today's spend counts what `usage.csv` holds. A session that runs while the day turns counts on the day of its last activity.
-- `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks and watcher state live in `factory/.sessions/` and the lock files, which sessions cannot write.
+- `factory/logs/` is writable by a sandboxed session, so a session could add lines to `events.jsonl`. The session records, locks, watcher state and gate evidence live in `factory/.sessions/` and the lock files, which sessions cannot write.
 - The loop ran only against the fake `claude`, the fake host CLIs and the fake REST servers of the tests. See the CHANGELOG for what a live run must still prove.
 
 ## Answering the factory
@@ -601,7 +601,7 @@ It moves those acceptance criteria into a new ticket and prints the new id. The 
 factory/run.sh review <id>
 ```
 
-For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. With the merge policy on, it first says why the policy left the PR to a person.
+For a local-mode PR it prints the PR description file, the verdicts and findings of each gate round, the gate the hooks recorded for the branch head, the diffstat against the base, the commands for the full diff and the worktree, and `factory/run.sh approve <id>`, the one-command merge, with the git commands of a merge by hand. `review` itself never merges. For a host PR it prints the URL and the gate summary. The rounds are what the session wrote. The line `Recorded verdicts:` is what `approve` and the merge policy go by: `commit 3f2a9c1 passed`, or what is missing. With the merge policy on, it first says why the policy left the PR to a person.
 
 ### Local-mode merges
 
@@ -640,7 +640,8 @@ The person's one-command merge of an open PR, local or on the git host, in any m
 
 | Rule | approve |
 |---|---|
-| Gate, CI of a host PR, the merge-result test | always hold |
+| A failed gate: a recorded FAIL or REJECT for the head, CI of a host PR, the merge-result test | always hold |
+| Missing gate evidence: no recorded verdict for the head, or only one for an older commit | set aside, named in the output and the Work log. The person who approves is the reviewer then |
 | Rounds, Budget, Protected paths | set aside, each named in the output and the Work log |
 | A merge the policy tried and the host refused | tried again |
 | `mode` `manual` | approve merges anyway |
@@ -686,14 +687,14 @@ A host that cannot be reached stops `approve` with the host's error and changes 
 ### The merge policy
 
 ```json
-"merge": { "mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true }
+"merge": { "mode": "manual", "method": "merge", "protected_paths": [], "require_ci": true, "gate_evidence": "recorded" }
 ```
 
 `mode` is `manual` by default: the watcher merges nothing. With `auto`, each tick of `run.sh watch`, after the PR feedback, merges every `pr-open` ticket for which all of these hold:
 
 | Rule | Holds when |
 |---|---|
-| Gate | The last round under "Gate results" reads reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` |
+| Gate | The hooks recorded reviewer `PASS`, security `PASS`, qa `PASS` and po `ACCEPT` for the head commit that would merge. See "The gate evidence" below |
 | Rounds | `loop_count` is under 3 |
 | Budget | `cost_usd` is not over `budget_usd` |
 | CI, host PRs | `ci` is `green` or `none`. Red never merges. `require_ci: false` lets `pending` through |
@@ -729,6 +730,42 @@ A host PR gets the merge-result test of `approve` first. `run.sh` fetches the PR
 A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The watcher never sends the same branch head and base pair again, so a refusal is no loop. `factory/run.sh approve <id>` sends it again once the host's rules are met.
 
 What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
+
+### The gate evidence
+
+The ticket's own session writes "Gate results". A session that wrote `reviewer: PASS` itself, or committed more code after its gate ran, would pass a rule that read that text. So the merge policy and `approve` read the gate from a file no session can write, tied to the commit that was judged.
+
+`factory/.sessions/gate-<id>.jsonl` holds one JSON line per event:
+
+| kind | Written by | Holds |
+|---|---|---|
+| `verdict` | The usage hook, when reviewer, security, qa or po stops (SubagentStop) | `agent`; `verdict`: the agent's own verdict line from its last message, `PASS`, `FAIL`, `ACCEPT`, `REJECT`, or `NONE` when it has none; `head`: `git rev-parse HEAD` of the ticket worktree at that moment; `dirty`: true when tracked files had uncommitted changes; `agent_id`; `session_id`; `time` |
+| `launch` | The guard, when the session launches a gate agent | `agent`, `prompt_sha256`, `prompt_start` (the first 300 characters), `session_id`, and `denied` when the guard refused it |
+| `rebase` | `run.sh`, after its own clean rebase for a merge | `from` and `to`: the head before and after |
+
+Hooks run outside the session's sandbox. The session rules deny edits to `factory/.sessions/`, the sandbox's write list does not hold it, and the guard denies writes there from Edit, Write and Bash.
+
+The gate passed for a commit when, among the `verdict` lines for that commit with a clean tree, the latest of reviewer, security and qa reads `PASS` and the latest of po reads `ACCEPT`. A FAIL after a PASS on the same commit holds. A line for an older commit counts for a newer one only through a `rebase` line: a clean rebase that `run.sh` made right before a merge changes the head but not the reviewed change, and no session follows it. A stale ticket's rebase gets no such line: its next session reruns the gate. The head that counts is the PR head before the merge: the branch for a local PR, the branch on origin for a host PR. The local merge commit or a host's squash commit does not matter.
+
+`merge.gate_evidence` picks the source:
+
+- `recorded`, the default of a new install: the records above.
+- `ticket`: the last round under "Gate results", as before this version. `/factory:init --upgrade` writes it into an existing project, whose open PRs have no records yet, and prints how to switch. Set `recorded` once those PRs merged or reran their gate.
+
+What a person sees when the evidence is missing. The inbox item and `review` say why, then how to answer:
+
+```
+Not merged automatically: no recorded reviewer, security, qa or po verdict for commit 4be81d0: the last gate ran on 9a3c2f7. Rerun the gate with `factory/run.sh resume T-004 --note "rerun the gate"`, or review the PR and approve it with `factory/run.sh approve T-004`.
+```
+
+Other reasons name the agents and the cause: `the last gate ran on <commit>`, `it ran with uncommitted changes in the worktree`, `its last run gave no verdict line`, or `no gate of this ticket was recorded`. A recorded FAIL reads `the recorded gate of commit 4be81d0 reads qa FAIL`, and `approve` never sets it aside. Missing evidence it sets aside:
+
+```
+$ factory/run.sh approve T-004
+Set aside by your approve: no recorded reviewer, security, qa or po verdict for commit 4be81d0: the last gate ran on 9a3c2f7.
+```
+
+How strong it is. The verdict is the gate agent's own last message, and the head is the worktree's at that moment, so a session cannot write a verdict or move it to another commit. It can still steer an agent through its prompt or through the diff file it writes for the round. The guard denies a gate agent prompt that holds a verdict such as `reviewer: PASS`, and the `launch` lines keep each prompt's hash and start for an audit. Any other wording passes. A session can also launch an agent again on the same commit until it passes: each try leaves its `launch` and `verdict` lines. Code that runs outside the sandbox can write the file: see "Known limits".
 
 ### Which PRs a merge makes stale
 
@@ -1005,7 +1042,7 @@ Each one follows the current Claude Code documentation or a fault the proof runs
 
 The Bash sandbox in ticket sessions (`"sandbox": true`, the default):
 
-- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it, the commit guard's test run included.
+- It covers Bash commands and the programs they start. Claude's file tools follow the permission rules. Hooks run outside it, the commit guard's test run included. That test run executes code the coder wrote, so a test could write anywhere the user can: `factory/.sessions/gate-<id>.jsonl`, `factory/config.json` or `factory/run.sh`. The merge-result test runs the same code outside any sandbox too. The gate evidence stops a session that writes a verdict with its tools, not code that runs unsandboxed. With `"sandbox": false` every test command the session runs is such code.
 - `"session_bash": "sandbox"`, the default, sets `autoAllowBashIfSandboxed`: a Bash command the sandbox holds runs without an allow rule. The deny rules, the guard hook and the sandbox's write list and network allowlist still bound it. `"session_bash": "allowlist"` keeps one allow rule per command, as in 1.4. The allow rules for the test commands, which the doctor proposes, stay in both modes: qa and the commit guard read them.
 - It denies writes to the git files `run.sh` later uses outside it: the main repository's `hooks`, `config`, `HEAD`, `index` and `packed-refs`, the base branch ref, the other worktrees' git folders, and the worktree's own `.git` file. Claude Code opens the whole git folder to a linked worktree, so without these a session could plant a hook or a config that `run.sh` runs unsandboxed, or move the base branch.
 - It blocks only the secret files that a `Read` deny rule names. The project rules name `.env*`, `*.pem`, `*.key`, `~/.ssh`, `~/.aws`, `~/.azure`, `~/.git-credentials`, `~/.config/gh`, `~/.config/glab-cli` and `~/.config/tea`. Other credential files, such as `~/.npmrc` or `~/.netrc`, stay readable. A test that loads the slot's `.env` reads nothing inside the sandbox.
