@@ -51,7 +51,19 @@
       "Bash({{ROOT}}/factory/run.sh open *)",
       "Bash(factory/run.sh open *)",
       "Bash({{ROOT}}/factory/run.sh console)",
-      "Bash(factory/run.sh console)"
+      "Bash(factory/run.sh console)",
+      "Bash(gh pr merge)",
+      "Bash(gh pr merge *)",
+      "Bash(glab mr merge)",
+      "Bash(glab mr merge *)",
+      "Bash(az repos pr update *)",
+      "Bash(git merge *)",
+      "Bash(git push * {{BASE}})",
+      "Bash(git push * {{BASE}} *)",
+      "Bash(git push *:{{BASE}})",
+      "Bash(git push *:{{BASE}} *)",
+      "Bash(git push *:refs/heads/{{BASE}})",
+      "Bash(git push *:refs/heads/{{BASE}} *)"
     ]
   },
   "attribution": {
@@ -62,7 +74,6 @@
     "enabled": true,
     "failIfUnavailable": true,
     "allowUnsandboxedCommands": false,
-    "autoAllowBashIfSandboxed": false,
     "excludedCommands": [
       "{{FACTORY_HOME}}/factory/run.sh board",
       "{{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}}",

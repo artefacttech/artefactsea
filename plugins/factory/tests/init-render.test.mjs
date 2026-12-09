@@ -301,7 +301,7 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   delete config.standard;
   delete config.codegraph_update_command;
   delete config.git_host_url;
-  for (const key of ['watch_interval_seconds', 'auto_retro', 'retro_budget_usd', 'notify_command']) delete config[key];
+  for (const key of ['watch_interval_seconds', 'auto_retro', 'retro_budget_usd', 'notify_command', 'session_bash']) delete config[key];
   config.budgets_usd.small = 9;
   writeFileSync(join(root, 'factory/config.json'), JSON.stringify(config, null, 2));
   writeFileSync(join(root, 'factory/integrations/board_sync.sh'), '#!/bin/sh\ncurl https://jira.example.com\n');
@@ -346,6 +346,8 @@ test('--mode upgrade refreshes run.sh and the plugin copies and leaves memory, t
   assert.equal(r.verbs['factory/launchd/factory-watch.plist'], 'created', 'and the launchd template');
   assert.equal(r.verbs['factory/monitor.mjs'], 'created', 'a 1.3 project gets the monitor');
   assert.match(r.stdout, /factory\/memory\.md exists: split it into topic notes/);
+  assert.equal(upgraded.session_bash, 'sandbox', 'a sandboxed project gets session_bash');
+  assert.match(r.stdout, /render: factory\/config\.json got "session_bash": "sandbox": a sandboxed session now runs any Bash command the sandbox holds without an allow rule\..* Set it to "allowlist"/);
   for (const [rel, content] of Object.entries(untouched)) assert.equal(read(root, rel), content, `${rel} changed`);
 
   const again = run(root, { facts: null, args: ['--mode', 'upgrade'] });

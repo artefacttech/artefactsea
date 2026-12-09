@@ -364,6 +364,50 @@ test('console without tmux prints the three commands and how to install tmux; it
   assert.equal(factory(p, ['console'], { FACTORY_TICKET: 'T-002' }).status, 2);
 });
 
+// ---------- the session sandbox ----------
+
+// The test commands of the doctor's proposals, as config.json holds them after render --doctor.
+const DOCTOR_COMMANDS = { install: '', test: 'test -d .', test_fast: '', lint: '', build: '', typecheck: 'test -e README.md', test_targeted: ['test -f *'] };
+const TEST_RULES = ['Bash(test -d .)', 'Bash(test -d . *)', 'Bash(test -e README.md)', 'Bash(test -e README.md *)', 'Bash(test -f *)'];
+const sessionOf = (p, id) => JSON.parse(readFileSync(join(p.home, 'factory/logs', `${id}.settings.json`), 'utf8'));
+
+test('session_bash "sandbox" lets a sandboxed session run any Bash command the sandbox holds, and denies writes to the git files run.sh uses outside it', () => {
+  const p = project({ config: { commands: DOCTOR_COMMANDS } });
+  branch(p, 'T-009', { 'other.txt': 'another worktree\n' });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const { sandbox, permissions } = sessionOf(p, 'T-001');
+  assert.equal(sandbox.autoAllowBashIfSandboxed, true);
+  assert.equal(sandbox.allowUnsandboxedCommands, false, 'no command escapes the sandbox');
+  assert.equal(sandbox.network.strictAllowlist, true);
+  const gitDir = join(p.home, '.git');
+  for (const path of ['hooks', 'config', 'HEAD', 'index', 'packed-refs', 'refs/heads/main', 'worktrees/T-009']) assert.ok(sandbox.filesystem.denyWrite.includes(join(gitDir, path)), path);
+  assert.ok(sandbox.filesystem.denyWrite.includes(join(p.worktrees, 'T-001/.git')), 'the worktree cannot point git at another folder');
+  assert.ok(!sandbox.filesystem.denyWrite.includes(join(gitDir, 'worktrees/T-001')), 'its own git folder stays writable, so it can commit');
+  for (const rule of TEST_RULES) assert.ok(permissions.allow.includes(rule), `the doctor's test rule stays: ${rule}`);
+  for (const rule of ['Bash(git merge *)', 'Bash(gh pr merge *)', 'Bash(glab mr merge *)', 'Bash(az repos pr update *)', 'Bash(git push * main)', 'Bash(git push *:refs/heads/main *)', 'Bash(git credential *)']) {
+    assert.ok(permissions.deny.includes(rule), rule);
+  }
+});
+
+test('session_bash "allowlist" keeps one allow rule per command, and without the sandbox the session has no sandbox block whatever session_bash says', () => {
+  const p = project({ config: { commands: DOCTOR_COMMANDS, session_bash: 'allowlist' } });
+  ticket(p, 'T-001');
+  assert.equal(factory(p, ['sequential']).status, 0);
+  const listed = sessionOf(p, 'T-001');
+  assert.equal(listed.sandbox.autoAllowBashIfSandboxed, false);
+  assert.ok(listed.sandbox.filesystem.denyWrite.includes(join(p.home, '.git/hooks')), 'the git deny list holds in both modes');
+  for (const rule of TEST_RULES) assert.ok(listed.permissions.allow.includes(rule), rule);
+
+  const q = project({ config: { commands: DOCTOR_COMMANDS, sandbox: false } });
+  ticket(q, 'T-001');
+  assert.equal(factory(q, ['sequential']).status, 0);
+  const open = sessionOf(q, 'T-001');
+  assert.equal(open.sandbox, undefined, 'no sandbox, so no autoAllowBashIfSandboxed: the allow rules decide');
+  for (const rule of TEST_RULES) assert.ok(open.permissions.allow.includes(rule), rule);
+  assert.ok(open.permissions.deny.includes('Bash(git push * main)'));
+});
+
 // ---------- the wiring between the doctor and the runner ----------
 
 test('run.sh runs the machine fixes after the install of a fresh worktree and before the baseline test, and a failing one stops the ticket', () => {

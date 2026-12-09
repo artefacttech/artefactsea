@@ -121,6 +121,9 @@ const SCAFFOLD_STANDARD = '.factory-standard.json';
 const IGNORE_LINES = ['factory/tickets/T-*.md', 'factory/logs/', 'factory/.obsidian/', 'factory/.usage.lock/', 'factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', 'factory/.machine.json'];
 // Runtime files that later versions added. Upgrade appends the lines an older project's .gitignore lacks.
 const UPGRADE_IGNORE_LINES = ['factory/.retro.lock', 'factory/.watch.lock', 'factory/.sessions/', 'factory/.machine.json'];
+// Upgrade adds "session_bash": "sandbox" to a sandboxed project, which changes how its sessions run Bash.
+const SESSION_BASH_NOTE =
+  'factory/config.json got "session_bash": "sandbox": a sandboxed session now runs any Bash command the sandbox holds without an allow rule. The deny rules, the guard hook, the write list and the network allowlist still hold. Set it to "allowlist" to keep one allow rule per command.';
 const PROPOSED_PATCH = 'factory/logs/doctor-proposed.patch';
 const MACHINE_FILE = 'factory/.machine.json';
 const BASELINE_FILE = 'factory/standard-baseline.json';
@@ -889,6 +892,8 @@ function planUpgrade(p, version) {
     'templates/config.json',
   );
   ops.push(mergeJson(p, 'factory/config.json', (existing) => addMissing(existing, template)));
+  const notes = [];
+  if (!('session_bash' in config) && config.sandbox !== false) notes.push(SESSION_BASH_NOTE);
 
   // C7 .gitignore lines for the runtime files of newer versions. The event log sits in factory/logs/, so it needs its
   // own line only where factory/logs/ is not ignored.
@@ -901,7 +906,7 @@ function planUpgrade(p, version) {
   );
 
   // C9 needs judgement, so the skill does it.
-  const notes = p.exists('factory/memory.md') ? ['factory/memory.md exists: split it into topic notes (section C step 9).'] : [];
+  if (p.exists('factory/memory.md')) notes.push('factory/memory.md exists: split it into topic notes (section C step 9).');
   return { ops, notes };
 }
 

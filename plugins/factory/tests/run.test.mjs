@@ -283,9 +283,14 @@ test('ticket sessions get the Bash sandbox with this ticket\'s paths filled in',
   assert.equal(env.npm_config_cache, join(realpathSync(tmpdir()), 'factory-cache/npm'), 'package caches move out of the home folder');
   assert.equal(sandbox.failIfUnavailable, true, 'no silent fallback to unsandboxed commands');
   assert.equal(sandbox.allowUnsandboxedCommands, false, 'dangerouslyDisableSandbox is ignored');
-  assert.equal(sandbox.autoAllowBashIfSandboxed, false, 'the permission rules still decide which commands run');
+  assert.equal(sandbox.autoAllowBashIfSandboxed, true, 'session_bash "sandbox": the sandbox, not an allow rule per command, holds a Bash command');
   assert.deepEqual(sandbox.filesystem.allowWrite, [first.cwd, join(p.home, 'factory/tickets/T-001.md'), join(p.home, 'factory/logs'), ...new Set([realpathSync(tmpdir()), realpathSync('/tmp')])]);
-  assert.deepEqual(sandbox.filesystem.denyWrite, [file], 'the session cannot rewrite its own settings');
+  const git = (...parts) => join(p.home, '.git', ...parts);
+  assert.deepEqual(
+    sandbox.filesystem.denyWrite,
+    [file, git('hooks'), git('config'), git('HEAD'), git('index'), git('packed-refs'), git('refs/heads/main'), join(first.cwd, '.git')],
+    'the session cannot rewrite its own settings, nor the git files run.sh later uses outside the sandbox',
+  );
   for (const host of ['registry.npmjs.org', 'pypi.org', 'proxy.golang.org']) assert.ok(sandbox.network.allowedDomains.includes(host), host);
   for (const host of ['github.com', 'api.github.com']) assert.ok(!sandbox.network.allowedDomains.includes(host), `${host}: pushes and PR calls run outside the sandbox`);
   assert.equal(sandbox.network.strictAllowlist, true);
@@ -722,7 +727,9 @@ test('run.sh retro runs the session in a fresh retro worktree with its own setti
     assert.ok(deny.includes(rule), rule);
   }
   assert.equal(settings.sandbox.filesystem.allowWrite[0], tree, 'the retro worktree is the write area');
-  assert.deepEqual(settings.sandbox.filesystem.denyWrite, [join(p.home, 'factory/logs/retro-T-001.settings.json')]);
+  const denyWrite = settings.sandbox.filesystem.denyWrite;
+  assert.equal(denyWrite[0], join(p.home, 'factory/logs/retro-T-001.settings.json'));
+  for (const path of [join(p.home, '.git/hooks'), join(p.home, '.git/config'), join(tree, '.git')]) assert.ok(denyWrite.includes(path), path);
 
   const again = factory(p, ['retro', 'T-001']);
   assert.equal(again.status, 1, 'a done ticket gets no second retro');

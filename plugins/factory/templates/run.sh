@@ -1297,6 +1297,25 @@ const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 // session never merges, opens a session, starts the watcher or runs the doctor, which installs and runs every suite.
 const PERSON_ONLY = /run\.sh (watch|retro|resume|split|approve|open|console|inbox|review|status|digest|doctor)\b|factory\/doctor\.mjs\b/;
 
+// How a sandboxed session runs Bash. "sandbox", the default: any command the sandbox holds runs without an allow rule,
+// bounded by the deny rules, the guard hook, the write list and the network allowlist. "allowlist": every command needs
+// an allow rule, as in 1.4. Without the sandbox every command needs an allow rule whatever session_bash says.
+const sessionBash = () => (config.session_bash === 'allowlist' ? 'allowlist' : 'sandbox');
+
+// The git files a sandboxed session must not write. Claude Code opens the whole git folder to a session in a linked
+// worktree, and run.sh later runs git there outside the sandbox: a session that wrote the hooks, the config or its
+// worktree's .git file could run code outside the sandbox, and one that moved the base branch or another worktree's
+// HEAD could merge its own work.
+function gitDenyWrite(dir) {
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], dir);
+  const own = git(['rev-parse', '--absolute-git-dir'], dir);
+  if (!common.ok || !own.ok) return [];
+  const c = common.out;
+  const worktrees = join(c, 'worktrees');
+  const others = existsSync(worktrees) ? readdirSync(worktrees).map((name) => join(worktrees, name)).filter((path) => realPath(path) !== realPath(own.out)) : [];
+  return [join(c, 'hooks'), join(c, 'config'), join(c, 'HEAD'), join(c, 'index'), join(c, 'packed-refs'), join(c, 'refs/heads', baseBranch()), join(dir, '.git'), ...others];
+}
+
 const commandList = (value) => (Array.isArray(value) ? value : [value]).map((v) => String(v ?? '').trim()).filter(Boolean);
 
 // The test and typecheck commands a session may run: commands.test (the gate), commands.test_fast (the coder and the
@@ -1316,8 +1335,15 @@ function testRules() {
 function sessionSettings(ticket, dir, local, retroOf = null) {
   const template = JSON.parse(readFileSync(join(F, 'session-settings.json'), 'utf8'));
   const temp = realPath(tmpdir());
+  const base = baseBranch();
   const fill = (rule) =>
-    rule.replaceAll('{{WORKTREE}}', dir).replaceAll('{{FACTORY_HOME}}', HOME).replaceAll('{{TICKET}}', ticket.id).replaceAll('{{RETRO_TICKET}}', retroOf ?? '').replaceAll('{{TMPDIR}}', temp);
+    rule
+      .replaceAll('{{WORKTREE}}', dir)
+      .replaceAll('{{FACTORY_HOME}}', HOME)
+      .replaceAll('{{TICKET}}', ticket.id)
+      .replaceAll('{{RETRO_TICKET}}', retroOf ?? '')
+      .replaceAll('{{TMPDIR}}', temp)
+      .replaceAll('{{BASE}}', base);
   const fillAll = (value) => {
     if (typeof value === 'string') return fill(value);
     if (Array.isArray(value)) return value.map(fillAll);
@@ -1350,6 +1376,8 @@ function sessionSettings(ticket, dir, local, retroOf = null) {
   // sandbox_env moves package caches from the home folder, which sandboxed commands cannot write, to the temp folder.
   const sandbox = SANDBOX && template.sandbox ? fillAll(template.sandbox) : null;
   if (sandbox) {
+    sandbox.autoAllowBashIfSandboxed = sessionBash() === 'sandbox';
+    sandbox.filesystem = { ...sandbox.filesystem, denyWrite: [...(sandbox.filesystem?.denyWrite ?? []), ...gitDenyWrite(dir)] };
     for (const key of ['allowWrite', 'denyWrite']) {
       if (sandbox.filesystem?.[key]) sandbox.filesystem[key] = [...new Set(sandbox.filesystem[key].map(realPath))];
     }

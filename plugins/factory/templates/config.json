@@ -44,6 +44,7 @@
   "slot_teardown_command": "",
   "main_model": "claude-sonnet-5-5",
   "sandbox": true,
+  "session_bash": "sandbox",
   "sandbox_local_binding": true,
   "read_roots": [],
   "merge": {
