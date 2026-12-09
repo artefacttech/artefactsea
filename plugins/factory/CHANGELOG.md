@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+The factory says how autonomous it is. Before, the event log held every stop and merge, and nobody could say how many tickets needed a person or why.
+
+- New `factory/run.sh autonomy [--since <ISO time>] [--json]`, for a person. From `factory/logs/events.jsonl` alone it counts, for the last 7 days by default: the tickets merged, and of them those the merge policy merged with no person involved, those it merged after a person answered, and those a person merged; the open tickets and those that wait for a person now; the stops for a person by reason; and the median time until a person answered. The average cost stands next to each kind of merge.
+- A stop is one wait: it opens at `needs-human` or `merge-held` and closes at the next `resume` or merge. The two `needs-human` events of one budget stop count once. A hold that cleared by itself, such as CI turning green, is no stop.
+- Limits. A merge by hand on the host counts as merged by a person. An edit of a ticket file without `resume` leaves no event. The reason comes from the words of the question, and an unknown wording is `other question`.
+
+What a live run must still prove: that the reasons a real session writes into its questions fall under the right names, and that the numbers of a real week on bmmb match what the people remember.
+
 A ticket session that finds its tests need a service nobody set up asks the runner for it. The runner tries the cheap safe options by itself and reaches a person only with a concrete command. Before, the sandboxed session could not start Docker, so it lost gate rounds or stopped with a vague `needs-human`.
 
 - New command `factory/run.sh env need <kind>` for a ticket session, with kind `postgres`, `mysql`, `redis` or `mongo`. It leaves the sandbox like `run.sh pr`, through `excludedCommands` and an allow rule. It takes only the kind, and acts only for the session that runs it and that session's slot. The guard denies it with a variable in front, in a compound command or without the absolute path. An unknown kind exits 2 and tells the session to ask a person.

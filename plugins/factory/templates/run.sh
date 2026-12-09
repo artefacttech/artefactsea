@@ -11,7 +11,8 @@
 #        factory/run.sh inbox [--json] | review <id>
 #        factory/run.sh resume <id> [--budget <usd>] [--add-budget <usd>] [--note <text>] [--reset-loops]
 #        factory/run.sh split <id> --criteria AC2[,AC3] [--title <title>] [--line bug|small|feature] [--status ready|needs-human] [--reason <text>]
-#        factory/run.sh approve <id> | digest [--since <ISO time>] | open <id> [--here] | console | doctor [options]
+#        factory/run.sh approve <id> | digest [--since <ISO time>] | autonomy [--since <ISO time>] [--json]
+#        factory/run.sh open <id> [--here] | console | doctor [options]
 #        factory/run.sh env need <postgres|mysql|redis|mongo> (a ticket session) | env status [<id>]
 #
 # The pr verbs are the only way agents and skills reach the git host. No pr verb merges, closes, approves or deletes.
@@ -1976,7 +1977,7 @@ const realPath = (path) => (existsSync(path) ? realpathSync(path) : path);
 
 // Commands only a person runs, and the person's views. Project rules that allow them stay out of every session: a
 // session never merges, opens a session, starts the watcher or runs the doctor, which installs and runs every suite.
-const PERSON_ONLY = /run\.sh (watch|retro|resume|split|approve|open|console|inbox|review|status|digest|doctor)\b|factory\/doctor\.mjs\b/;
+const PERSON_ONLY = /run\.sh (watch|retro|resume|split|approve|open|console|inbox|review|status|digest|autonomy|doctor)\b|factory\/doctor\.mjs\b/;
 
 // How a sandboxed session runs Bash. "sandbox", the default: any command the sandbox holds runs without an allow rule,
 // bounded by the deny rules, the guard hook, the write list and the network allowlist. "allowlist": every command needs
@@ -4865,6 +4866,113 @@ function digest(args) {
   console.log(out.join('\n'));
 }
 
+// ---------- Autonomy numbers: run.sh autonomy ----------
+
+// Why a ticket stopped for a person, from the words run.sh and the skills put into the reason. The first match names it.
+const STOP_REASONS = [
+  ['assumptions to confirm', /assumptions? waits? for your confirmation/],
+  ['criteria not tested here', /not tested here/],
+  ['protected path', /protected path/],
+  ['budget', /budget/i],
+  ['gate round limit', /gate failed \d|failed round|loop_count \d+ reached|limit of \d+ gate rounds/],
+  ['conflict', /conflict/i],
+  ['missing service', /Docker|server is installed|did not start|no service run\.sh can start/],
+  ['gate evidence', /no recorded|no gate round is recorded|last gate round reads|verdict/],
+  ['CI', /\bCI is\b/],
+  ['merge-result test', /merge result|merge-result/],
+  ['coder blocked', /coder is blocked/],
+  ['PR feedback', /PR came back|feedback/],
+];
+const stopReason = (detail) => STOP_REASONS.find(([, re]) => re.test(detail))?.[0] ?? 'other question';
+
+// The autonomy numbers of the event log from since on, a pure function of its entries. A stop is one wait of a ticket
+// for a person: it opens at needs-human or merge-held and closes at the next resumed or merge, so the two needs-human
+// events of one stop count once. A hold that cleared by itself before the policy merged (CI turned green) is no stop.
+// A ticket is hands-off when the policy merged it and no person answered or approved before.
+// Returns { merged: [{ id, by: 'policy' | 'person', handsOff, stops, cost }], open: [{ id, waiting }],
+// stops: [{ ticket, at, kind, reason, answered_at, by_person }], reasons: [[reason, count]], medianWaitMs }.
+function autonomyNumbers(entries, since) {
+  const at = (e) => Date.parse(e.time);
+  const byTicket = new Map();
+  for (const e of entries) {
+    if (!/^T-\d+$/.test(e.ticket ?? '')) continue;
+    byTicket.set(e.ticket, [...(byTicket.get(e.ticket) ?? []), e]);
+  }
+  const merged = [];
+  const open = [];
+  const stops = [];
+  for (const [id, all] of byTicket) {
+    if (!all.some((e) => at(e) >= since)) continue;
+    const own = [];
+    let waiting = null;
+    let persons = 0;
+    let merge = null;
+    for (const e of all) {
+      if (merge) break;
+      if ((e.event === 'needs-human' || e.event === 'merge-held') && !waiting) {
+        waiting = { ticket: id, at: e.time, kind: e.event, reason: stopReason(e.detail), answered_at: null, by_person: false };
+        own.push(waiting);
+      } else if (e.event === 'resumed' || e.event === 'merged' || e.event === 'auto-merged') {
+        const person = e.event !== 'auto-merged';
+        if (person) persons += 1;
+        if (waiting) Object.assign(waiting, { answered_at: e.time, by_person: person });
+        waiting = null;
+        if (e.event !== 'resumed') merge = e;
+      }
+    }
+    // A hold that cleared by itself, such as CI turning green before the policy merged, was no stop for a person.
+    const forPerson = own.filter((s) => s.by_person || !s.answered_at);
+    stops.push(...forPerson.filter((s) => Date.parse(s.at) >= since));
+    if (merge && at(merge) >= since) merged.push({ id, by: merge.event === 'auto-merged' ? 'policy' : 'person', handsOff: merge.event === 'auto-merged' && persons === 0, stops: forPerson.length, cost: Number(merge.cost_usd) || 0 });
+    else if (!merge) open.push({ id, waiting: Boolean(waiting) });
+  }
+  const counts = new Map();
+  for (const s of stops) counts.set(s.reason, (counts.get(s.reason) ?? 0) + 1);
+  const waits = stops.filter((s) => s.by_person).map((s) => Date.parse(s.answered_at) - Date.parse(s.at)).sort((a, b) => a - b);
+  const medianWaitMs = waits.length ? (waits[Math.floor((waits.length - 1) / 2)] + waits[Math.ceil((waits.length - 1) / 2)]) / 2 : null;
+  return { merged, open, stops, reasons: [...counts].sort((a, b) => b[1] - a[1]), medianWaitMs };
+}
+
+function autonomy(args) {
+  const usage = 'usage: factory/run.sh autonomy [--since <ISO time>] [--json]';
+  const o = personOptions(args, { flags: ['json'], valued: ['since'] }, usage);
+  if (o._.length) throw usageError(usage);
+  const since = o.since === undefined ? Date.now() - 7 * 24 * 3600 * 1000 : Date.parse(o.since);
+  if (!Number.isFinite(since)) throw usageError(usage, `--since takes an ISO time such as 2026-12-09T00:00:00Z, not "${o.since}".`);
+  const from = new Date(since).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const n = autonomyNumbers(existsSync(EVENTS) ? jsonLines(readFileSync(EVENTS, 'utf8')).filter(Boolean) : [], since);
+  if (o.json) return console.log(JSON.stringify({ since: from, ...n }, null, 2));
+  const handsOff = n.merged.filter((m) => m.handsOff);
+  const helped = n.merged.filter((m) => m.by === 'policy' && !m.handsOff);
+  const byPerson = n.merged.filter((m) => m.by === 'person');
+  const share = (part, whole) => (whole ? `${Math.round((part / whole) * 100)}%` : 'n/a');
+  const average = (list) => (list.length ? money(list.reduce((sum, m) => sum + m.cost, 0) / list.length) : 'n/a');
+  const span = (ms) => (ms < 3600e3 ? `${Math.max(1, Math.round(ms / 60e3))} min` : ms < 48 * 3600e3 ? `${(ms / 3600e3).toFixed(1)} h` : `${(ms / 86400e3).toFixed(1)} days`);
+  const out = [`Autonomy since ${from}`, ''];
+  if (!n.merged.length) out.push('No ticket merged in this time.');
+  else {
+    out.push(
+      `Merged tickets: ${n.merged.length}, of them ${handsOff.length} without a person (${share(handsOff.length, n.merged.length)}).`,
+      `  merged by the merge policy, no person involved:      ${handsOff.length}, average cost ${average(handsOff)} USD`,
+      `  merged by the merge policy after a person answered:  ${helped.length}, average cost ${average(helped)} USD`,
+      `  merged by a person, with approve or on the host:     ${byPerson.length}, average cost ${average(byPerson)} USD`,
+    );
+  }
+  const waiting = n.open.filter((t) => t.waiting);
+  out.push(`Open tickets: ${n.open.length}${waiting.length ? `, of them ${waiting.length} wait for a person now: ${waiting.map((t) => t.id).join(', ')}` : ''}.`, '');
+  if (!n.stops.length) out.push('No ticket stopped for a person.');
+  else {
+    const width = Math.max(...n.reasons.map(([reason]) => reason.length));
+    out.push(
+      `Stops for a person: ${n.stops.length}${n.merged.length ? `, ${(n.merged.reduce((sum, m) => sum + m.stops, 0) / n.merged.length).toFixed(1)} per merged ticket` : ''}.`,
+      ...n.reasons.map(([reason, count]) => `  ${reason.padEnd(width)}  ${count}`),
+    );
+    const answered = n.stops.filter((s) => s.by_person).length;
+    if (n.medianWaitMs !== null) out.push(`A person answered ${answered} of them, after ${span(n.medianWaitMs)} in the median.`);
+  }
+  console.log(out.join('\n'));
+}
+
 // ---------- Sessions for a person: run.sh open and run.sh console ----------
 
 const TMUX = process.env.FACTORY_TMUX || 'tmux';
@@ -4999,7 +5107,7 @@ function consoleCmd(args) {
   process.exitCode = r.status ?? 1;
 }
 
-const PERSON_VERBS = { inbox, resume, split, review, approve, digest, open: openSession, console: consoleCmd };
+const PERSON_VERBS = { inbox, resume, split, review, approve, digest, autonomy, open: openSession, console: consoleCmd };
 
 const [command, ...rest] = process.argv.slice(2).filter((arg) => arg !== '-');
 const local = rest.includes('--local');
@@ -5082,6 +5190,7 @@ switch (command) {
   case 'review':
   case 'approve':
   case 'digest':
+  case 'autonomy':
   case 'open':
   case 'console':
     try {
@@ -5095,7 +5204,7 @@ switch (command) {
     break;
   default:
     console.error(
-      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | approve <id> | digest | open <id> | console | doctor | top | follow <id> | monitor | board | report | cleanup | memcheck | pr | env',
+      'usage: factory/run.sh sequential [--local] | parallel [--local] | watch | retro <id> | status | events | inbox | resume <id> | split <id> | review <id> | approve <id> | digest | autonomy | open <id> | console | doctor | top | follow <id> | monitor | board | report | cleanup | memcheck | pr | env',
     );
     process.exit(2);
 }

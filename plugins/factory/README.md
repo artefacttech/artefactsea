@@ -32,6 +32,7 @@ Open `claude` once in the project root before the first factory run, and accept 
 4. **Answer the inbox:** the `inbox` window runs `/factory:inbox`. It asks one question per item and carries out your answer with `run.sh`.
 5. **Merge:** `factory/run.sh approve <id>` merges a PR with one command, a local one or one on the git host, after a test run on the merge result. A click on the host counts too. With the merge policy on, the watcher merges every PR that passes its rules, and leaves the rest in the inbox.
 6. **Read the digest:** `factory/run.sh digest` lists what the policy merged since yesterday, each with the command that reverts it.
+7. **Read the numbers:** `factory/run.sh autonomy` says how many tickets merged without a person in the last week and why the others stopped.
 
 ## Normal mode and vendor mode
 
@@ -857,6 +858,37 @@ Waiting for you: T-006. factory/run.sh inbox says why.
 ```
 
 A merge that took assumptions in mode `merge` adds the line `  unreviewed assumptions: A1 <question>; A2 <question>` under its revert command.
+
+### autonomy
+
+```
+factory/run.sh autonomy [--since <ISO time>] [--json]
+```
+
+How much the factory did without a person since the time, by default the last 7 days. It reads only `factory/logs/events.jsonl`:
+
+```
+Autonomy since 2026-12-03T08:00:00Z
+
+Merged tickets: 4, of them 2 without a person (50%).
+  merged by the merge policy, no person involved:      2, average cost 1.00 USD
+  merged by the merge policy after a person answered:  1, average cost 3.00 USD
+  merged by a person, with approve or on the host:     1, average cost 2.00 USD
+Open tickets: 2, of them 1 wait for a person now: T-005.
+
+Stops for a person: 3, 0.5 per merged ticket.
+  budget                  1
+  assumptions to confirm  1
+  other question          1
+A person answered 2 of them, after 1.3 h in the median.
+```
+
+- A stop is one wait of a ticket for a person. It opens at `needs-human` or `merge-held` and closes at the next `resume` or merge. A hold that cleared by itself before the policy merged, such as CI turning green, is no stop.
+- A ticket merged without a person when the merge policy merged it and nobody resumed or approved it before.
+- The reason of a stop comes from the words of its question or hold: assumptions to confirm, criteria not tested here, protected path, budget, gate round limit, conflict, missing service, gate evidence, CI, merge-result test, coder blocked, PR feedback. Anything else is `other question`.
+- The reasons say where to look. Many `other question` stops mean tickets are underspecified. Many `budget` stops mean the budgets are too low for the line. Many `assumptions to confirm` stops with no corrections are a case for `"assumptions": "merge"`.
+- `--json` prints the merged tickets, the open ones, each stop with its times, the reason counts and the median wait in milliseconds.
+- Limits. The numbers are as complete as the event log: a ticket whose events were deleted is not counted. A merge by hand on the host counts as merged by a person. A person who edits a ticket file without `resume` leaves no event. The time is the time a ticket waited, not the time a person worked.
 
 ## Assume and flag
 
