@@ -183,6 +183,78 @@ fs.writeFileSync(process.env.FAKE_LOG, JSON.stringify({ status: r.status, stdout
   assert.deepEqual(inbox.actions.map((a) => a.command), ['factory/run.sh resume T-001', 'factory/run.sh resume T-001 --note "cannot test here"']);
 });
 
+// A postgres installation for the local step: initdb, pg_ctl and psql record their calls. pg_ctl start runs a server
+// that listens on the port and writes postmaster.pid as postgres does, and stops on SIGINT, postgres's fast shutdown.
+const FAKE_POSTGRES = {
+  initdb: `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const dir = args[args.indexOf('-D') + 1];
+const from = args.find((a) => a.startsWith('--pwfile=')).slice('--pwfile='.length);
+const password = fs.readFileSync(from, 'utf8').trim();
+fs.mkdirSync(dir, { recursive: true });
+fs.appendFileSync(process.env.FAKE_PG_LOG, JSON.stringify({ tool: 'initdb', args, password }) + '\\n');
+`,
+  pg_ctl: `#!/usr/bin/env node
+const fs = require('fs');
+const net = require('net');
+const { spawn } = require('child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_PG_LOG, JSON.stringify({ tool: 'pg_ctl', args }) + '\\n');
+const dir = args[args.indexOf('-D') + 1];
+const port = Number(/-p (\\d+)/.exec(args[args.indexOf('-o') + 1])[1]);
+spawn(process.execPath, [__dirname + '/postgres-server.js', dir, String(port)], { detached: true, stdio: 'ignore' }).unref();
+const probe = () => net.connect(port, '127.0.0.1').on('connect', () => process.exit(0)).on('error', () => setTimeout(probe, 50));
+probe();
+`,
+  psql: `#!/usr/bin/env node
+require('fs').appendFileSync(process.env.FAKE_PG_LOG, JSON.stringify({ tool: 'psql', args: process.argv.slice(2), password: process.env.PGPASSWORD ?? null }) + '\\n');
+`,
+  'postgres-server.js': `const [dir, port] = process.argv.slice(2);
+require('fs').writeFileSync(dir + '/postmaster.pid', process.pid + '\\n' + dir + '\\n');
+require('net').createServer().listen(Number(port), '127.0.0.1');
+process.on('SIGINT', () => process.exit(0));
+`,
+};
+
+test('local: without Docker an installed postgres runs per slot from factory/.sessions, with a locked superuser, and cleanup stops it', () => {
+  const p = project();
+  withDocker(p, { up: false });
+  const log = join(p.base, 'pg-calls.jsonl');
+  for (const [name, text] of Object.entries(FAKE_POSTGRES)) {
+    writeFileSync(join(p.bin, name), text);
+    chmodSync(join(p.bin, name), 0o755);
+  }
+  ticket(p, 'T-001', { status: 'running' });
+  session(p, 'T-001');
+  const r = need(p, 'postgres', 'T-001', { FAKE_PG_LOG: log });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.split('\n')[0], 'DATABASE_URL=postgresql://factory:factory@127.0.0.1:23101/app');
+  assert.match(r.stdout, /^postgres runs as a local instance on 127\.0\.0\.1:23101 for slot 1/m);
+  const dir = join(p.home, 'factory/.sessions/services/postgres-slot1');
+  const [record] = services(p).services;
+  assert.deepEqual([record.how, record.stop], ['local', { dir }]);
+  const pgCalls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const [init, start, psql] = pgCalls;
+  assert.equal(init.args.find((a) => a.startsWith('--pwfile=')), '--pwfile=/dev/stdin', 'the password never touches a file');
+  assert.match(init.password, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(start.args.slice(-2), ['-p 23101 -c listen_addresses=127.0.0.1 -c unix_socket_directories=\'\'', 'start']);
+  assert.equal(psql.password, init.password);
+  assert.deepEqual(psql.args.filter((a, i) => psql.args[i - 1] === '-c'), ["CREATE ROLE factory LOGIN CREATEDB PASSWORD 'factory'", 'CREATE DATABASE app OWNER factory', 'ALTER ROLE postgres PASSWORD NULL']);
+  const pid = Number(readFileSync(join(dir, 'postmaster.pid'), 'utf8').split('\n')[0]);
+  try {
+    writeFileSync(join(p.home, 'factory/tickets/T-001.md'), ticketText(p, 'T-001').replace(/^status:.*$/m, 'status: merged'));
+    assert.equal(factory(p, ['cleanup'], env(p)).status, 0);
+    assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the local postgres stopped');
+    assert.ok(!existsSync(dir), 'its data went with it');
+    assert.deepEqual(services(p).services, []);
+  } finally {
+    try {
+      process.kill(pid, 'SIGINT');
+    } catch {}
+  }
+});
+
 test('env need refuses an unknown kind, extra words, a call outside a session and a call for a session it does not run below', () => {
   const p = project();
   withDocker(p);
