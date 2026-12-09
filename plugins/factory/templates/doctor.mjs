@@ -1500,6 +1500,7 @@ export const FACTORY_PATHS = [
   ['factory/config.json'],
   ['factory/run.sh'],
   ['factory/doctor.mjs'],
+  ['factory/confine.mjs'],
   ['factory/monitor.mjs'],
   ['factory/standard-check.mjs'],
   ['factory/standard-baseline.json'],

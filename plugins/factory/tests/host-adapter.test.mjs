@@ -1,6 +1,6 @@
 import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
@@ -41,6 +41,7 @@ function project({ gitHost, gitHostUrl = '', remote, helper = HELPER, web = '', 
   Object.assign(config, { git_host: gitHost, git_host_url: gitHostUrl, default_branch: 'main' });
   writeFileSync(join(home, 'factory/config.json'), JSON.stringify(config, null, 2));
   writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  copyFileSync(join(plugin, 'templates/confine.mjs'), join(home, 'factory/confine.mjs'));
   chmodSync(join(home, 'factory/run.sh'), 0o755);
   for (const cli of ['gh', 'glab', 'az']) {
     writeFileSync(join(bin, cli), `#!/bin/sh\nexec "${process.execPath}" "${fakeHost}" ${cli} "$@"\n`);
