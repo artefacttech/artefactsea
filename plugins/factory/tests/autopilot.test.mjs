@@ -415,7 +415,7 @@ test('approve never sets aside a failed gate, red CI or a failing merge-result t
   setCommands(p, { test: loggedTest(log) });
   const gateFail = factory(p, ['approve', 'T-005']);
   assert.equal(gateFail.status, 1);
-  assert.match(gateFail.stderr, new RegExp(`T-005 is not merged: the recorded gate of commit ${t5} reads qa FAIL\\. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate, CI or the merge-result test\\.`));
+  assert.match(gateFail.stderr, new RegExp(`T-005 is not merged: the recorded gate of commit ${t5} reads qa FAIL\\. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox, never a failed gate, CI, confine_tests "require" or the merge-result test\\.`));
   assert.match(factory(p, ['approve', 'T-006']).stderr, /T-006 is not merged: CI is red\./);
   assert.equal(runsOf(log), 0, 'no test ran for a hold approve keeps');
   const failing = factory(p, ['approve', 'T-007']);
@@ -508,7 +508,7 @@ test('the latest recorded verdict of each agent decides: a FAIL after a PASS on 
   assert.deepEqual(heldFor(p, 'T-001'), [`the recorded gate of commit ${head.slice(0, 7)} reads reviewer FAIL`]);
   const refused = factory(p, ['approve', 'T-001']);
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, new RegExp(`T-001 is not merged: the recorded gate of commit ${head.slice(0, 7)} reads reviewer FAIL\\. approve sets aside missing gate evidence, the gate round limit, the budget and the protected paths, never a failed gate`));
+  assert.match(refused.stderr, new RegExp(`T-001 is not merged: the recorded gate of commit ${head.slice(0, 7)} reads reviewer FAIL\\. approve sets aside tests that wrote factory files, missing gate evidence, the gate round limit, the budget, the protected paths and a merge-result test without a sandbox, never a failed gate`));
   assert.match(ticketText(p, 'T-001'), /- reviewer: PASS/, 'the ticket text the session wrote still reads PASS: it does not decide');
   assert.equal(field(p, 'T-001', 'status'), 'pr-open');
 });
@@ -777,7 +777,7 @@ test('run.sh passes the factory .mcp.json when Context7 is on, as for CodeGraph,
   ticket(p, 'T-001');
   assert.equal(factory(p, ['sequential']).status, 0);
   const [on] = claudeCalls(p);
-  assert.equal(on.args[on.args.indexOf('--mcp-config') + 1], join(p.worktrees, 'T-001/.mcp.json'));
+  assert.equal(on.args[on.args.indexOf('--mcp-config') + 1], join(p.home, '.mcp.json'), 'the main checkout\'s copy: Claude Code starts its servers outside the sandbox, and the worktree\'s copy is the session\'s to edit');
   assert.ok(on.args.includes('--strict-mcp-config'));
 
   const config = JSON.parse(readFileSync(join(p.home, 'factory/config.json'), 'utf8'));

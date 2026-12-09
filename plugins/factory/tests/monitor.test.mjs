@@ -373,6 +373,7 @@ test('run.sh top, follow and monitor reach monitor.mjs, and refuse inside a fact
   const home = project();
   spawnSync('git', ['init', '-q', home]);
   writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  copyFileSync(join(plugin, 'templates/confine.mjs'), join(home, 'factory/confine.mjs'));
   chmodSync(join(home, 'factory/run.sh'), 0o755);
   copyFileSync(script, join(home, 'factory/monitor.mjs'));
   ticket(home, 'T-001', { status: 'pr-open' });

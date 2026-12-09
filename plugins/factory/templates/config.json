@@ -47,6 +47,7 @@
   "sandbox": true,
   "session_bash": "sandbox",
   "sandbox_local_binding": true,
+  "confine_tests": "prefer",
   "read_roots": [],
   "merge": {
     "mode": "manual",

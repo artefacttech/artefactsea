@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
+import { confined, confinePlan, confineTool, watchEvidence } from '../templates/confine.mjs';
 
 const mode = process.argv[2];
 const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
@@ -573,17 +574,30 @@ function checkCommitTitle(command) {
 }
 
 // The commit guard runs commands.test_fast, or commands.test when no fast command is set. The gate runs the full one.
+// Hooks run outside the session's sandbox, so the tests, code the coder wrote, run in confine.mjs's sandbox per
+// confine_tests, and a run that changed the gate evidence, factory/config.json or factory/run.sh blocks the commit.
 function runTests() {
   const settings = config();
   const testCommand = String(settings.commands?.test_fast || settings.commands?.test || '').trim();
   if (!testCommand) deny('factory/config.json has no test command, so the commit cannot be checked.');
+  const tool = confineTool();
+  const plan = confinePlan(settings.confine_tests, tool);
+  if (plan.mode === 'refused') deny(`${plan.why}. The commit guard runs no test outside a sandbox. Commit blocked.`);
+  const spawn =
+    plan.mode === 'confined'
+      ? confined(testCommand, { cwd: worktree, home, network: 'local', localBinding: settings.sandbox_local_binding !== false, tool })
+      : { file: '/bin/sh', args: ['-c', testCommand], env: {} };
   const seconds = Math.min(Number(settings.test_timeout_seconds) || 600, 840);
-  const run = spawnSync('/bin/sh', ['-c', testCommand], {
+  const check = watchEvidence(home, ticket);
+  const run = spawnSync(spawn.file, spawn.args, {
     cwd: worktree,
+    env: { ...process.env, ...spawn.env },
     encoding: 'utf8',
     timeout: seconds * 1000,
     maxBuffer: 64 * 1024 * 1024,
   });
+  const changed = check(`the commit guard's \`${testCommand}\``);
+  if (changed.length) deny(`the test command \`${testCommand}\` changed ${changed.join(', ')} in the main checkout. Commit blocked, and the merge of ${ticket} waits for a person.`);
   if (run.error) deny(`the test command \`${testCommand}\` did not finish (${run.error.code ?? run.error.message}). Commit blocked.`);
   if (run.status !== 0) {
     const tail = `${run.stdout ?? ''}\n${run.stderr ?? ''}`.trim().split('\n').slice(-30).join('\n');

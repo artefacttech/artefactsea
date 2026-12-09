@@ -88,6 +88,7 @@ export function project({ testCommand = 'true', host = 'github', origin = true, 
   copyFileSync(join(plugin, 'templates/ticket.md'), join(home, 'factory/tickets/_TEMPLATE.md'));
   writeFileSync(join(home, 'factory/memory/INDEX.md'), '');
   writeFileSync(join(home, 'factory/run.sh'), readFileSync(join(plugin, 'templates/run.sh'), 'utf8').replace('{{VERSION}}', 'test'));
+  copyFileSync(join(plugin, 'templates/confine.mjs'), join(home, 'factory/confine.mjs'));
   chmodSync(join(home, 'factory/run.sh'), 0o755);
   run('git', ['add', '-A'], home);
   run('git', ['commit', '-q', '-m', 'baseline'], home);
