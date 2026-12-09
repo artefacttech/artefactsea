@@ -1035,7 +1035,7 @@ qa maps such a criterion as `untested here: no postgres`, and po as untested, ne
 ### What a session can still do with it
 
 - Start one service per kind in its own slot: a fixed image, or a service of the main checkout's compose file. A compose service runs the repository's image and configuration as merged on the base: its volumes, command and privileges. Docker pulls images outside the sandbox.
-- Reach those services on 127.0.0.1 from its sandbox. In a container the database superuser can run commands in that container, such as postgres `COPY ... TO PROGRAM`, and through a compose service that mounts a host folder, in that folder. A local instance runs outside any sandbox as you, so the tests get a postgres role without superuser rights (the superuser's password is random and kept nowhere) and a redis without `CONFIG`, `MODULE` and `DEBUG`.
+- Reach those services on 127.0.0.1 from its sandbox. In a container the database superuser can run commands in that container, such as postgres `COPY ... TO PROGRAM`, and through a compose service that mounts a host folder, in that folder. A local instance runs outside any sandbox as you, so the tests get a postgres role without superuser rights, and a redis without `CONFIG`, `MODULE` and `DEBUG`. The postgres superuser's password reaches `initdb` through stdin, never a file, and is removed after the set-up.
 - Set its own ticket `needs-human`, which it can do anyway.
 - It cannot pass text that reaches a shell, ask in another ticket's name, choose a slot or a port, or install.
 

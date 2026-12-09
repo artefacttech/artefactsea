@@ -1607,20 +1607,19 @@ const START = {
 
 // Local instances, for a machine without Docker. Their data lives in factory/.sessions/services, which a session cannot
 // write, and they listen on 127.0.0.1 only. A session reaches them from its sandbox and they run outside it, so they deny
-// what would run code there: the postgres superuser has a password nobody keeps and the tests get a role that may
-// create databases, and redis runs without CONFIG, MODULE and DEBUG.
+// what would run code there: the tests get a postgres role that may create databases, and the superuser's password,
+// which reaches initdb through stdin and never a file, is removed after the set-up. redis runs without CONFIG, MODULE
+// and DEBUG.
 const LOCAL = {
   postgres: {
     url: (port) => `postgresql://factory:factory@127.0.0.1:${port}/app`,
     start(bin, dir, port) {
       const password = randomUUID();
-      writeFileSync(`${dir}.pw`, `${password}\n`, { mode: 0o600 });
-      const init = sh(join(bin, 'initdb'), ['-D', dir, '-U', 'postgres', `--pwfile=${dir}.pw`, '-A', 'scram-sha-256', '-E', 'UTF8', '--no-locale']);
-      rmSync(`${dir}.pw`, { force: true });
+      const init = sh(join(bin, 'initdb'), ['-D', dir, '-U', 'postgres', '--pwfile=/dev/stdin', '-A', 'scram-sha-256', '-E', 'UTF8', '--no-locale'], { input: `${password}\n` });
       if (!init.ok) return `initdb failed: ${tail(init, 1)}`;
       const start = sh(join(bin, 'pg_ctl'), ['-D', dir, '-l', join(dir, 'server.log'), '-w', '-t', '60', '-o', `-p ${port} -c listen_addresses=127.0.0.1 -c unix_socket_directories=''`, 'start']);
       if (!start.ok) return `pg_ctl start failed: ${tail(start, 1)}`;
-      const sql = ['-c', "CREATE ROLE factory LOGIN CREATEDB PASSWORD 'factory'", '-c', 'CREATE DATABASE app OWNER factory'];
+      const sql = ['-c', "CREATE ROLE factory LOGIN CREATEDB PASSWORD 'factory'", '-c', 'CREATE DATABASE app OWNER factory', '-c', 'ALTER ROLE postgres PASSWORD NULL'];
       const role = sh(join(bin, 'psql'), ['-v', 'ON_ERROR_STOP=1', '-q', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-d', 'postgres', ...sql], { env: { ...process.env, PGPASSWORD: password } });
       return role.ok ? null : `psql could not create the role and the database: ${tail(role, 1)}`;
     },
