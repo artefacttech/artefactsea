@@ -960,12 +960,12 @@ The kind is `postgres`, `mysql`, `redis` or `mongo`, the kinds the doctor can st
 | Step | When | What run.sh does |
 |---|---|---|
 | existing | The slot has the service from an earlier request or slot start, or a server of that kind listens where `slot_env` or an env example of the main checkout points | Reports it. Starts nothing |
-| compose | Docker runs, and a compose file of the main checkout has a service of that kind with an image | `docker compose up -d --no-deps --no-build` of that service, as the project `factory-<repo>-<hash>-<kind>-slot<n>`. An override file in `factory/.sessions/services/` publishes it on 127.0.0.1 on the slot's port, drops its `container_name`, and adds the variables the URL needs when the file lacks them. It needs Docker Compose 2.24 or later |
+| compose | Docker runs, and a compose file of the main checkout has a service of that kind with an image | `docker compose up -d --no-deps --no-build` of that service, as the project `factory-<repo>-<hash>-<kind>-slot<n>`. An override file in `factory/.sessions/services/` publishes it on 127.0.0.1 on the slot's port and adds the variables the URL needs when the file lacks them. It drops what a slot would share with another slot, your own stack or the host: `container_name`, `volumes`, `volumes_from`, `network_mode`, `privileged`, `pid`, `ipc`, `userns_mode`, `devices`, `cap_add` and `security_opt`. Init scripts the file mounts therefore do not run. Values such as `${PG_PASS:-postgres}` come from the environment, then the `.env` beside the compose file. It needs Docker Compose 2.24 or later |
 | docker | Docker runs | The table's image, `postgres:16-alpine`, `mysql:8`, `redis:7-alpine` or `mongo:7`, as the container `factory-<repo>-<hash>-<kind>-slot<n>` on 127.0.0.1. It waits until the image's own probe answers inside the container |
 | local | postgres (`initdb`, `pg_ctl`, `psql`) or redis (`redis-server`) is installed, on the PATH or where Homebrew and Debian keep postgres | A local instance with its data in `factory/.sessions/services/<kind>-slot<n>`, on 127.0.0.1. mysql and mongo have no local step |
 | propose | Nothing safe worked | Sets the ticket `needs-human` with the exact command a person runs. It never installs anything |
 
-A slot's port for a kind is the slot's app port plus 20000 for postgres, 30000 for mysql, 40000 for redis and 50000 for mongo: postgres in slot 1 of `"base_port": 3101` listens on 23101. A compose file and an env example are read from the main checkout, which a session cannot write, never from the ticket's worktree.
+A slot's port for a kind is the slot's app port plus 20000 for postgres, 30000 for mysql, 40000 for redis and 50000 for mongo: postgres in slot 1 of `"base_port": 3101` listens on 23101. A compose file and an env example are read from the main checkout, which a session cannot write, never from the ticket's worktree. A compose file that is a link into the worktrees folder is not used.
 
 On success it prints the connection lines and one sentence, and exits 0:
 
@@ -978,8 +978,8 @@ The variable is the one an env example uses for that kind, such as `DB_URL`, els
 
 ### Where the values go
 
-- `run.sh` writes them into `env_file` in the worktree, after the `slot_env` lines. A service's line replaces a `slot_env` line of the same name.
-- The commit guard's test run gets them as variables, from the records of the session's slot. `run.sh` gives them to the install, the fixes, `slot_setup_command` and the baseline test of the slot. `confine.mjs` lets a test reach the service's port even with `"sandbox_local_binding": false`.
+- `run.sh` writes them into `env_file` in the worktree, after the `slot_env` lines. A service's line replaces a `slot_env` line of the same name. It writes a new file and renames it over the old name, so a link a session put there is replaced, never written through, and a folder that leads out of the worktree gets nothing.
+- The commit guard's test run gets them as variables, from the records of the session's slot. `run.sh` gives them to the install, the fixes, `slot_setup_command` and the baseline test of the slot. `confine.mjs` lets a test reach the port of a service `run.sh` started even with `"sandbox_local_binding": false`. A server it found gets no such opening.
 - The merge-result test provisions what the project and the ticket need in the merge slot, puts the values into its env file and its variables, and stops those services after the test. A service that cannot start there stops the merge without a kept result, so the next try starts it again.
 
 ### The record
@@ -994,13 +994,13 @@ The variable is the one an env example uses for that kind, such as `DB_URL`, els
 
 - `stop` is `{ "container" }`, `{ "project" }`, `{ "dir" }`, or `null` for a server `run.sh` did not start and never stops.
 - A second request for the same slot and kind returns the record and starts nothing.
-- A slot serves one ticket at a time. The ticket that takes a slot takes its services.
+- A slot serves one ticket at a time. When a ticket starts in a slot, `run.sh` stops what another ticket left there, so the new ticket's tests never meet the other ticket's migrations.
 - The record is written before the start, with `started_at` empty. A `run.sh` that stopped halfway leaves a record that says what to remove, and the next request for that slot and kind, or the release, removes it. Names come from the repository path, the slot and the kind, so nothing is lost between a start and its record.
 
 ### Stopping
 
 - A merge, by `approve`, the merge policy or on the host, stops the ticket's services.
-- After each merge-result test, the merge slot's services stop.
+- The merge slot's services stop after each merge-result test, and before the next one in case a test was interrupted.
 - `run.sh cleanup` stops the services of merged and done tickets next to `slot_teardown_command`, and those of a ticket whose file is gone.
 - A container goes with its volumes (`docker rm -f -v`), a compose project with its volumes (`docker compose -p <project> down -v`), a local instance with its data folder. A stop that fails, such as while Docker is down, keeps the record, and the next `cleanup` tries again.
 
@@ -1034,10 +1034,10 @@ qa maps such a criterion as `untested here: no postgres`, and po as untested, ne
 
 ### What a session can still do with it
 
-- Start one service per kind in its own slot: a fixed image, or a service of the main checkout's compose file. A compose service runs the repository's image and configuration as merged on the base: its volumes, command and privileges. Docker pulls images outside the sandbox.
-- Reach those services on 127.0.0.1 from its sandbox. In a container the database superuser can run commands in that container, such as postgres `COPY ... TO PROGRAM`, and through a compose service that mounts a host folder, in that folder. A local instance runs outside any sandbox as you, so the tests get a postgres role without superuser rights, and a redis without `CONFIG`, `MODULE` and `DEBUG`. The postgres superuser's password reaches `initdb` through stdin, never a file, and is removed after the set-up.
+- Start one service per kind in its own slot: a fixed image, or a service of the main checkout's compose file. A compose service runs the repository's image, command and variables as merged on the base, without its volumes and host-level options. Docker pulls images outside the sandbox.
+- Reach those services on 127.0.0.1 from its sandbox. In a container the database superuser can run commands in that container, such as postgres `COPY ... TO PROGRAM`, and the container reaches the internet. A local instance runs outside any sandbox as you, so the tests get a postgres role without superuser rights, and a redis without `CONFIG`, `MODULE`, `DEBUG`, `MIGRATE`, `REPLICAOF` and `SLAVEOF`. The postgres superuser's password reaches `initdb` through stdin, never a file, and is removed after the set-up. A flaw in the server itself, such as a redis Lua bug, would still run as you.
 - Set its own ticket `needs-human`, which it can do anyway.
-- It cannot pass text that reaches a shell, ask in another ticket's name, choose a slot or a port, or install.
+- It cannot pass text that reaches a shell, ask in another ticket's name, choose a slot or a port, or install. The guard accepts only `<FACTORY_HOME>/factory/run.sh env need <kind>` with one word for the kind.
 
 ### Limits
 
@@ -1045,6 +1045,8 @@ qa maps such a criterion as `untested here: no postgres`, and po as untested, ne
 - The local step was checked in the official postgres 16 and redis 7 images on Linux, not with Homebrew's postgres on a Mac.
 - The merge slot starts and stops its services for each merge-result test, about 15 seconds for postgres.
 - A ticket that moves to another slot gets that slot's services. Its old slot keeps its services until the ticket merges or another ticket takes the slot.
+- A second ticket in a slot starts its services from scratch, about 15 seconds for postgres.
+- `env need` rewrites the worktree's env file from the slot env, as each session start does, so a line the session added there goes.
 - The session must put the values in front of its test command when the project does not read `env_file`. With `"session_bash": "allowlist"`, such a command may need its own allow rule.
 
 ## Sessions for a person (1.4.0)
