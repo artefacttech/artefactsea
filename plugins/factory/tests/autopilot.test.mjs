@@ -611,6 +611,9 @@ test('session_bash "sandbox" lets a sandboxed session run any Bash command the s
   for (const rule of ['Bash(git merge *)', 'Bash(gh pr merge *)', 'Bash(glab mr merge *)', 'Bash(az repos pr update *)', 'Bash(git push * main)', 'Bash(git push *:refs/heads/main *)', 'Bash(git credential *)']) {
     assert.ok(permissions.deny.includes(rule), rule);
   }
+  // The gate evidence in factory/.sessions: an Edit rule denies it, and the sandbox write list names no folder above it.
+  assert.ok(permissions.deny.includes(`Edit(/${p.home}/factory/.sessions/**)`));
+  for (const dir of [p.home, join(p.home, 'factory'), join(p.home, 'factory/.sessions')]) assert.ok(!sandbox.filesystem.allowWrite.includes(dir), dir);
 });
 
 test('session_bash "allowlist" keeps one allow rule per command, and without the sandbox the session has no sandbox block whatever session_bash says', () => {
