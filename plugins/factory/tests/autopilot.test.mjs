@@ -775,7 +775,7 @@ test('run.sh passes the factory .mcp.json when Context7 is on, as for CodeGraph,
   ticket(p, 'T-001');
   assert.equal(factory(p, ['sequential']).status, 0);
   const [on] = claudeCalls(p);
-  assert.equal(on.args[on.args.indexOf('--mcp-config') + 1], join(p.worktrees, 'T-001/.mcp.json'));
+  assert.equal(on.args[on.args.indexOf('--mcp-config') + 1], join(p.home, '.mcp.json'), 'the main checkout\'s copy: Claude Code starts its servers outside the sandbox, and the worktree\'s copy is the session\'s to edit');
   assert.ok(on.args.includes('--strict-mcp-config'));
 
   const config = JSON.parse(readFileSync(join(p.home, 'factory/config.json'), 'utf8'));

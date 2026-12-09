@@ -1706,8 +1706,9 @@ function launch(ticket, dir, local, { retroOf = null, slot = null } = {}) {
     '--strict-mcp-config',
     '--model', config.main_model || 'claude-sonnet-5-5',
   ];
-  // The factory's .mcp.json holds the CodeGraph and Context7 servers that init turned on.
-  if ((config.codegraph || config.context7?.enabled === true) && existsSync(join(dir, '.mcp.json'))) args.push('--mcp-config', join(dir, '.mcp.json'));
+  // The factory's .mcp.json holds the CodeGraph and Context7 servers that init turned on. Claude Code starts them outside
+  // the sandbox, so the file comes from the main checkout: the worktree's copy is the session's to edit.
+  if ((config.codegraph || config.context7?.enabled === true) && existsSync(join(HOME, '.mcp.json'))) args.push('--mcp-config', join(HOME, '.mcp.json'));
   if (limit > 0) args.push('--max-budget-usd', limit.toFixed(2));
   if (process.env.FACTORY_PLUGIN_DIR) args.push('--plugin-dir', process.env.FACTORY_PLUGIN_DIR);
   const kind = retroOf ? 'retro' : 'ticket';
