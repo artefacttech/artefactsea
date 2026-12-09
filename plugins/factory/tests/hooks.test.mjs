@@ -643,7 +643,7 @@ test('a gate agent that stops records its own verdict from its last message, the
   stop('po', [said('p1', '- po: ACCEPT\nCriteria:\n- AC1: met, test/a.test.js')]);
   stop('po', [said('p2', 'Criteria checked.\n\n- po: REJECT\nCriteria:\n- AC1: unmet')], 'po-2');
   stop('reviewer', [said('r3', '- reviewer: PASS | FAIL\nFindings: none')], 'placeholder');
-  stop('reviewer', [said('r4', '- po: ACCEPT')], 'other-agent');
+  stop('reviewer', [said('r4', 'Findings: none\n- qa: PASS')], 'other-agent');
   stop('security', null, 'no-transcript');
   writeFileSync(join(f.worktree, 'src/a.js'), 'export const a = 2;\n');
   stop('qa', [said('q3', '- qa: PASS')], 'dirty');
@@ -662,7 +662,7 @@ test('a gate agent that stops records its own verdict from its last message, the
       ['verdict', 'security', 'NONE', head, false, 'no-transcript', 'session-1'],
       ['verdict', 'qa', 'PASS', head, true, 'dirty', 'session-1'],
     ],
-    'the coder records no verdict',
+    'one record per gate agent stop, none for the coder',
   );
   assert.match(gateRecords(f)[0].time, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
 });
