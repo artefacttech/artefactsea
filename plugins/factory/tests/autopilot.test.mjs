@@ -480,6 +480,24 @@ test('verdicts recorded for an older commit or with uncommitted changes do not c
   assert.equal(field(p, 'T-001', 'status'), 'merged', 'a gate on the head that merges counts');
 });
 
+test('a host PR is judged by the head on origin: a commit pushed after its gate holds it, and the host never sees a merge call', () => {
+  const p = project({ config: AUTO() });
+  const gated = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  // Another clone pushes to the PR branch after the gate: origin moves, the local branch does not.
+  const other = join(p.base, 'other');
+  run('git', ['clone', '-q', '-b', 'factory/T-008', p.origin, other], p.base);
+  writeFileSync(join(other, 'src/late.js'), 'pushed after the gate\n');
+  run('git', ['add', '-A'], other);
+  run('git', ['-c', 'user.email=late@example.com', '-c', 'user.name=late', 'commit', '-q', '-m', 'feat: late'], other);
+  run('git', ['push', '-q', 'origin', 'factory/T-008'], other);
+  const pushed = run('git', ['rev-parse', 'HEAD'], other);
+  setHostPr(p, 8, { head: pushed });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(field(p, 'T-008', 'status'), 'pr-open');
+  assert.equal(hostPrOf(p, 8).merge_attempts, undefined);
+  assert.match(heldFor(p, 'T-008')[0], new RegExp(`^no recorded reviewer, security, qa or po verdict for commit ${pushed.slice(0, 7)}: the last gate ran on ${gated.slice(0, 7)}\\.`));
+});
+
 test('the latest recorded verdict of each agent decides: a FAIL after a PASS on the same commit holds, and approve never sets it aside', () => {
   const p = project({ testCommand: 'true', config: AUTO() });
   const head = localPr(p, 'T-001', { 'src/export.js': 'x\n' });
