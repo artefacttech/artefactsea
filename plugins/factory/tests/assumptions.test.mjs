@@ -2,7 +2,7 @@ import { test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { NOTIFY, claudeCalls, eventsOf, factory, field, localPr, notified, originLog, project, run, setSection, ticket, ticketText } from './fixtures/factory-project.mjs';
+import { NOTIFY, claudeCalls, eventsOf, factory, field, localPr, notified, originLog, plugin, project, run, setSection, ticket, ticketText } from './fixtures/factory-project.mjs';
 
 // Assume and flag: the "## Assumptions" lines a session writes, the merge policy's hold on open ones, approve's
 // confirmation, the merge mode's unreviewed merge and the digest, review and the inbox, and the mode a session gets.
@@ -16,6 +16,7 @@ const LONG = 'Which of the two date helpers does the export reuse, formatDate in
 const A1 = '- A1 2026-12-09T10:00:00Z: Which page size does the export list use? The ticket names none. Assumed: 20 rows. Why: the other lists use 20. If wrong: change PAGE_SIZE in src/export.js. State: open';
 const A2 = `- A2 2026-12-09T10:05:00Z: ${LONG}. Assumed: formatDate. Why: the export already imports it. If wrong: swap the import in src/export.js. State: open`;
 const A3 = '- A3 2026-12-09T10:07:00Z: The label of the export button. Assumed: "Export CSV". Why: the menu says so. If wrong: one string in src/ui.js. State: rejected 2026-12-09T11:00:00Z: use "Download CSV"';
+const PLACEHOLDER = readFileSync(join(plugin, 'templates/ticket.md'), 'utf8').match(/\n## Assumptions\n(<.*>)\n/)[1];
 const MALFORMED = '- A4 2026-12-09T10:09:00Z: The sort order of the rows. Assume: newest first. State: open';
 
 const assumptions = (p, id, ...lines) => setSection(p, id, 'Assumptions', lines.join('\n'));
@@ -24,7 +25,8 @@ const heldOf = (p, id) => eventsOf(p).filter((e) => e.event === 'merge-held' && 
 test('in mode hold an open assumption holds the merge with its question, says so once, and a rejected one never holds', () => {
   const p = project({ config: AUTO('hold') });
   localPr(p, 'T-001', { 'src/export.js': 'export const PAGE_SIZE = 20;\n' });
-  assumptions(p, 'T-001', A1, A2, A3);
+  // A session may leave the template's placeholder above its lines: it is no assumption.
+  assumptions(p, 'T-001', PLACEHOLDER, A1, A2, A3);
   const before = originLog(p, '%H');
   assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
   assert.equal(factory(p, ['watch', '--once', '--local']).status, 0);
@@ -33,7 +35,7 @@ test('in mode hold an open assumption holds the merge with its question, says so
   assert.equal(field(p, 'T-001', 'status'), 'pr-open');
   const why =
     '2 assumptions wait for your confirmation: A1 Which page size does the export list use? The ticket names none; ' +
-    `A2 ${LONG.slice(0, 79)}…. Read them with \`factory/run.sh review T-001\`, then approve with \`factory/run.sh approve T-001\`, which confirms them, ` +
+    `A2 ${LONG.slice(0, 79)}…. Read them with \`factory/run.sh review T-001\`, then approve with \`factory/run.sh approve T-001\`, ` +
     'or correct one with `factory/run.sh resume T-001 --note "A<n>: <the right choice>"`';
   assert.deepEqual(heldOf(p, 'T-001'), [why], 'one merge-held event, not one per tick, and A3 is rejected, so it is not named');
   assert.deepEqual(notified(p).filter((line) => line.startsWith('merge-held|T-001|')), [`merge-held|T-001|${why}`], 'one notification');
@@ -139,6 +141,14 @@ test('review and the inbox list each assumption with its state and name the comm
   const text = factory(p, ['inbox']).stdout;
   assert.ok(text.includes('   - A1 open: Which page size does the export list use?'), text);
   assert.ok(text.includes(`   - Correct an assumption: ${correct}`), text);
+
+  // Nothing is open: the lines stay, and nothing offers a correction.
+  localPr(p, 'T-002', { 'src/ui.js': 'x\n' });
+  assumptions(p, 'T-002', A3);
+  assert.doesNotMatch(factory(p, ['review', 'T-002']).stdout, /Correct one/);
+  const done = JSON.parse(factory(p, ['inbox', '--json']).stdout).items.find((i) => i.ticket === 'T-002');
+  assert.match(done.reason, /\n- A3 rejected /);
+  assert.deepEqual(done.actions.map((a) => a.command), ['factory/run.sh review T-002', 'factory/run.sh approve T-002']);
 });
 
 test('a ticket session gets the assumptions mode as FACTORY_ASSUMPTIONS, and a missing or unknown key means ask', () => {

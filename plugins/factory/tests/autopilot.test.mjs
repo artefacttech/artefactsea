@@ -626,6 +626,7 @@ test('open resumes the ticket session in its worktree with its settings, writes 
   assert.deepEqual(call.args, ['--resume', sid, '--settings', join(p.home, 'factory/logs/T-002.settings.json'), '--setting-sources', 'project,local', '--plugin-dir', '/opt/factory-plugin']);
   assert.equal(call.cwd, join(p.worktrees, 'T-002'));
   assert.deepEqual([call.env.FACTORY_TICKET, call.env.FACTORY_HOME, call.env.FACTORY_SESSION_ID, call.env.FACTORY_WORKTREE], ['T-002', p.home, sid, join(p.worktrees, 'T-002')]);
+  assert.equal(call.env.FACTORY_ASSUMPTIONS, 'hold', 'the reopened session keeps the assumptions mode of the headless one');
   assert.match(ticketText(p, 'T-002'), new RegExp(`- run\\.sh \\S+: a person opened session ${sid} with factory/run\\.sh open\\.`));
   assert.ok(eventsOf(p).some((e) => e.event === 'session-opened' && e.ticket === 'T-002'));
 

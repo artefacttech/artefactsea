@@ -3260,12 +3260,13 @@ const gateLine = (round) => (round ? `R${round.round} ${GATE_AGENTS.map((a) => r
 const ASSUMPTION = /^-\s*(A\d+)\s+(\S+):\s+([^]*?)\.?\s+Assumed:\s+([^]*?)\.?\s+Why:\s+([^]*?)\.?\s+If wrong:\s+([^]*?)\.?\s+State:\s+(open|confirmed|unreviewed|rejected)\b\s*([^]*)$/d;
 
 // [{ id, at, question, assumed, why, ifWrong, state, detail, malformed }]. A line that does not parse is open and
-// malformed, so the merge policy holds it for a person instead of losing it.
+// malformed, so the merge policy holds it for a person instead of losing it. The template's <placeholder> line, which
+// a session may leave above its first line, is no assumption.
 function parseAssumptions(text) {
   return sectionBody(text, 'Assumptions')
     .split('\n')
     .map((line) => line.trim())
-    .filter(Boolean)
+    .filter((line) => line && !/^<.*>$/.test(line))
     .map((line) => {
       const m = ASSUMPTION.exec(line);
       if (m) return { id: m[1], at: m[2], question: m[3], assumed: m[4], why: m[5], ifWrong: m[6], state: m[7], detail: m[8], malformed: false };
@@ -3298,6 +3299,7 @@ const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
 const cut = (text, n) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
 const assumptionSummary = (a) => (a.malformed ? `${a.id} does not follow the assumption format: ${cut(a.question, 80)}` : `${a.id} ${cut(a.question, 80)}`);
 const correctCommand = (id) => `factory/run.sh resume ${id} --note "A<n>: <the right choice>"`;
+const hasOpenAssumption = (t) => parseAssumptions(t.text).some((a) => a.state === 'open');
 
 // The assumptions of a ticket for a person: id, state, question and choice, and with full the reason and the change.
 function assumptionLines(t, { full = false } = {}) {
@@ -3359,7 +3361,7 @@ function reviewItem(t) {
   const actions = [
     { label: `Review ${t.id}`, command: `factory/run.sh review ${t.id}` },
     { label: `Merge ${t.id}: you run it in a terminal`, command: `factory/run.sh approve ${t.id}` },
-    ...(assumed.length ? [{ label: 'Correct an assumption', command: correctCommand(t.id) }] : []),
+    ...(hasOpenAssumption(t) ? [{ label: 'Correct an assumption', command: correctCommand(t.id) }] : []),
   ];
   const reason = [`${t.id} waits for your review and merge: ${where}.${held ? ` ${held}` : ''}`, ...(assumed.length ? ['Assumptions:', ...assumed.map((line) => `- ${line}`)] : [])];
   return inboxItem('review', t, { reason: reason.join('\n'), actions });
@@ -3637,8 +3639,8 @@ function review(args) {
   const held = policyNote(t);
   if (held) out.push(held, '');
   const assumed = assumptionLines(t, { full: true });
-  if (assumed.length) out.push('Assumptions the session made:', ...assumed.map((line) => `  ${line}`), 'Correct one:', `  ${correctCommand(t.id)}`, '');
-  const sendBack =['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
+  if (assumed.length) out.push('Assumptions the session made:', ...assumed.map((line) => `  ${line}`), ...(hasOpenAssumption(t) ? ['Correct one:', `  ${correctCommand(t.id)}`] : []), '');
+  const sendBack = ['Send it back with changes instead:', `  factory/run.sh resume ${t.id} --note "<what to change>"`];
   if (isUrl(t.pr)) {
     out.push(
       `PR: ${t.pr}`,
@@ -3840,7 +3842,7 @@ function mergeHolds(t, policy, { ci = t.ci, head }) {
     hold(
       `${waiting.length} assumption${waiting.length === 1 ? ' waits' : 's wait'} for your confirmation: ${waiting.map(assumptionSummary).join('; ')}`,
       true,
-      `Read them with \`factory/run.sh review ${t.id}\`, then approve with \`factory/run.sh approve ${t.id}\`, which confirms them, or correct one with \`${correctCommand(t.id)}\``,
+      `Read them with \`factory/run.sh review ${t.id}\`, then approve with \`factory/run.sh approve ${t.id}\`, or correct one with \`${correctCommand(t.id)}\``,
     );
   }
   if (isUrl(t.pr)) {
@@ -4314,9 +4316,10 @@ async function autoMerge() {
     if (!lock.ok) continue;
     try {
       const done = await mergeTicket(t, pair);
-      // An open assumption reaches this point only in assumptions mode merge: in the others it held the merge.
-      const unreviewed = done ? settleAssumptions(t, `unreviewed ${stamp()}`, 'merged unreviewed by the merge policy') : [];
       if (done && !done.pending) {
+        // An open assumption reaches this point only in assumptions mode merge: in the others it held the merge. A merge
+        // the host completes later leaves them open, and the retro counts an open one on a merged ticket as unreviewed.
+        const unreviewed = settleAssumptions(t, `unreviewed ${stamp()}`, 'merged unreviewed by the merge policy');
         recordMerge(t, { ...done, unreviewed }, true);
         merged.push(t.id);
       } else setPolicyState(t.id, { at: stamp(), tried: attempt });
@@ -4421,6 +4424,7 @@ function openSession(args) {
     FACTORY_BASE_REF: baseRef(),
     FACTORY_LOCAL: t.local_mode === 'true' ? '1' : '0',
     FACTORY_RETRO: '0',
+    FACTORY_ASSUMPTIONS: assumptionMode(),
   };
   const opened = () => {
     update(t, {}, { workLog: `- run.sh ${stamp()}: a person opened session ${sid} with factory/run.sh open.` });
