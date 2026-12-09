@@ -35,6 +35,7 @@ import { createConnection } from 'node:net';
 import { arch, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { KNOWN_PORTS, SERVICES, envName, listening, serviceKind } from './services.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLAUDE = process.env.FACTORY_CLAUDE || 'claude';
@@ -122,7 +123,7 @@ function runStep(command, cwd, { timeout = STEP_TIMEOUT_S, env = {} } = {}) {
 
 // ---------- a git tree: the integration branch's files, read without a checkout ----------
 
-function openTree(root, ref) {
+export function openTree(root, ref) {
   const list = ref ? git(['ls-tree', '-r', '-z', '--name-only', ref], root) : git(['ls-files', '-z'], root);
   const files = list.out.split('\0').filter(Boolean);
   const set = new Set(files);
@@ -1061,19 +1062,7 @@ export function failingTests(output) {
 }
 
 // ---------- known failures ----------
-
-const KNOWN_PORTS = { postgres: 5432, mysql: 3306, redis: 6379, mongo: 27017, rabbitmq: 5672, elasticsearch: 9200, kafka: 9092, minio: 9000 };
-const SERVICE_KINDS = [
-  ['postgres', /postgres|postgis|timescale/],
-  ['mysql', /mysql|mariadb/],
-  ['redis', /redis|valkey|keydb/],
-  ['mongo', /mongo/],
-  ['rabbitmq', /rabbitmq/],
-  ['elasticsearch', /elasticsearch|opensearch/],
-  ['kafka', /kafka|redpanda/],
-  ['minio', /minio/],
-];
-const serviceKind = (image) => SERVICE_KINDS.find(([, re]) => re.test(String(image ?? '')))?.[0] ?? 'service';
+// The service kinds, their ports and images come from services.mjs, which run.sh shares.
 
 function lockVersion(lock, pkg) {
   if (!isObject(lock?.packages)) return null;
@@ -1731,7 +1720,7 @@ function sizeFacts(root, tree) {
   };
 }
 
-function envFacts(root, tree) {
+export function envFacts(root, tree) {
   const examples = tree.files.filter((f) => /(^|\/)\.env\.(example|sample|template|dist|defaults?)$/.test(f) || /(^|\/)(example|sample)\.env$/.test(f));
   return examples.map((file) => {
     const text = tree.read(file) ?? '';
@@ -1743,7 +1732,7 @@ function envFacts(root, tree) {
   });
 }
 
-function composeFacts(tree) {
+export function composeFacts(tree) {
   const files = tree.files.filter((f) => /^(docker-)?compose([.-][\w.-]+)?\.ya?ml$/.test(posix.basename(f)) && !IGNORED_DIRS.test(f));
   const services = [];
   for (const file of files) {
@@ -1770,19 +1759,6 @@ function composeFacts(tree) {
     }
   }
   return services;
-}
-
-function listening(port, host = '127.0.0.1', ms = 600) {
-  return new Promise((done) => {
-    const socket = createConnection({ port, host });
-    const end = (ok) => {
-      socket.destroy();
-      done(ok);
-    };
-    socket.setTimeout(ms, () => end(false));
-    socket.once('connect', () => end(true));
-    socket.once('error', () => end(false));
-  });
 }
 
 function versionOf(cmd, args, re = /(\d+\.\d+(?:\.\d+)?)/) {
@@ -2203,36 +2179,22 @@ function slotProposal(size, heavyS) {
 
 // Each slot gets its own database container on the app port with a 1 in front (3101 becomes 13101).
 function slotDatabase(svc, project, unit, envExample, setupCommands) {
-  if (!svc || svc.kind !== 'postgres' && svc.kind !== 'mysql' && svc.kind !== 'redis' && svc.kind !== 'mongo') return null;
+  const start = SERVICES[svc?.kind]?.start;
+  if (!start) return null;
   const name = `${project.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-${svc.kind}-slot{slot}`;
   const container = svc.ports.find((p) => p.host === svc.port)?.container ?? KNOWN_PORTS[svc.kind];
-  const env = svc.environment ?? {};
-  const image = svc.image ?? { postgres: 'postgres:16-alpine', mysql: 'mysql:8', redis: 'redis:7-alpine', mongo: 'mongo:7' }[svc.kind];
-  const pass = env.POSTGRES_PASSWORD ?? env.MYSQL_ROOT_PASSWORD ?? 'postgres';
-  const db = env.POSTGRES_DB ?? env.MYSQL_DATABASE ?? 'app';
-  const envFlags = Object.entries(env)
-    .filter(([k]) => /^(POSTGRES|MYSQL|MONGO_INITDB)_/.test(k))
+  const image = svc.image ?? start.image;
+  const variables = start.variables(svc.environment);
+  const envFlags = Object.entries(variables)
     .map(([k, v]) => `-e ${k}=${quote(v)}`)
     .join(' ');
-  const ready = {
-    postgres: `until docker exec ${name} pg_isready -U ${quote(env.POSTGRES_USER ?? 'postgres')} >/dev/null 2>&1; do sleep 1; done`,
-    mysql: `until docker exec ${name} mysqladmin ping --silent >/dev/null 2>&1; do sleep 1; done`,
-    redis: `until docker exec ${name} redis-cli ping >/dev/null 2>&1; do sleep 1; done`,
-    mongo: 'sleep 3',
-  }[svc.kind];
-  const url = {
-    postgres: `DATABASE_URL=postgresql://${env.POSTGRES_USER ?? 'postgres'}:${pass}@localhost:1{port}/${db}`,
-    mysql: `DATABASE_URL=mysql://root:${pass}@localhost:1{port}/${db}`,
-    redis: 'REDIS_URL=redis://localhost:1{port}',
-    mongo: `MONGODB_URI=mongodb://localhost:1{port}/${db}`,
-  }[svc.kind];
-  const urlKey = url.split('=')[0];
-  const key = envExample?.keys.find((k) => k === urlKey) ?? envExample?.keys.find((k) => /DATABASE_URL|DB_URL|REDIS_URL|MONGO/.test(k)) ?? urlKey;
+  const ready = `until docker exec ${name} ${start.ready(variables).map(quote).join(' ')} >/dev/null 2>&1; do sleep 1; done`;
+  const key = envName(svc.kind, envExample?.values);
   const setup = [`docker run -d --name ${name} ${envFlags} -p 1{port}:${container} ${image}`.replace(/\s+/g, ' '), ready, ...setupCommands].join(' && ');
   return {
     slot_setup_command: setup,
     slot_teardown_command: `docker rm -f ${name}`,
-    slot_env: [`${key}=${url.slice(urlKey.length + 1)}`],
+    slot_env: [`${key}=${start.url(variables, 'localhost', '1{port}')}`],
     env_file: envExample?.env_file ?? (unit?.dir && unit.dir !== '.' ? `${unit.dir}/.env` : '.env'),
     test_database: `${svc.kind} (${image}) per slot on port 1{port}, from ${svc.file ? `${svc.file} service ${svc.name}` : 'the CI services'}`,
   };
@@ -2766,7 +2728,15 @@ async function main(argv) {
   return doc.summary.fail ? 1 : 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+// run.sh imports the doctor's readers of compose files and env examples. Its script is stdin, so argv[1] is "-".
+const isMain = () => {
+  try {
+    return Boolean(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+};
+if (isMain()) {
   // Ctrl-C ends the running step's process group and removes the doctor's worktree.
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {

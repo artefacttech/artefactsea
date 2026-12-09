@@ -14,6 +14,7 @@
       "Edit(/{{FACTORY_HOME}}/factory/logs/{{TICKET}}*)",
       "Bash({{FACTORY_HOME}}/factory/run.sh board)",
       "Bash({{FACTORY_HOME}}/factory/run.sh pr *)",
+      "Bash({{FACTORY_HOME}}/factory/run.sh env need *)",
       "Bash({{FACTORY_HOME}}/factory/integrations/board_sync.sh {{TICKET}})"
     ],
     "deny": [
@@ -21,6 +22,8 @@
       "Edit(/{{ROOT}}/vendor/**)",
       "Edit(/{{ROOT}}/factory/run.sh)",
       "Edit(/{{ROOT}}/factory/confine.mjs)",
+      "Edit(/{{ROOT}}/factory/services.mjs)",
+      "Edit(/{{ROOT}}/factory/doctor.mjs)",
       "Edit(/{{ROOT}}/factory/config.json)",
       "Edit(/{{ROOT}}/factory/prices.json)",
       "Edit(/{{ROOT}}/factory/usage.csv)",
@@ -82,7 +85,8 @@
       "git push origin factory/*",
       "git push -u origin factory/*",
       "git push --force-with-lease origin factory/*",
-      "{{FACTORY_HOME}}/factory/run.sh pr *"
+      "{{FACTORY_HOME}}/factory/run.sh pr *",
+      "{{FACTORY_HOME}}/factory/run.sh env need *"
     ],
     "filesystem": {
       "allowWrite": [

@@ -151,6 +151,7 @@ const COPIES = [
   ['templates/monitor.mjs', 'factory/monitor.mjs'],
   ['templates/doctor.mjs', 'factory/doctor.mjs'],
   ['templates/confine.mjs', 'factory/confine.mjs'],
+  ['templates/services.mjs', 'factory/services.mjs'],
   ['templates/launchd/factory-watch.plist', 'factory/launchd/factory-watch.plist'],
   ['standards/code-standard.md', 'docs/conventions/code-standard.md'],
   ['templates/rules/code-standard.md', '.claude/rules/code-standard.md'],

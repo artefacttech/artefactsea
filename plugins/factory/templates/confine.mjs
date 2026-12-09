@@ -44,8 +44,9 @@ const real = (path) => (existsSync(path) ? realpathSync(path) : path);
 
 // The spawn of command confined to cwd: { file, args, env }. env holds the package cache variables of the session
 // sandbox (sandbox_env in factory/session-settings.json), which move the caches into the temp folder. network: "none";
-// "local", localhost only, and only with localBinding; "any", every host, for installs. home is the main checkout.
-export function confined(command, { cwd, home, network, localBinding = true, tool }) {
+// "local", localhost only, and only with localBinding; "any", every host, for installs. ports are the localhost ports of
+// the slot's services (services.mjs), which "local" reaches even without localBinding. home is the main checkout.
+export function confined(command, { cwd, home, network, localBinding = true, tool, ports = [] }) {
   const folder = realpathSync(cwd);
   const main = realpathSync(home);
   const temps = [...new Set([tmpdir(), '/tmp'].filter(existsSync).map((path) => realpathSync(path)))];
@@ -53,7 +54,7 @@ export function confined(command, { cwd, home, network, localBinding = true, too
   // What the code must never write, even inside a temp folder: the main checkout (only its factory folder when the run
   // happens inside it), the repository's git folder and the worktree's .git file, which point git at code to run.
   const kept = [inside(folder, main) ? join(main, 'factory') : main, common.status === 0 ? real(common.stdout.trim()) : null, join(folder, '.git')].filter(Boolean);
-  const box = { writable: [folder, ...temps], kept, network, localBinding };
+  const box = { writable: [folder, ...temps], kept, network, localBinding, ports: ports.filter(Number.isInteger) };
   const env = cacheEnv(main, temps[0]);
   if (tool.name === 'bwrap') return { file: tool.path, args: [...bwrapArgs(box), '--', '/bin/sh', '-c', command], env };
   return { file: tool.path, args: ['-p', seatbelt(box), '/bin/sh', '-c', command], env };
@@ -74,10 +75,11 @@ const ancestors = (path) => (dirname(path) === path ? [] : [dirname(path), ...an
 // The Seatbelt profile. The rules up to the network come from Anthropic's sandbox runtime, the base of Claude Code's own
 // sandbox (SOURCES.md): deny by default, then the process, Mach, sysctl and device rules a toolchain needs. Seatbelt
 // takes the last rule that matches, so the kept paths are denied after the writable folders are allowed.
-function seatbelt({ writable, kept, network, localBinding }) {
+function seatbelt({ writable, kept, network, localBinding, ports }) {
   return [
     ...SEATBELT_BASE,
     ...SEATBELT_NETWORK[network](localBinding !== false),
+    ...(network === 'local' ? ports.map((port) => `(allow network-outbound (remote ip "localhost:${port}"))`) : []),
     '(allow file-read*)',
     '(allow file-write-data (literal "/dev/dtracehelper") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/[0-9]+$"))',
     `(allow file-write* ${writable.map((path) => `(subpath ${quote(path)})`).join(' ')})`,

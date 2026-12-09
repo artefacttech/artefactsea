@@ -54,6 +54,7 @@ const TREE = [
   'factory/monitor.mjs',
   'factory/doctor.mjs',
   'factory/confine.mjs',
+  'factory/services.mjs',
   'factory/standard-baseline.json',
   'factory/launchd/factory-watch.plist',
   'factory/usage.csv',

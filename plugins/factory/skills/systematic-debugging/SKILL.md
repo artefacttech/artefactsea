@@ -68,6 +68,7 @@ Before any fix:
    - Read `git diff <base ref>...HEAD` and `git log` on the ticket branch.
    - Look for new dependencies and configuration changes.
    - Look for environment differences. Each worktree has its own port and database from its slot.
+   - A refused connection on a service port (5432, 3306, 6379, 27017 or a slot's port) or a missing database is the machine, not the code. It is no fix attempt. Stop and report the service kind, so the main session asks `run.sh env need` for it.
 
 4. **Gather evidence in multi-component systems.**
 

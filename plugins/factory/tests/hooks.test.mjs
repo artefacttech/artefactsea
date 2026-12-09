@@ -450,6 +450,44 @@ test('with the sandbox off, compound push and run.sh pr commands are allowed, wi
   assert.equal(bash(f, `FACTORY_TICKET=T-002 ${f.home}/factory/run.sh pr create --head factory/T-002`).status, 2);
 });
 
+test('run.sh env need leaves the sandbox only as a bare command with the absolute path, and never with another FACTORY_TICKET', () => {
+  const f = factory();
+  const need = `${f.home}/factory/run.sh env need`;
+  assert.equal(bash(f, `${need} postgres`).status, 0);
+  for (const command of [`${need} postgres && npm test`, `URL=$(${need} postgres)`, `${need} postgres | head -1`]) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /as a command on its own/);
+  }
+  for (const command of [`${need} $(touch ~/x)`, `${need} \`id\``, `${need} postgres extra`, `${need} "postgres"`]) {
+    const result = bash(f, command);
+    assert.equal(result.status, 2, command);
+    assert.match(result.stderr, /with one kind such as postgres and nothing after it/);
+  }
+  const spoofed = bash(f, `FACTORY_TICKET=T-002 ${need} postgres`);
+  assert.equal(spoofed.status, 2);
+  assert.match(spoofed.stderr, /without a variable assignment in front of it/);
+  const relative = bash(f, 'factory/run.sh env need postgres');
+  assert.equal(relative.status, 2);
+  assert.match(relative.stderr, /the absolute path, no quotes, no variable/);
+  assert.equal(bash(factory({ sandbox: false }), `FACTORY_TICKET=T-002 ${need} postgres`).status, 2, 'not even without the sandbox');
+});
+
+test('the commit guard gives the tests the variables of the services run.sh started for the session\'s slot, and no other slot\'s', () => {
+  const url = 'postgresql://postgres:postgres@127.0.0.1:23101/app';
+  const f = factory({ testCommand: `test "$DATABASE_URL" = "${url}"` });
+  const sessions = join(f.home, 'factory/.sessions');
+  mkdirSync(sessions, { recursive: true });
+  const record = (slot, port, started) => ({ ticket: 'T-001', slot, kind: 'postgres', how: 'docker', host: '127.0.0.1', port, env: { DATABASE_URL: url.replace('23101', String(port)) }, started_at: started, stop: { container: `c${slot}` } });
+  writeFileSync(join(sessions, 'services.json'), JSON.stringify({ services: [record(1, 23101, '2026-12-09T10:00:00Z'), record(2, 23102, '2026-12-09T10:00:00Z')], learned: ['postgres'] }));
+  assert.equal(bash(f, 'git commit -m "feat: add date filter"').status, 2, 'without the session record the guard knows no slot');
+  writeFileSync(join(sessions, 'T-001.json'), JSON.stringify({ id: 'T-001', kind: 'ticket', slot: 1 }));
+  const result = bash(f, 'git commit -m "feat: add date filter"');
+  assert.equal(result.status, 0, result.stderr);
+  writeFileSync(join(sessions, 'services.json'), JSON.stringify({ services: [record(1, 23101, null)], learned: [] }));
+  assert.equal(bash(f, 'git commit -m "feat: add date filter"').status, 2, 'a start that did not finish gives nothing');
+});
+
 test('commit guard blocks a commit while tests fail', () => {
   const f = factory({ testCommand: 'echo "1 failing" && exit 1' });
   const result = bash(f, 'git add -A && git commit -m "feat: add date filter"');

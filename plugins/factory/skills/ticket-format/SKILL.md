@@ -121,6 +121,18 @@ The main session may assume only when every row holds. Otherwise it asks with ne
 | Honest | A wrong choice would not mislead a user about their data |
 | Few | It would be at most the fifth open assumption of the ticket. A sixth means the ticket is underspecified |
 
+## Untested criteria
+
+When a person answers a missing service with `cannot test here`, the main session writes one Work log line per criterion whose test needs that service:
+
+```markdown
+- main 2026-12-09T10:02:11Z: untested AC2: no postgres. The export query test needs a postgres server.
+```
+
+- The kind is the one `run.sh env need` asked for: `postgres`, `mysql`, `redis` or `mongo`.
+- qa and po report such a criterion as untested, never as passed or met.
+- While such a line exists, the merge waits for a person's `factory/run.sh approve`.
+
 ## Timestamps
 
 - The Timestamps table has one row per step: `| coder | 2026-12-08T10:02:11Z | 2026-12-08T10:09:40Z |`.

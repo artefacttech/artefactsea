@@ -36,6 +36,8 @@ Findings:
 
 Write `Findings: none` when there are none. A criterion without a test is a `major` finding. The verdict is FAIL when at least one finding is `blocker` or `major`.
 
+A test that fails because it cannot reach a service is a `blocker` that names the service kind and the error line, so the main session can ask `run.sh` for it. Put the `NAME=value` lines the main session gives you in front of the test command. A criterion with a Work log line `untested AC<n>: no <kind>` maps to `untested here: no <kind>`, never to passed. It is no finding, and neither is the skip marker of its test: `run.sh` holds the merge for a person.
+
 ## Limits
 
 - Write nothing. Install nothing.
