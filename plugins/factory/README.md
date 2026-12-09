@@ -639,9 +639,9 @@ factory/run.sh approve <id>
 The person's one-command merge of a local-mode PR. The ticket is `pr-open` or `stale`, and no session works on it.
 
 1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
-2. In a temporary worktree of the base, never in your checkout, it merges with `git merge --no-ff` and the message `Merge branch 'factory/<id>' into '<base>'`.
-3. It runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test` on the merge result, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, and it names `factory/run.sh resume <id> --note "<what to fix>"`.
-4. It pushes the merge to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
+2. It builds the merge commit with `git merge-tree --write-tree` and `git commit-tree`, without a checkout: the base as first parent, the branch as second, and the message `Merge branch 'factory/<id>' into '<base>'`. This needs git 2.38 or later.
+3. In a temporary worktree of that commit, never in your checkout, it runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test`, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, the output's tail goes to the ticket's Work log, and it names `factory/run.sh resume <id> --note "<what to fix>"`. `factory/.sessions/merge-tests.json` keeps the result per branch head, base head and fingerprint of these commands, the last 50, so a pair that passed is not tested again. `approve` tests a pair that failed again, in case the failure was the machine's.
+4. It pushes that tested merge commit to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
 5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale`, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
 
 ```
@@ -693,6 +693,8 @@ How it merges. A local PR goes through the routine of `approve`. A host PR merge
 | bitbucket (Cloud) | `POST .../pullrequests/<id>/merge` | the head is compared right before the call |
 | bitbucket (Data Center) | `POST .../pull-requests/<id>/merge?version=<n>` | the head is compared first, and `version` refuses a push after that |
 | gitea | `POST .../pulls/<index>/merge` | `head_commit_id` |
+
+A host PR gets the merge-result test of `approve` first. `run.sh` fetches the PR's branch from origin, so it tests the head the host has, builds the merge with the base, and runs the install and the full test command on it. A failure holds the PR, with the output's tail in the ticket's Work log, and the host never sees a merge call. A pass sends that same head to the host, unless the base moved after the test: then the next round tests the new pair. The watcher never tests the same head and base pair twice.
 
 `method` picks how the host merges: `merge`, the default, makes a merge commit, and `squash` one squashed commit. A local PR always gets a merge commit. No call deletes the branch. The calls live in the adapters inside `run.sh`, never in a CLI verb.
 

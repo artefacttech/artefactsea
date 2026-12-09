@@ -287,6 +287,64 @@ test('the merge policy merges a gitlab MR and an azure PR through their adapters
   assert.equal(JSON.parse(readFileSync(q.state, 'utf8')).prs.find((x) => x.number === 8).merged_head, azureHead);
 });
 
+// ---------- the merge-result test of host PRs ----------
+
+const hostPrOf = (p, n) => JSON.parse(readFileSync(p.state, 'utf8')).prs.find((x) => x.number === n);
+function setHostPr(p, n, fields) {
+  const state = JSON.parse(readFileSync(p.state, 'utf8'));
+  Object.assign(state.prs.find((x) => x.number === n), fields);
+  writeFileSync(p.state, JSON.stringify(state));
+}
+function setCommands(p, commands) {
+  const file = join(p.home, 'factory/config.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...config, commands: { ...config.commands, ...commands } }, null, 2));
+}
+// A test command that logs each run and fails on src/broken.js. moved.txt proves it runs on the merge with the moved base.
+const loggedTest = (log) => `echo run >> ${log} && test -f moved.txt && if test -f src/broken.js; then echo "1 failing: broken.js breaks the export"; exit 1; fi`;
+const runsOf = (log) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0);
+
+test('the merge policy tests the merge result of a host PR before the host merge: a pass merges, a failure holds it with the output in the Work log', () => {
+  const p = project({ config: AUTO() });
+  const log = join(p.base, 'merge-tests.log');
+  hostPr(p, 'T-007', { 'src/broken.js': 'x\n' });
+  const head = hostPr(p, 'T-008', { 'src/c.js': 'c\n' });
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  setCommands(p, { test: loggedTest(log) });
+  const r = factory(p, ['watch', '--once']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(runsOf(log), 2, 'one merge-result test per PR');
+  assert.equal(hostPrOf(p, 7).merge_attempts, undefined, 'a failed merge result never reaches the host');
+  assert.match(ticketText(p, 'T-007'), /the merge policy did not merge: the test command `[^`]+` failed on the merge result:\n {2}1 failing: broken\.js breaks the export/);
+  assert.ok(eventsOf(p).some((e) => e.event === 'merge-stopped' && e.ticket === 'T-007' && /^the merge policy: the test command `/.test(e.detail)));
+  assert.deepEqual([hostPrOf(p, 8).state, hostPrOf(p, 8).merged_head], ['MERGED', head], 'the passing PR merged on the host with its head');
+  assert.equal(field(p, 'T-008', 'status'), 'merged');
+  assert.doesNotMatch(worktreeList(p), /merge-T-00/, 'the temporary worktrees are gone');
+});
+
+test('a watcher tick never tests the same head and base pair twice: the kept result decides until the head or the base moves', () => {
+  const p = project({ config: AUTO() });
+  const log = join(p.base, 'merge-tests.log');
+  hostPr(p, 'T-007', { 'src/broken.js': 'x\n' });
+  moveBase(p, 'moved.txt', 'the base moved\n');
+  setCommands(p, { test: loggedTest(log) });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(runsOf(log), 1);
+  // CI runs again and passes again: the hold clears and the policy looks at the same pair once more.
+  setHostPr(p, 7, { checks: [{ name: 'unit', outcome: 'pending', url: 'https://ci.example/unit' }] });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  setHostPr(p, 7, { checks: [{ name: 'unit', outcome: 'pass', url: 'https://ci.example/unit' }] });
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(runsOf(log), 1, 'the kept failure decided: no second test run');
+  assert.match(JSON.parse(factory(p, ['inbox', '--json']).stdout).items.find((i) => i.ticket === 'T-007').reason, /Not merged automatically: the test command `[^`]+` failed on the merge result:/);
+
+  // The base moves: a new pair, a new test.
+  moveBase(p, 'more.txt', 'more\n');
+  assert.equal(factory(p, ['watch', '--once']).status, 0);
+  assert.equal(runsOf(log), 2);
+  assert.equal(hostPrOf(p, 7).merge_attempts, undefined);
+});
+
 // ---------- open and console ----------
 
 function savedSession(p, id, sid) {

@@ -136,7 +136,7 @@ function event(name, { ticket = '', status = '', cost_usd = null, detail = '', m
 
 function sh(command, args, options = {}) {
   const r = spawnSync(command, args, { cwd: HOME, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options });
-  return { ok: r.status === 0, out: (r.stdout ?? '').trim(), err: (r.stderr ?? r.error?.message ?? '').trim() };
+  return { ok: r.status === 0, code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? r.error?.message ?? '').trim() };
 }
 const git = (args, cwd = HOME) => sh('git', args, { cwd });
 const shell = (command, cwd) => sh('/bin/sh', ['-c', command], { cwd });
@@ -3438,8 +3438,9 @@ const HOST_DOWN = /error connecting|dial tcp|i\/o timeout|could not resolve|conn
 const testTimeout = () => Math.max(60, Number(config.test_timeout_seconds) || 600) * 1000;
 const headOf = (id) => git(['rev-parse', '--verify', '--quiet', `refs/heads/factory/${id}`]).out;
 
-// Why a merge stopped. kind: conflict (the rebase stopped on conflicts), tests (a command failed on the merge
-// result), git, or refused (the ticket or the host does not allow it now). pair is the head:base pair it tried.
+// Why a merge stopped. kind: conflict (the rebase or the merge-result build found conflicts), tests (a command failed
+// on the merge result), git, refused (the ticket or the host does not allow it now), or moved (the base moved after the
+// merge-result test). pair is the head:base pair it tried.
 class MergeStop extends Error {
   constructor(message, kind) {
     super(message);
@@ -3587,26 +3588,76 @@ function rebaseForMerge(t, ref) {
   }
 }
 
-// The steps a fresh worktree of the merge result needs, then the full test command. Returns null, or what failed.
-function mergeTests(dir) {
-  const test = String(config.commands?.test ?? '').trim();
-  if (!test) return 'commands.test in factory/config.json is empty, so nothing can test the merge result';
+// What runs on a merge result, in the merge slot: its env lines, then the install command, this machine's fixes, the
+// slot setup and the full test command. test is empty when commands.test is.
+function mergePlan() {
   const slot = mergeSlot();
   const port = Number(config.slots?.base_port ?? 3101) + slot - 1;
-  const lines = (config.slot_env ?? []).map((line) => fillSlot(line, slot, port));
-  if (config.env_file && lines.length) writeFileSync(join(dir, config.env_file), lines.join('\n') + '\n');
+  const test = String(config.commands?.test ?? '').trim();
   const setup = config.slot_setup_command ? fillSlot(config.slot_setup_command, slot, port) : '';
   const steps = [['install command', config.commands?.install], ...machineFixes().map((c) => ['fix for this machine', c]), ['slot_setup_command', setup], ['test command', test]];
+  return { slot, port, test, env: (config.slot_env ?? []).map((line) => fillSlot(line, slot, port)), steps: steps.filter(([, command]) => String(command ?? '').trim()) };
+}
+
+// The plan's steps in a worktree of the merge result. Returns null, or what failed with the tail of its output.
+function mergeTests(dir, plan) {
+  if (config.env_file && plan.env.length) writeFileSync(join(dir, config.env_file), plan.env.join('\n') + '\n');
   try {
-    for (const [what, command] of steps) {
-      if (!String(command ?? '').trim()) continue;
+    for (const [what, command] of plan.steps) {
       const r = sh('/bin/sh', ['-c', command], { cwd: dir, ...(what === 'test command' ? { timeout: testTimeout(), killSignal: 'SIGKILL' } : {}) });
       if (!r.ok) return `the ${what} \`${command}\` failed on the merge result:\n${tail(r, 12)}`;
     }
     return null;
   } finally {
-    if (setup && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, slot, port), dir);
+    if (config.slot_setup_command && config.slot_teardown_command) shell(fillSlot(config.slot_teardown_command, plan.slot, plan.port), dir);
   }
+}
+
+// The merge commit of a head and base pair, built by git merge-tree and commit-tree without a checkout: the same
+// commit for a local PR and a host PR, and the conflict check the stale rule uses. A conflict throws MergeStop conflict.
+function buildMerge(t, pair) {
+  const r = git(['merge-tree', '--write-tree', '--name-only', '--no-messages', pair.baseSha, pair.headSha]);
+  const [tree, ...files] = r.out.split('\n');
+  if (r.code === 1) throw new MergeStop(`factory/${t.id} conflicts with ${pair.base} in ${[...new Set(files.filter(Boolean))].join(', ')}`, 'conflict');
+  if (!r.ok || !/^[0-9a-f]{40,64}$/.test(tree)) throw new MergeStop(`git merge-tree failed, and the merge-result test needs git 2.38 or later: ${tail(r, 2)}`, 'git');
+  const c = git(['commit-tree', tree, '-p', pair.baseSha, '-p', pair.headSha, '-m', mergeMessage(t.id, pair.base)]);
+  if (!c.ok) throw new MergeStop(`git commit-tree failed: ${tail(c, 2)}`, 'git');
+  return c.out;
+}
+
+// The kept merge-result tests, newest last, at most MERGE_TESTS_KEPT. Only testedMerge writes the file, and only under
+// the merge lock, so approve and the watcher never overwrite each other's results.
+const MERGE_TESTS = join(SESSIONS, 'merge-tests.json');
+const MERGE_TESTS_KEPT = 50;
+
+// The merge-result test of a pair: its merge commit, and the plan on it in a temporary worktree, never in a person's
+// checkout. MERGE_TESTS keeps each result under the pair and the fingerprint of the plan, so a watcher tick never tests
+// the same pair twice. A person's approve tests a failed pair again. Returns the merge commit. A failure throws
+// MergeStop tests with the tail of the output.
+function testedMerge(t, pair, { retest = false } = {}) {
+  const plan = mergePlan();
+  if (!plan.test) throw new MergeStop('commands.test in factory/config.json is empty, so nothing can test the merge result', 'tests');
+  const key = `${pair.baseSha}:${pair.headSha}`;
+  const commands = fingerprint(JSON.stringify([plan.env, plan.steps]));
+  const kept = readJsonFile(MERGE_TESTS) ?? {};
+  const cached = kept[key];
+  if (cached?.commands === commands && revParse(cached.merge) && !(retest && cached.state === 'fail')) {
+    if (cached.state === 'fail') throw new MergeStop(cached.detail, 'tests');
+    return cached.merge;
+  }
+  const merge = buildMerge(t, pair);
+  const dir = tempTree(`merge-${t.id}`, ['--detach'], merge);
+  let failed;
+  try {
+    failed = mergeTests(dir, plan);
+  } finally {
+    dropTree(dir);
+  }
+  delete kept[key];
+  kept[key] = { state: failed ? 'fail' : 'pass', merge, commands, at: stamp(), detail: failed ?? '' };
+  writeAtomic(MERGE_TESTS, `${JSON.stringify(Object.fromEntries(Object.entries(kept).slice(-MERGE_TESTS_KEPT)), null, 2)}\n`);
+  if (failed) throw new MergeStop(failed, 'tests');
+  return merge;
 }
 
 // Moves the local base branch to the merge. Without an origin it must move: the local branch is the base. With an
@@ -3630,36 +3681,28 @@ function advanceBase(base, sha, required) {
   if (!ff.ok) throw new MergeStop(`the merge passed its tests, but git could not fast-forward ${base} in ${at}: ${tail(ff, 3)}. Commit or discard the local changes there, then run git -C ${at} merge --ff-only ${sha}`, 'git');
 }
 
-// The merge of a local-mode PR, for approve and the merge policy, in a temporary worktree of the base, never in the
-// person's checkout. It rebases factory/<id> when the base moved, merges it with --no-ff, runs the full test command on
-// the merge result, and moves the base only when that passes: a push to origin, or without an origin the local base
-// branch. Returns { sha, base }. Throws MergeStop.
-function mergeLocal(t) {
-  const { branch: base, ref } = baseInfo();
-  const head = `factory/${t.id}`;
-  if (!headOf(t.id)) throw new MergeStop(`the branch ${head} does not exist`, 'refused');
-  const origin = ref.startsWith('origin/');
-  if (origin) {
-    const f = git(['fetch', 'origin', base, '--quiet']);
-    if (!f.ok) throw new MergeStop(`git fetch origin ${base} failed: ${tail(f, 2)}`, 'git');
-  }
-  if (!git(['merge-base', '--is-ancestor', ref, `refs/heads/${head}`]).ok) rebaseForMerge(t, ref);
-  const dir = tempTree(`merge-${t.id}`, ['--detach'], ref);
+// The merge of a local-mode PR, for approve and the merge policy. It rebases factory/<id> when the base moved, tests the
+// merge result, and moves the base to that merge commit only when the test passes: a push to origin, or without an
+// origin the local base branch. Returns { sha, base }. Throws MergeStop with the pair it tested.
+function mergeLocal(t, pair, { retest = false } = {}) {
+  if (!pair.headSha) throw new MergeStop(`the branch factory/${t.id} does not exist`, 'refused');
   try {
-    const merge = git(['merge', '--no-ff', '-m', mergeMessage(t.id, base), head], dir);
-    if (!merge.ok) throw new MergeStop(`git merge --no-ff ${head} failed: ${tail(merge, 3)}`, 'conflict');
-    const sha = git(['rev-parse', 'HEAD'], dir).out;
-    const failed = mergeTests(dir);
-    if (failed) throw new MergeStop(failed, 'tests');
-    if (origin) {
-      const push = git(['push', '--quiet', 'origin', `${sha}:refs/heads/${base}`]);
-      if (!push.ok) throw new MergeStop(`git push origin ${base} failed: ${tail(push, 3)}`, 'git');
-      git(['fetch', 'origin', base, '--quiet']);
+    if (!git(['merge-base', '--is-ancestor', pair.ref, `refs/heads/factory/${t.id}`]).ok) {
+      rebaseForMerge(t, pair.ref);
+      pair = { ...pair, headSha: headOf(t.id) };
     }
-    advanceBase(base, sha, !origin);
-    return { sha, base };
-  } finally {
-    dropTree(dir);
+    const sha = testedMerge(t, pair, { retest });
+    const origin = pair.ref.startsWith('origin/');
+    if (origin) {
+      const push = git(['push', '--quiet', 'origin', `${sha}:refs/heads/${pair.base}`]);
+      if (!push.ok) throw new MergeStop(`git push origin ${pair.base} failed: ${tail(push, 3)}`, 'git');
+      git(['fetch', 'origin', pair.base, '--quiet']);
+    }
+    advanceBase(pair.base, sha, !origin);
+    return { sha, base: pair.base };
+  } catch (error) {
+    if (error instanceof MergeStop) error.pair ??= pairKey(pair);
+    throw error;
   }
 }
 
@@ -3691,6 +3734,8 @@ function mergeStopped(t, error, auto) {
   const now = parseTicket(t.file);
   const back = error.kind === 'conflict' && now.status === 'pr-open';
   if (back) update(now, { status: 'stale' }, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message}. Status stale: the next session rebases and resolves the conflicts.` });
+  // A failed merge-result test leaves its output in the Work log, where review and the next session read it.
+  if (error.kind === 'tests') update(now, {}, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message.split('\n').map((line, i) => (i ? `  ${line}` : line)).join('\n')}` });
   event('merge-stopped', { ticket: t.id, status: back ? 'stale' : now.status, cost_usd: t.cost_usd, detail: `${who}: ${error.message.split('\n')[0]}`, message: `${t.id} is not merged: ${error.message.split('\n')[0]}` });
 }
 
@@ -3722,7 +3767,7 @@ function approve(args) {
   if (!lock.ok) throw new PersonError(`another merge runs now: ${lock.held?.owner || 'unknown'}, pid ${lock.held?.pid || 'unknown'}. Try again when it ends.`);
   try {
     console.log(`${t.id}: testing the merge of factory/${t.id} into ${baseBranch()} in a temporary worktree. The full test command runs first.`);
-    const merged = mergeLocal(t);
+    const merged = mergeLocal(t, mergePair(t), { retest: true });
     recordMerge(t, merged, false);
     if (merged.base === defaultBranch()) syncCheckout();
     board();
@@ -3772,16 +3817,20 @@ function mergeCommitOf(head, ref) {
   return null;
 }
 
-// A host PR the merge accepted: the host merges it through the adapter of its git host, with the head that was
-// checked, so a host refuses a branch that moved since. An unreachable host throws HostError, so the watcher backs
-// off. A host that refuses throws MergeStop. No pr verb reaches it. Returns { sha, base, squash }, or null when the PR
-// is no longer open or the host completes the merge later: the merge check records it then.
-async function mergeOnHost(t, repo, pair) {
+// A host PR the merge accepted: the merge-result test of its head on origin and the base, then the host's own merge
+// through the adapter of its git host, with that head, so a host refuses a branch that moved since. A base that moved
+// after the test waits for the next round, which tests the new pair. An unreachable host throws HostError, so the
+// watcher backs off. A host that refuses throws MergeStop. No pr verb reaches it. Returns { sha, base, squash }, or
+// null when the PR is no longer open or the host completes the merge later: the merge check records it then.
+async function mergeOnHost(t, repo, pair, { retest = false } = {}) {
   if (!pair.headSha) throw new MergeStop(`git cannot read factory/${t.id} on origin or here`, 'refused');
   const host = adapter(repo);
   const pr = await viewPr(host, repo, t.pr);
   if (!pr || pr.state !== 'OPEN') return null;
   if (pr.mergeable === false) throw new MergeStop(`the host reports a conflict with ${pair.base}`, 'refused');
+  testedMerge(t, pair, { retest });
+  git(['fetch', 'origin', pair.base, '--quiet']);
+  if (revParse(pair.ref) !== pair.baseSha) throw new MergeStop(`${pair.base} moved after the merge-result test, so the next round tests the new base`, 'moved');
   const { method } = mergePolicy();
   let done;
   try {
@@ -3800,6 +3849,19 @@ async function mergeOnHost(t, repo, pair) {
   return { sha, base: pair.base, squash: method === 'squash' };
 }
 
+// The merge of one open PR after its holds, for approve (person) and the merge policy: the merge-result test of the
+// pair, then the merge, locally or on the host. Returns what recordMerge takes, or null when the host has the PR no
+// longer open or completes the merge later. Throws MergeStop, with the pair it tried, or HostError.
+async function mergeTicket(t, pair, { person = false } = {}) {
+  if (isLocalPr(t.pr)) return mergeLocal(t, pair, { retest: person });
+  try {
+    return await mergeOnHost(t, hostRepo(), pair, { retest: person });
+  } catch (error) {
+    if (error instanceof MergeStop) error.pair ??= pairKey(pair);
+    throw error;
+  }
+}
+
 // The merge policy in the watcher, after the PR feedback of a tick brought the CI states up to date. mode manual does
 // nothing. mode auto merges each pr-open ticket the rules accept: a local PR with the routine of approve, a host PR
 // with the host's own merge. A refused ticket waits in the inbox with the reason, logged once per change, and the same
@@ -3809,7 +3871,6 @@ async function autoMerge() {
   const policy = mergePolicy();
   if (policy.mode !== 'auto') return [];
   const merged = [];
-  let repo = null;
   for (const listed of tickets()) {
     // A merge earlier in this loop makes the other open PRs stale, so each ticket is read again.
     if (listed.archived || !existsSync(listed.file)) continue;
@@ -3830,17 +3891,11 @@ async function autoMerge() {
     const lock = takeMergeLock(`merge policy ${t.id}`);
     if (!lock.ok) continue;
     try {
-      if (isLocalPr(t.pr)) {
-        recordMerge(t, mergeLocal(t), true);
+      const done = await mergeTicket(t, pair);
+      if (done) {
+        recordMerge(t, done, true);
         merged.push(t.id);
-      } else {
-        repo ??= hostRepo();
-        const done = await mergeOnHost(t, repo, pair);
-        if (done) {
-          recordMerge(t, done, true);
-          merged.push(t.id);
-        } else setPolicyState(t.id, { at: stamp(), tried: attempt });
-      }
+      } else setPolicyState(t.id, { at: stamp(), tried: attempt });
     } catch (error) {
       if (!(error instanceof MergeStop)) throw error;
       mergeStopped(t, error, true);
