@@ -488,7 +488,27 @@ Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print 
 
 ### Notifications
 
-`notify_command` in `factory/config.json` is `""` by default. When it is set, `run.sh` runs it through `/bin/sh` in the main checkout on these events:
+`run.sh` shows a notification on the machine it runs on when the factory waits for a person. Nothing needs setup.
+
+| Machine | Shown with |
+|---|---|
+| macOS | `terminal-notifier` when it is installed: a click opens a terminal with `factory/run.sh inbox`. Otherwise Notification Center through `osascript`, without a click action |
+| Windows, also from WSL or Git Bash | A toast through `powershell.exe` |
+| Linux | `notify-send` |
+
+The notification names the repository and the ticket, holds the reason, and ends with `Answer with: factory/run.sh inbox`. The title and the reason reach the notifier as arguments, never as script text.
+
+`desktop_notify` in `factory/config.json` chooses the events:
+
+| Value | Events |
+|---|---|
+| `"attention"`, the default | `needs-human`, `merge-held`, `budget-cap`, `host-down`, `retro-failed` |
+| `"all"` | Every event in the table below |
+| `"off"` | None |
+
+`FACTORY_DESKTOP_NOTIFY` in the environment overrides the config for one run. A notifier that is missing or fails writes one line to the log and stops nothing. The Windows toast is not yet proven on a real Windows machine.
+
+`notify_command` is for a team channel, next to the desktop notification. `notify_command` in `factory/config.json` is `""` by default. When it is set, `run.sh` runs it through `/bin/sh` in the main checkout on these events:
 
 | `FACTORY_EVENT` | When |
 |---|---|
@@ -502,6 +522,7 @@ Stop it with `launchctl bootout gui/$(id -u)/com.factory.watch.<folder>`. Print 
 | `budget-cap` | Today's spend reached `daily_budget_usd`. Once per UTC day |
 | `merged` | A person merged a local PR with `run.sh approve`. `FACTORY_REASON` names the merge commit and its revert command |
 | `auto-merged` | The merge policy merged a PR. `FACTORY_REASON` names the merge commit and its revert command |
+| `merge-held` | The merge policy left a PR for a person: a rule refused it, or the merge stopped on the tests or on the host. `FACTORY_REASON` holds the cause. Once per cause |
 
 The command gets `FACTORY_EVENT`, `FACTORY_TICKET_ID`, `FACTORY_STATUS`, `FACTORY_REASON` and `FACTORY_URL` in its environment. `FACTORY_REASON` holds the attention line for `needs-human`, `retro-failed`, `host-down` and `budget-cap`. `run.sh` never puts these values into the command text, so a reason cannot inject a command. Quote them in your command, as below. A failing or hanging command is logged and stopped after 30 seconds. It never stops the factory. The sequential and parallel runs notify too.
 

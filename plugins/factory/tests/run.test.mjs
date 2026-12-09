@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 
+// The suite must not show notifications on the machine that runs it. A test that checks them sets FACTORY_NOTIFY_LOG.
+process.env.FACTORY_DESKTOP_NOTIFY ??= 'off';
 const plugin = join(import.meta.dirname, '..');
 
 // No test may hang: each one has a hard timeout, every run.sh call too, and an after-hook kills what is left.
@@ -752,6 +754,75 @@ test('the watcher starts one retro per merged ticket, waits while a retro PR is 
   assert.equal(calls(p).filter((c) => c.retro).length, 1, 'the merge of the open retro PR releases the next retro');
   assert.equal(field(p, 'T-001', 'status'), 'done');
   assert.match(readFileSync(notifyLog, 'utf8'), /^retro-pr-opened\|T-001\|https:\/\/github\.com\/acme\/pilot\/pull\/101$/m);
+});
+
+const desktopLog = (file) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+const fakeTool = (p, name, body) => {
+  writeFileSync(join(p.bin, name), `#!/bin/sh\n${body}\n`);
+  chmodSync(join(p.bin, name), 0o755);
+};
+const HOSTILE = 'tests need a database: $(touch pwned) `touch pwned` "quoted" \'single\'';
+
+test('desktop_notify attention shows only what waits for a person, all shows every event, off shows nothing', () => {
+  const seen = (mode) => {
+    const file = notifyFile();
+    const p = project({ extraConfig: { auto_retro: false, ...(mode === 'default' ? {} : { desktop_notify: mode }) } });
+    ticket(p, 'T-001');
+    ticket(p, 'T-002');
+    const r = factory(p, ['watch', '--once'], { FACTORY_DESKTOP_NOTIFY: undefined, FACTORY_NOTIFY_LOG: file, FACTORY_NOTIFY_PLATFORM: 'linux', FAKE_OUTCOME_T_002: 'needs-human', FAKE_REASON_T_002: HOSTILE });
+    assert.equal(r.status, 0, r.stderr);
+    return desktopLog(file).map((n) => n.kind).sort();
+  };
+  assert.deepEqual(seen('default'), ['needs-human']);
+  assert.deepEqual(seen('attention'), ['needs-human']);
+  assert.deepEqual(seen('all'), ['needs-human', 'pr-opened']);
+  assert.deepEqual(seen('off'), []);
+  assert.deepEqual(seen(false), []);
+});
+
+test('a desktop notification names the repository and the ticket, carries the reason as an argument, and says how to answer', () => {
+  const shown = (platform, setup = () => {}) => {
+    const file = notifyFile();
+    const p = project({ extraConfig: { auto_retro: false } });
+    setup(p);
+    ticket(p, 'T-002');
+    const r = factory(p, ['watch', '--once'], { FACTORY_DESKTOP_NOTIFY: 'attention', FACTORY_NOTIFY_LOG: file, FACTORY_NOTIFY_PLATFORM: platform, FAKE_OUTCOME_T_002: 'needs-human', FAKE_REASON_T_002: HOSTILE });
+    assert.equal(r.status, 0, r.stderr);
+    const [n, ...rest] = desktopLog(file);
+    assert.equal(rest.length, 0, 'one notification per event');
+    assert.equal(n.title, 'factory pilot: T-002 needs you');
+    assert.equal(n.body, `${HOSTILE} Answer with: factory/run.sh inbox`);
+    return { n, p };
+  };
+  const mac = shown('macos', (p) => fakeTool(p, 'terminal-notifier', 'exit 0'));
+  assert.equal(mac.n.command, 'terminal-notifier');
+  assert.deepEqual(mac.n.args.slice(0, 6), ['-title', mac.n.title, '-message', mac.n.body, '-group', 'factory-pilot-T-002']);
+  const launcher = join(mac.p.home, 'factory/.sessions/inbox.command');
+  assert.deepEqual(mac.n.args.slice(6), ['-execute', `open '${launcher}'`]);
+  assert.equal(readFileSync(launcher, 'utf8'), `#!/bin/sh\ncd '${mac.p.home}' && exec factory/run.sh inbox\n`, 'a click opens the inbox in a terminal');
+  for (const platform of ['windows', 'wsl']) {
+    const { n } = shown(platform);
+    assert.equal(n.command, 'powershell.exe');
+    assert.deepEqual(n.args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-EncodedCommand']);
+    const script = Buffer.from(n.args[3], 'base64').toString('utf16le');
+    assert.ok(script.includes(`CreateTextNode('${n.title}')`), script);
+    assert.ok(script.includes(`CreateTextNode('${n.body.replaceAll("'", "''")}')`), 'a quote in the reason is doubled, so the reason stays inside its literal');
+  }
+  const linux = shown('linux', (p) => fakeTool(p, 'notify-send', 'exit 0'));
+  assert.deepEqual([linux.n.command, ...linux.n.args], ['notify-send', '--app-name=factory', linux.n.title, linux.n.body]);
+});
+
+test('the desktop notifier runs with the reason as one argument, and a notifier that fails does not stop the watcher', () => {
+  const got = notifyFile();
+  const p = project({ extraConfig: { auto_retro: false } });
+  fakeTool(p, 'notify-send', `for a in "$@"; do printf '%s\\n' "$a" >> "${got}"; done; exit 4`);
+  ticket(p, 'T-002');
+  const r = factory(p, ['watch', '--once'], { FACTORY_DESKTOP_NOTIFY: 'attention', FACTORY_NOTIFY_PLATFORM: 'linux', FAKE_OUTCOME_T_002: 'needs-human', FAKE_REASON_T_002: HOSTILE });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(readFileSync(got, 'utf8').trim().split('\n'), ['--app-name=factory', 'factory pilot: T-002 needs you', `${HOSTILE} Answer with: factory/run.sh inbox`]);
+  assert.ok(!existsSync(join(p.home, 'pwned')) && !existsSync(join(p.base, 'pwned')), 'the reason never ran as a command');
+  assert.match(watchLog(p), /the desktop notification failed \(notify-send\)/);
+  assert.equal(field(p, 'T-002', 'status'), 'needs-human');
 });
 
 test('notify_command gets the event in its environment, never runs a value as a command, and its failure is not fatal', () => {
