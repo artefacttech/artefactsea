@@ -33,6 +33,7 @@ Each session writes only its own ticket file. Inside a ticket session, the main 
 | Gate results, `loop_count` | Main session, from the gate agents' replies |
 | `pr` | `/factory:ticket` |
 | Timestamps | `usage.sh` for agent steps; the main session for `pr` |
+| Assumptions | Main session writes each line and sets `rejected`; `factory/run.sh` sets `confirmed` and `unreviewed` |
 | Needs human | Whoever sets status `needs-human` |
 | Usage table, `tokens_total`, `cost_usd` | `usage.sh` only |
 
@@ -89,6 +90,36 @@ Findings:
 - With no findings, an agent writes the line `Findings: none`.
 - qa and po add a `Criteria:` list after their verdict line: one line per criterion with its test or its evidence. The main session copies it with the rest of the reply.
 
+## Assumptions
+
+A choice the main session made on its own, instead of asking, is one line under "Assumptions":
+
+```markdown
+- A1 2026-12-09T10:02:11Z: Which page size does the export list use? The ticket names none. Assumed: 20 rows. Why: the other lists use 20. If wrong: change PAGE_SIZE in src/export.js. State: open
+```
+
+- Ids run A1, A2, ... in the ticket. The time is UTC, from `date -u +%Y-%m-%dT%H:%M:%SZ`.
+- The question holds the facts a person needs to answer it without the code.
+- `State:` is one of:
+  - `open`: written by the main session.
+  - `confirmed <who> <time>`: a person approved the PR with `factory/run.sh approve`.
+  - `unreviewed <time>`: the merge policy merged it without a person.
+  - `rejected <time>: <the person's answer>`: a person's note named the id. The main session sets it.
+- Only `run.sh` sets `confirmed` and `unreviewed`.
+- A line `run.sh` cannot read counts as open, and holds the merge for a person.
+
+### May assume
+
+The main session may assume only when every row holds. Otherwise it asks with needs-human.
+
+| Check | Holds when |
+|---|---|
+| Reversible | A later small change undoes a wrong choice |
+| Inside the ticket | It stays within the acceptance criteria and `files_expected`, and changes the meaning of no criterion |
+| Not sensitive | It touches no protected path, no data migration or deletion, no auth or permission rule, no money or pricing, no public API or contract shape, no new dependency or external service |
+| Honest | A wrong choice would not mislead a user about their data |
+| Few | It would be at most the fifth open assumption of the ticket. A sixth means the ticket is underspecified |
+
 ## Timestamps
 
 - The Timestamps table has one row per step: `| coder | 2026-12-08T10:02:11Z | 2026-12-08T10:09:40Z |`.
@@ -100,6 +131,6 @@ Findings:
 ## Knowledge used
 
 - One line per item.
-- A memory note: `[[note]]` and the rule copied from it.
+- A memory note: `[[note]]` and the rule copied from it. A decision from `[[decisions]]` keeps its marking, such as `Unreviewed`.
 - An ADR or document: its repository path and a one-line summary.
 - The architect, planner, coder and gate agents read memory only through this section.

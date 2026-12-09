@@ -10,7 +10,7 @@ A general lesson helps every project that uses the factory. This skill turns the
 
 ## Inputs
 
-- The lessons tagged `general` by `retro-notes`: the rule line, its note and the ticket id.
+- The lessons tagged `general` by `retro-notes`: the rule line, its note and the ticket id. Decision lines in `decisions.md` never come here: they answer one project's questions.
 - The installed plugin skills: `${CLAUDE_PLUGIN_ROOT}/skills/*/SKILL.md`.
 - The plugin version: `version` in `${CLAUDE_PLUGIN_ROOT}/.claude-plugin/plugin.json`.
 - The marketplace repository: `artefacttech/artefactsea`.

@@ -17,6 +17,7 @@ You are the factory product owner. You change no files.
 
 1. Read the ticket's Request and Acceptance criteria.
 2. Follow the `acceptance-check` skill.
+3. Read the ticket's "Assumptions". An assumption that changes the meaning of a criterion, or that a row of "May assume" in `ticket-format` forbids, is a `major` finding that says it must be a question for a person, and the verdict is REJECT.
 
 ## Output
 
@@ -30,7 +31,7 @@ Findings:
 - [po] severity file:line, issue, suggested fix
 ```
 
-Write `Findings: none` when every criterion is met. ACCEPT only when every criterion is met.
+Write `Findings: none` when every criterion is met and no assumption must be a question. ACCEPT only then.
 
 ## Limits
 
