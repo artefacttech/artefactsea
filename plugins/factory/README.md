@@ -283,7 +283,7 @@ A tick runs at start, then every `watch_interval_seconds` from `factory/config.j
 1. **Config.** It reads `factory/config.json` again, so a change takes effect on the next tick without a restart. A file that does not parse keeps the last good copy, and the log says why.
 2. **Reconcile.** It compares the tickets in `running` or `qc-gate` and the session records in `factory/.sessions/` with the processes that run. See "Crash recovery" below.
 3. **Host work**, skipped while the host backs off:
-   1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`.
+   1. **Merge check.** It reads every open ticket PR through the host adapter. A merged PR sets its ticket `merged` and marks every other open ticket PR `stale`. In merge mode `auto` only the open PRs the merge touches go stale: see "Which PRs a merge makes stale".
    2. **Checkout sync.** It fast-forwards the main checkout to `origin/<default branch>`. See below.
    3. **PR feedback.** It reads the checks, the unresolved review comments and the mergeability of every `pr-open` ticket. See below.
    4. **Retro.** It starts one retro for a merged ticket when `auto_retro` allows it. See below.
@@ -649,11 +649,11 @@ For a host PR it reads the CI state from the host at that moment, so it needs no
 
 A local PR:
 
-1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, and the next session rebases and resolves the conflicts.
+1. It fetches the base. When the base moved, it rebases `factory/<id>` onto it, in the ticket's worktree or in a temporary worktree. A conflict stops it: the ticket goes `stale`, the conflict counts as a failed gate round, and the next session rebases and resolves the conflicts.
 2. It builds the merge commit with `git merge-tree --write-tree` and `git commit-tree`, without a checkout: the base as first parent, the branch as second, and the message `Merge branch 'factory/<id>' into '<base>'`. This needs git 2.38 or later.
 3. In a temporary worktree of that commit, never in your checkout, it runs the install command, the fixes in `factory/.machine.json`, `slot_setup_command` and the full `commands.test`, in the slot after the retro's. A failure stops it: the base, the branch and the ticket stay as they were, the output's tail goes to the ticket's Work log, and it names `factory/run.sh resume <id> --note "<what to fix>"`. `factory/.sessions/merge-tests.json` keeps the result per branch head, base head and fingerprint of these commands, the last 50, so a pair that passed is not tested again. `approve` tests a pair that failed again, in case the failure was the machine's.
 4. It pushes that tested merge commit to `origin/<base>` when an origin exists. Without an origin it fast-forwards the local base branch. git refuses a fast-forward that would overwrite a local change, so your work is safe.
-5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale`, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
+5. It marks the ticket `merged`, writes the `merged` event and the `merged` notification with the revert command, marks the other open PRs `stale` as "Which PRs a merge makes stale" says, and fast-forwards the main checkout like the checkout sync. The tickets that wait for it start at the next tick.
 
 ```
 $ factory/run.sh approve T-004
@@ -729,6 +729,15 @@ A host PR gets the merge-result test of `approve` first. `run.sh` fetches the PR
 A host that cannot be reached is a host failure: the watcher backs off and tries again, as for every host check. A host that answers and refuses the merge, such as branch protection that wants an approving review, holds the PR for a person with the host's reason. The watcher never sends the same branch head and base pair again, so a refusal is no loop. `factory/run.sh approve <id>` sends it again once the host's rules are met.
 
 What it writes. Each automatic merge writes the `auto-merged` event, with the merge commit and the revert command, and the `auto-merged` notification. A PR the rules refuse writes one `merge-held` event per new reason and waits in the inbox as a `review` item whose `reason` ends with `Not merged automatically: <rule>.`. `run.sh review` shows the same line. A merge that failed, such as a red test run on the merge result or a host that refused, is not tried again until the branch or the base moves.
+
+### Which PRs a merge makes stale
+
+After any merge, by a person, by `approve` or by the policy, the other open PRs lack the new base.
+
+- In merge mode `manual` every other open PR goes `stale`. A person may merge one by hand, untested, so each gets rebased and gated again.
+- In merge mode `auto` an open PR goes `stale` only when a file it changes also changed on the base since its branch left it, or when `git merge-tree` finds a conflict between it and the new base. The event and the Work log name the files: `stale after T-001 merged: both change shared.txt`. Every other open PR stays `pr-open` and gets no rework budget: the merge-result test checks it against the new base before any merge.
+
+A conflict found at merge time, by `approve` or by the policy, sends an open PR back `stale` with `stale_rework_usd` more budget, and counts as a failed gate round, as a conflict the host reports does. At the third round the ticket goes `needs-human` with the question how to resolve the conflict.
 
 ### digest
 

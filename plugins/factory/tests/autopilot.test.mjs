@@ -427,6 +427,70 @@ test('approve never sets aside a failed gate, red CI or a failing merge-result t
   assert.equal(field(p, 'T-008', 'status'), 'pr-open');
 });
 
+// ---------- which open PRs a merge makes stale ----------
+
+// Four local PRs: T-001 merges first. T-002 changes another file, T-003 the same file, and T-004 a folder where T-001
+// adds a file of that name: no shared path, but git merge-tree finds the conflict.
+function fourPrs(p) {
+  localPr(p, 'T-001', { 'shared.txt': 'from T-001\n', lib: 'a file called lib\n' });
+  localPr(p, 'T-002', { 'other.txt': 'from T-002\n' });
+  localPr(p, 'T-003', { 'shared.txt': 'from T-003\n' });
+  localPr(p, 'T-004', { 'lib/x.js': 'export {};\n' });
+}
+
+test('in merge mode auto a merge makes stale only the open PRs it touches; the others stay open and merge after a merge-result test on the new base', () => {
+  const p = project({ testCommand: 'true', config: AUTO() });
+  fourPrs(p);
+  const r = factory(p, ['approve', 'T-001']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(['T-002', 'T-003', 'T-004'].map((id) => field(p, id, 'status')), ['pr-open', 'stale', 'stale']);
+  const stale = Object.fromEntries(eventsOf(p).filter((e) => e.event === 'stale').map((e) => [e.ticket, e.detail]));
+  assert.deepEqual(stale, { 'T-003': 'after T-001 merged: both change shared.txt', 'T-004': stale['T-004'] });
+  assert.match(stale['T-004'], /^after T-001 merged: both change .*lib/, 'the merge-tree conflict');
+  assert.equal(field(p, 'T-002', 'budget_usd'), '2.00', 'an untouched PR gets no rework budget');
+  assert.match(ticketText(p, 'T-003'), /stale after T-001 merged: both change shared\.txt\. budget_usd raised by 1\.50 to 3\.50/);
+
+  const merge = factory(p, ['approve', 'T-002']);
+  assert.equal(merge.status, 0, merge.stderr);
+  assert.equal(field(p, 'T-002', 'status'), 'merged');
+  assert.equal(run('git', ['show', 'origin/main:shared.txt'], p.home), 'from T-001', 'the merge of T-002 holds T-001');
+});
+
+test('in merge mode manual every open PR goes stale after a merge, as before', () => {
+  const p = project({ testCommand: 'true' });
+  fourPrs(p);
+  assert.equal(factory(p, ['approve', 'T-001']).status, 0);
+  assert.deepEqual(['T-002', 'T-003', 'T-004'].map((id) => field(p, id, 'status')), ['stale', 'stale', 'stale']);
+  assert.deepEqual(eventsOf(p).filter((e) => e.event === 'stale').map((e) => e.detail), ['after T-001 merged', 'after T-001 merged', 'after T-001 merged']);
+});
+
+test('a conflict found at merge time is a failed gate round: stale with a rework budget, and at the round limit it waits for a person', () => {
+  const p = project({ config: AUTO() });
+  hostPr(p, 'T-008', { 'shared.txt': 'from the ticket\n' });
+  hostPr(p, 'T-009', { 'shared.txt': 'from the ticket\n' }, { fields: { loop_count: '2' } });
+  moveBase(p, 'shared.txt', 'from the base\n');
+  const r = factory(p, ['approve', 'T-008']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /T-008 is not merged: factory\/T-008 conflicts with main in shared\.txt\nT-008 is stale now/);
+  assert.deepEqual([field(p, 'T-008', 'status'), field(p, 'T-008', 'loop_count'), field(p, 'T-008', 'budget_usd')], ['stale', '1', '3.50']);
+  assert.match(ticketText(p, 'T-008'), /Failed round 1 of 3\./);
+
+  const last = factory(p, ['approve', 'T-009']);
+  assert.equal(last.status, 1);
+  assert.match(last.stderr, /T-009 needs you now: this conflict was its last failed gate round/);
+  assert.deepEqual([field(p, 'T-009', 'status'), field(p, 'T-009', 'loop_count')], ['needs-human', '3']);
+  assert.match(ticketText(p, 'T-009'), /Question: approve did not merge: factory\/T-009 conflicts with main in shared\.txt\. This conflict is failed round 3, and the limit is 3\./);
+  assert.ok(!JSON.parse(readFileSync(p.state, 'utf8')).calls.some((c) => c.args[1] === 'merge'), 'no host merge call');
+
+  // The merge policy counts the round the same way.
+  const q = project({ config: AUTO() });
+  hostPr(q, 'T-008', { 'shared.txt': 'from the ticket\n' });
+  moveBase(q, 'shared.txt', 'from the base\n');
+  assert.equal(factory(q, ['watch', '--once']).status, 0);
+  assert.equal(field(q, 'T-008', 'loop_count'), '1');
+  assert.ok(eventsOf(q).some((e) => e.event === 'merge-stopped' && e.ticket === 'T-008' && e.status === 'stale' && /conflicts with main in shared\.txt/.test(e.detail)));
+});
+
 // ---------- open and console ----------
 
 function savedSession(p, id, sid) {

@@ -41,7 +41,7 @@ This project runs the factory plugin {{VERSION}}. The factory splits a request i
 4. The QC gate runs reviewer, security and qa in parallel, then po.
 5. A failed gate sends the findings back to the coder. After 3 failed rounds the ticket stops with `needs-human`.
 6. On a pass the branch is rebased, pushed, and a PR opens.
-7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`.
+7. After you merge, `run.sh` marks the ticket `merged` and marks other open PRs `stale`. With `"merge": {"mode": "auto"}` only the open PRs that change a file the merge changed, or that conflict with it, go `stale`. The others stay open, and the merge-result test checks them against the new base.
 8. `/factory:retro <id>` adds tests and memory notes and archives the ticket. The watcher starts it on its own.
 
 ## Unattended mode
@@ -97,7 +97,7 @@ They only read files. They do not run inside a factory session.
 | `running` | A production line step is working |
 | `qc-gate` | The QC gate is checking |
 | `pr-open` | The PR is open (or written to `factory/logs/<id>-pr.md` in local mode) |
-| `stale` | Another PR merged after this PR opened, or the host reports a conflict. `run.sh` rebases it and reruns the gate |
+| `stale` | Another PR merged after this PR opened (in merge mode `auto` only when both change a file or they conflict), or a conflict showed at merge time or on the host. `run.sh` rebases it and reruns the gate |
 | `needs-human` | The factory stopped. The ticket's "Needs human" section says why, as one line: Question, Recommended, Other options |
 | `merged` | The PR is merged, by you or by the merge policy |
 | `done` | The retro finished |

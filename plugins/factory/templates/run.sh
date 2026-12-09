@@ -1103,18 +1103,48 @@ async function syncMerges() {
   return merged;
 }
 
-// After a merge every other open PR lacks the new base: it goes stale, and run.sh rebases it before its next session.
+// After a merge every other open PR lacks the new base. It goes stale, and run.sh rebases it before its next session.
+// In merge mode auto it goes stale only when a file it changed also changed on the base since its branch left it, or
+// git merge-tree finds a conflict. Otherwise it stays pr-open, and the merge-result test checks it against the new base
+// before any merge. In mode manual a person may merge it by hand, untested, so every open PR goes stale.
 function staleAfter(merged) {
   git(['fetch', 'origin', '--quiet']);
+  const ref = baseRef();
+  const selective = mergePolicy().mode === 'auto';
   for (const t of tickets()) {
-    if (!t.archived && t.status === 'pr-open' && hasPr(t)) {
-      // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
-      const extra = Number(config.stale_rework_usd ?? 1.5);
-      const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
-      update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale after ${merged.join(', ')} merged. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
-      event('stale', { ticket: t.id, status: 'stale', detail: `after ${merged.join(', ')} merged`, message: `${t.id} is stale after ${merged.join(', ')} merged` });
+    if (t.archived || t.status !== 'pr-open' || !hasPr(t)) continue;
+    const shared = selective ? sharedWithBase(t, ref) : null;
+    if (shared && !shared.length) {
+      say(`${t.id} stays open after ${merged.join(', ')} merged: nothing it changed moved on ${ref}`);
+      continue;
     }
+    // The rebase and gate rerun are new work caused by another merge, so they get their own allowance.
+    const extra = Number(config.stale_rework_usd ?? 1.5);
+    const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
+    const why = `after ${merged.join(', ')} merged${shared ? `: both change ${shared.join(', ')}` : ''}`;
+    update(t, { status: 'stale', budget_usd: budget }, { workLog: `- run.sh ${stamp()}: stale ${why}. budget_usd raised by ${extra.toFixed(2)} to ${budget} for the rebase.` });
+    event('stale', { ticket: t.id, status: 'stale', detail: why, message: `${t.id} is stale ${why}` });
   }
+}
+
+// The files factory/<id> changed that also changed on the base since the branch left it, else the files git merge-tree
+// finds in conflict. null when git cannot tell, which counts as shared.
+function sharedWithBase(t, ref) {
+  const head = `refs/heads/factory/${t.id}`;
+  const fork = git(['merge-base', ref, head]);
+  if (!fork.ok) return null;
+  const names = (to) => {
+    const r = git(['diff', '--name-only', fork.out, to]);
+    return r.ok ? r.out.split('\n').filter(Boolean) : null;
+  };
+  const mine = names(head);
+  const moved = names(ref);
+  if (!mine || !moved) return null;
+  const shared = mine.filter((file) => moved.includes(file));
+  if (shared.length) return shared;
+  const m = git(['merge-tree', '--write-tree', '--name-only', '--no-messages', ref, head]);
+  if (m.code === 1) return [...new Set(m.out.split('\n').slice(1).filter(Boolean))];
+  return m.ok ? [] : null;
 }
 
 // The merge check of sequential, parallel and status. A host failure skips it with the reason in the log.
@@ -3762,16 +3792,37 @@ function recordMerge(t, { sha, base, squash = false, waived = [] }, auto) {
   staleAfter([t.id]);
 }
 
-// What a stopped merge leaves. A conflict sends the ticket back: stale, so run.sh rebases it before the next session,
-// which resolves the conflicts. Any other stop leaves the ticket as it was.
+// What a stopped merge leaves. A conflict sends an open PR back: stale, so run.sh rebases it before the next session,
+// which resolves the conflicts. Like a conflict the host reports, it counts as a failed gate round, so a conflict no
+// session resolves stops at the round limit and waits for a person. Any other stop leaves the ticket as it was.
 function mergeStopped(t, error, auto) {
   const who = auto ? 'the merge policy' : 'approve';
   const now = parseTicket(t.file);
-  const back = error.kind === 'conflict' && now.status === 'pr-open';
-  if (back) update(now, { status: 'stale' }, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message}. Status stale: the next session rebases and resolves the conflicts.` });
+  if (error.kind === 'conflict' && now.status === 'pr-open') conflictRound(now, `${who} did not merge: ${error.message}`);
   // A failed merge-result test leaves its output in the Work log, where review and the next session read it.
   if (error.kind === 'tests') update(now, {}, { workLog: `- run.sh ${stamp()}: ${who} did not merge: ${error.message.split('\n').map((line, i) => (i ? `  ${line}` : line)).join('\n')}` });
-  event('merge-stopped', { ticket: t.id, status: back ? 'stale' : now.status, cost_usd: t.cost_usd, detail: `${who}: ${error.message.split('\n')[0]}`, message: `${t.id} is not merged: ${error.message.split('\n')[0]}` });
+  event('merge-stopped', { ticket: t.id, status: parseTicket(t.file).status, cost_usd: t.cost_usd, detail: `${who}: ${error.message.split('\n')[0]}`, message: `${t.id} is not merged: ${error.message.split('\n')[0]}` });
+}
+
+function conflictRound(t, why) {
+  const loops = (Number(t.loop_count) || 0) + 1;
+  if (loops >= GATE_ROUNDS) {
+    needsHuman(
+      t,
+      {
+        question: `${why}. This conflict is failed round ${loops}, and the limit is ${GATE_ROUNDS}. How should the conflict be resolved?`,
+        recommended: `Say how: \`factory/run.sh resume ${t.id} --reset-loops --note "<how to resolve the conflict>"\`. The next session rebases and resolves it.`,
+        options: `Move the remaining criteria to a new ticket with \`factory/run.sh split ${t.id} --criteria <AC ids>\`, or close the PR.`,
+      },
+      { loop_count: loops },
+    );
+    return;
+  }
+  const extra = Number(config.stale_rework_usd ?? 1.5);
+  const budget = ((Number(t.budget_usd) || 0) + extra).toFixed(2);
+  update(t, { status: 'stale', loop_count: loops, budget_usd: budget }, {
+    workLog: `- run.sh ${stamp()}: ${why}. Status stale: the next session rebases and resolves the conflicts. Failed round ${loops} of ${GATE_ROUNDS}. budget_usd raised by ${extra.toFixed(2)} to ${budget}.`,
+  });
 }
 
 // run.sh approve <id>: a person's merge of an open PR, local or on the host, in any merge mode, through the pipeline of
@@ -3823,7 +3874,10 @@ async function approve(args) {
     board();
     const next = {
       tests: `The base is unchanged. Send ${t.id} back with what to fix: factory/run.sh resume ${t.id} --note "<what to fix>"`,
-      conflict: `${t.id} is stale now: the next session rebases it onto ${baseBranch()} and resolves the conflicts. Approve it again after its gate.`,
+      conflict:
+        parseTicket(t.file).status === 'needs-human'
+          ? `${t.id} needs you now: this conflict was its last failed gate round. factory/run.sh inbox says what to decide.`
+          : `${t.id} is stale now: the next session rebases it onto ${baseBranch()} and resolves the conflicts. Approve it again after its gate.`,
       refused: isUrl(t.pr) ? `The host's own rules decide a host merge. Meet them on the host, for example with an approving review, then approve again.` : '',
       moved: `Approve again: it tests the new pair.`,
     }[error.kind];
