@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 (2026-12-11)
+
+- Browser pass: on a story with `ui: true` the gate worker launches qa for the embedded-browser checks only after reviewer, security and qa's test checks returned PASS in that round. A round that fails earlier runs no browser check and marks the UI criterion lines `browser pending`. The first UI story of the pilot spent 74 minutes in a failed round that ran 20 browser checks.
+
 ## 1.1.0 (2026-12-10)
 
 - Automatic dispatch: skill `dispatch` creates one Orca automation (`orca automations create` with a precheck) that lists the stories marked ready on the code host and hands them to `batch`. A story with a story file in any status but `ready` is never started again. The batch order confirmation is skipped only for labelled stories that pass the Definition of Ready. The merge gate stays with the person.
@@ -8,7 +12,6 @@
 - Worktree cleanup: new step `cleanup` after `record`, once the story is `done`. `templates/story-cleanup.mjs` prints one `orca worktree rm --worktree "path:<path>" --json` command per worktree of that story and keeps every worktree with uncommitted files or unpushed commits.
 - Cost and tokens: `templates/story-cost.mjs` prints wall time per step, gate rounds, the track log row and tokens per worker from Claude Code's session transcripts, per story and per batch. The `record` step writes it to `.agent-out/<KEY>/cost.md`. No source gives a cost in money, and the script prints none.
 - UI design step: a feature story with `ui: true` gets a `## UI note` (layout, components, states, tokens, accessibility checks) from the design worker with `ui-ux-pro-max`, following the project's design file and screens. `story-next.mjs` counts the design step as complete only with the note. The QA run phase checks the UI criteria and the note in Orca's embedded browser and records a screenshot path per criterion.
-- Browser pass: on a story with `ui: true` the gate worker launches qa for the embedded-browser checks only after reviewer, security and qa's test checks returned PASS in that round. A round that fails earlier runs no browser check and marks the UI criterion lines `browser pending`. The first UI story of the pilot spent 74 minutes in a failed round that ran 20 browser checks.
 - README sections "When a run stalls", "Automatic dispatch", "Cleanup after the merge" and "Cost and tokens".
 - Upgrade: a feature story with `ui: true` that has no code step yet needs its `## UI note` section before `code` is offered. A story that was `done` before 1.1.0 gets no cleanup step.
 

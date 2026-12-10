@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.1.0.
+Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.1.1.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
