@@ -47,7 +47,7 @@ const failed = (n, o = {}) => round(n, { reviewer: 'FAIL', po: 'REJECT', finding
 
 // Builds a story from the shipped template, so the tests follow the template's fields and sections.
 function story(fields = {}, sections = {}) {
-  const f = { key: 'PROJ-1', title: 'Export the list', line: 'small', status: 'running', branch: `agent/${fields.key ?? 'PROJ-1'}-export`, created: T, run: 'run_1', ...fields };
+  const f = { key: 'PROJ-1', title: 'Export the list', line: 'small', status: 'running', base: 'origin/main', branch: `agent/${fields.key ?? 'PROJ-1'}-export`, created: T, run: 'run_1', ...fields };
   let text = template;
   for (const [k, v] of Object.entries(f)) {
     const re = new RegExp(`^${k}:.*$`, 'm');
@@ -573,4 +573,226 @@ test('batch: one summary line per story with key, line, status, pr, rounds and w
   const text = run('--batch', dir, '--among', 'PROJ-1,PROJ-2,PROJ-3');
   assert.match(text.out, /start now:\n- PROJ-2: /);
   assert.match(text.out, /summary:\n- PROJ-1 \| small \| pr-open \| pr 7 \| rounds 1 \| /);
+});
+
+// The base branch
+
+test('every worktree start names the story base, and no action carries a literal main for another base', () => {
+  const feature = next(storyFile({ line: 'feature', base: 'origin/dev-ana' }));
+  for (const step of feature.run) assert.match(step.action, /--name \S+ --base-branch origin\/dev-ana --agent claude/, step.id);
+  const code = next(storyFile({ base: 'origin/dev-ana' })).run[0];
+  assert.match(code.action, /the base ref origin\/dev-ana/);
+  assert.match(code.action, /--name agent-PROJ-1 --base-branch origin\/dev-ana /);
+  const gate = next(storyFile({ ...withPr, base: 'origin/dev-ana' }), ...still).run[0];
+  assert.match(gate.action, /git diff origin\/dev-ana\.\.\.origin\/agent\/PROJ-1-export/);
+  assert.match(gate.action, /--name gate-PROJ-1-1 --base-branch origin\/agent\/PROJ-1-export /);
+  const rebase = next(storyFile({ ...withPr, base: 'origin/dev-ana' }), '--base-moved', 'true').run[0];
+  assert.match(rebase.action, /rebase on origin\/dev-ana/);
+  const retro = next(storyFile({ ...withPr, base: 'origin/dev-ana', status: 'merged' })).run[0];
+  assert.match(retro.action, /--name retro-PROJ-1 --base-branch origin\/dev-ana /);
+  assert.match(retro.action, /opens its PR against that base/);
+  const waits = next(storyFile({ ...withPr, base: 'origin/dev-ana' })).waits[0].reasons.join(' ');
+  assert.match(waits, /git merge-base --is-ancestor origin\/dev-ana origin\/agent\/PROJ-1-export/);
+  for (const text of [...feature.run, code, gate, rebase, retro].map((s) => s.action)) assert.doesNotMatch(text, /\bmain\b/);
+});
+
+test('the first status line and the batch summary show the base', () => {
+  assert.match(run(storyFile({ base: 'origin/dev-ana' })).out, /^story PROJ-1 \(small, running\) base origin\/dev-ana pr - /);
+  const dir = stories({ 'PROJ-1': { base: 'origin/dev-ana' } });
+  assert.match(run('--batch', dir).out, /\n- PROJ-1 \| small \| ready \| pr - \| rounds 0 \| base origin\/dev-ana \| -/);
+});
+
+test('a restarted coder on a pushed branch starts from that branch', () => {
+  const file = storyFile({ ...withPr, base: 'origin/dev-ana' }, { 'Gate results': failed(1), Steps: [`- fix-1 started ${T}`] });
+  assert.match(next(file, ...still, '--alive', 'x').stalled[0].recovery, /--base-branch origin\/agent\/PROJ-1-export /);
+});
+
+// The UI note
+
+const NOTE = 'Layout: one table.\nAccessibility checks: focus order.';
+
+test('ui story: the design action names the UI note and ui-ux-pro-max, and its report copies the note', () => {
+  const r = next(storyFile({ line: 'feature', ui: 'true' }));
+  assert.match(r.run[0].action, /`ui: true`.*UI note.*orca-sdlc:ui-ux-pro-max/);
+  assert.match(r.run[0].action, /`orca-sdlc:planner` agent with the UI note/);
+  const busy = next(storyFile({ line: 'feature', ui: 'true' }, { Steps: [`- design started ${T} dispatch ctx_1`] }));
+  assert.match(busy.running.find((s) => s.id === 'design').on_report, /Copy the UI note under "UI note", the Plan/);
+  assert.doesNotMatch(next(storyFile({ line: 'feature' })).run[0].action, /UI note|ui-ux-pro-max/);
+});
+
+test('ui story: a completed design without the UI note is not complete, and neither code nor the plan gate is offered', () => {
+  const steps = [`- design started ${T} dispatch ctx_1`, `- design completed ${T} /w/design.md`];
+  const r = next(storyFile({ line: 'feature', ui: 'true' }, { Plan: OPEN_PLAN, 'Acceptance tests': TESTS, Steps: steps }));
+  assert.deepEqual(r.ids, []);
+  assert.match(r.waits.find((w) => w.id === 'design').reasons.join(' '), /"UI note" section is empty/);
+  assert.match(r.waits.find((w) => w.id === 'code').reasons.join(' '), /the UI note is not written/);
+});
+
+test('ui story: a written plan without Steps lines and without the UI note offers design again', () => {
+  const r = next(storyFile({ line: 'feature', ui: 'true' }, designed));
+  assert.deepEqual(r.ids, ['design']);
+  assert.match(r.run[0].why, /"UI note" section is empty/);
+  assert.ok(r.waiting.includes('code'));
+});
+
+test('ui story: with the UI note and the plan, code is offered; a story with ui false needs no note', () => {
+  assert.deepEqual(next(storyFile({ line: 'feature', ui: 'true' }, { ...designed, 'UI note': NOTE })).ids, ['code']);
+  assert.deepEqual(next(storyFile({ line: 'feature', ui: 'true' }, { Plan: OPEN_PLAN, 'Acceptance tests': TESTS, 'UI note': NOTE })).ids, ['plan-gate']);
+  assert.deepEqual(next(storyFile({ line: 'feature' }, designed)).ids, ['code']);
+});
+
+test('ui story on the small line has no design step and needs no UI note', () => {
+  assert.deepEqual(next(storyFile({ ui: 'true' })).ids, ['code']);
+});
+
+test('the template carries the UI note section before the Plan', () => {
+  assert.match(template, /\n## UI note\n[^\n]+\n\n## Plan\n/);
+});
+
+// cleanup
+
+const recorded = [`- retro started ${T} dispatch ctx_7`, `- retro completed ${T}`, `- record completed ${T}`];
+
+test('cleanup: offered once the story is done and recorded, with the cleanup script and the merged check', () => {
+  const r = next(storyFile({ ...withPr, status: 'done' }, { 'Gate results': round(1), Steps: recorded }));
+  assert.equal(r.done, false);
+  assert.deepEqual(r.ids, ['cleanup']);
+  assert.match(r.run[0].action, /gh pr view 12 --json state,mergedAt/);
+  assert.match(r.run[0].action, /orca worktree list --json \| node "\$\{CLAUDE_PLUGIN_ROOT\}\/templates\/story-cleanup\.mjs" \.agent-out\/PROJ-1\/story\.md --worktrees -/);
+  assert.match(r.run[0].action, /add no flag/);
+  assert.equal(r.run[0].log, '- cleanup completed <UTC time>');
+});
+
+test('cleanup: not offered before done, and never again after its completed line', () => {
+  const merged = next(storyFile({ ...withPr, status: 'merged' }, { 'Gate results': round(1), Steps: recorded.slice(0, 2) }));
+  assert.deepEqual(merged.ids, ['record']);
+  assert.match(merged.run[0].action, /story-cost\.mjs/);
+  assert.match(merged.run[0].action, /Run story-next again/);
+  const done = next(storyFile({ ...withPr, status: 'done' }, { 'Gate results': round(1), Steps: [...recorded, `- cleanup completed ${T}`] }));
+  assert.equal(done.done, true);
+  assert.deepEqual(done.ids, []);
+});
+
+// --workers and the watchdog view
+
+const row = (name, state, liveness, dispatch = `ctx_${name}`) => ({ dispatchId: dispatch, state, liveness, workspace: `repo-1::/w/workspaces/${name}` });
+
+function workersFile(rows) {
+  const dir = folder();
+  write(dir, { 'workers.json': JSON.stringify({ ok: true, result: { workers: rows } }) });
+  return join(dir, 'workers.json');
+}
+
+function stalls(dir, rows, ...args) {
+  const r = run('--stalls', dir, '--workers', workersFile(rows), '--json', '--now', '2026-12-10T09:00:00Z', ...args);
+  assert.equal(r.code, 0, r.out + r.err);
+  return JSON.parse(r.out);
+}
+
+test('--workers: an exited worker stalls its step, an unverifiable or unlisted one does not', () => {
+  const file = storyFile({ line: 'feature' }, { Steps: [`- design started ${T} dispatch ctx_1`, `- qa-write started ${T} dispatch ctx_2`] });
+  const r = next(file, '--workers', workersFile([row('design-PROJ-1', 'running', 'exited'), row('qa-PROJ-1-write', 'running', 'unverifiable')]));
+  assert.deepEqual(r.stalled.map((s) => [s.id, s.kind]), [['design', 'worker-gone']]);
+  assert.match(r.stalled[0].recovery, /Worker design-PROJ-1 is exited\. Restart the worker/);
+  assert.deepEqual(r.busy, ['qa-write']);
+  assert.deepEqual(next(file, '--workers', workersFile([])).stalled, []);
+  assert.equal(next(file, '--workers', workersFile([row('design-PROJ-1', 'running', 'lost')])).stalled[0].id, 'design');
+});
+
+test('--workers: the newest row of a worker counts, and a reported worker without a completed line is report-unhandled', () => {
+  const file = storyFile({ line: 'feature' }, { Steps: [`- design started ${T} dispatch ctx_2`] });
+  const retried = next(file, '--workers', workersFile([row('design-PROJ-1', 'running', 'alive', 'ctx_2'), row('design-PROJ-1', 'failed', 'exited', 'ctx_1')]));
+  assert.deepEqual(retried.stalled, []);
+  const reported = next(file, '--workers', workersFile([row('design-PROJ-1', 'succeeded', 'exited', 'ctx_2')]));
+  assert.equal(reported.stalled[0].kind, 'report-unhandled');
+  assert.match(reported.stalled[0].recovery, /orca orchestration inbox --terminal run:run_1 --limit 50/);
+  assert.doesNotMatch(reported.stalled[0].recovery, /Restart/);
+});
+
+test('--workers reads stdin, and bad input or --alive beside it exits 2', () => {
+  const file = storyFile({ line: 'feature' }, { Steps: [`- design started ${T} dispatch ctx_1`] });
+  const r = spawnSync('node', [script, file, '--json', '--workers', '-'], { encoding: 'utf8', input: JSON.stringify({ result: { workers: [row('design-PROJ-1', 'running', 'exited')] } }) });
+  assert.equal(JSON.parse(r.stdout).stalled.length, 1);
+  assert.equal(run(file, '--workers', file).code, 2);
+  assert.equal(run(file, '--workers', workersFile([]), '--alive', 'x').code, 2);
+  assert.equal(run('--stalls', dirname(dirname(file))).code, 2);
+  assert.equal(run('--stalls', dirname(dirname(file)), '--workers', workersFile([]), '--idle-minutes', '0').code, 2);
+});
+
+test('stalls: a gone worker gives one send command to the run of its story', () => {
+  const dir = stories({ 'PROJ-1': { status: 'running', run: 'run_1', line: 'feature' }, 'PROJ-2': { status: 'running', run: 'run_2' } });
+  write(dir, { 'PROJ-1/story.md': story({ key: 'PROJ-1', line: 'feature', run: 'run_1' }, { Steps: [`- design started ${T} dispatch ctx_1`, `- qa-write started ${T} dispatch ctx_2`] }) });
+  write(dir, { 'PROJ-2/story.md': story({ key: 'PROJ-2', run: 'run_2' }, { Steps: [`- code started ${T} dispatch ctx_3`] }) });
+  const v = stalls(dir, [row('design-PROJ-1', 'running', 'exited'), row('qa-PROJ-1-write', 'running', 'alive'), row('agent-PROJ-2', 'running', 'alive')]);
+  assert.equal(v.stories, 2);
+  assert.deepEqual(v.send.map((s) => [s.key, s.step, s.kind]), [['PROJ-1', 'design', 'worker-gone']]);
+  assert.match(v.send[0].command, /^orca orchestration send --to run:run_1 --subject "Stalled PROJ-1 design" --body "[^"`$]+"$/);
+  assert.match(v.send[0].command, /--workers -/);
+  assert.deepEqual([v.person, v.check], [[], []]);
+});
+
+test('stalls: a story with no step event for the idle time gets a wake, a fresh one and one that waits for the user do not', () => {
+  const dir = stories({});
+  write(dir, {
+    'PROJ-1/story.md': story({ key: 'PROJ-1', run: 'run_1', ...withPr }, { Steps: [`- code started ${T} dispatch c`, `- code completed ${T} /w/r.md`] }),
+    'PROJ-2/story.md': story({ key: 'PROJ-2', run: 'run_2', ...withPr }, { Steps: [`- code started ${T} dispatch c`, '- code completed 2026-12-10T08:50:00Z /w/r.md'] }),
+    'PROJ-3/story.md': story({ key: 'PROJ-3', run: 'run_3', ...withPr, status: 'pr-open' }, { 'Gate results': round(1), Steps: [`- merge-gate started ${T}`] }),
+    'PROJ-4/story.md': story({ key: 'PROJ-4', run: '', status: 'ready' }),
+    'PROJ-5/story.md': story({ key: 'PROJ-5', run: 'run_5', status: 'needs-human' }),
+  });
+  const v = stalls(dir, []);
+  assert.deepEqual(v.send.map((s) => [s.key, s.kind, s.minutes]), [['PROJ-1', 'idle', 60]]);
+  assert.match(v.send[0].command, /--to run:run_1 --subject "Idle PROJ-1" --body "[^"`$]+"$/);
+  assert.match(v.send[0].command, /Open: gate-round-1/);
+  assert.deepEqual(stalls(dir, [], '--idle-minutes', '90').send, []);
+  assert.deepEqual(stalls(dir, [], '--among', 'PROJ-2,PROJ-3').send, []);
+});
+
+test('stalls: a gone story coordinator goes to the person, with the way to continue from the story file', () => {
+  const dir = stories({});
+  write(dir, { 'PROJ-1/story.md': story({ key: 'PROJ-1', run: 'run_1', dispatches: '{story-PROJ-1: ctx_s, design-PROJ-1: ctx_1}', line: 'feature' }, { Steps: [`- design started ${T} dispatch ctx_1`] }) });
+  const v = stalls(dir, [row('main', 'running', 'exited', 'ctx_s'), row('design-PROJ-1', 'running', 'exited', 'ctx_1')]);
+  assert.deepEqual(v.send, []);
+  assert.equal(v.person[0].kind, 'coordinator-gone');
+  assert.match(v.person[0].text, /orca orchestration run-use --id run_1/);
+  assert.match(v.person[0].text, /orca-sdlc:sdlc-coordinator/);
+  assert.equal(stalls(dir, [row('main', 'running', 'unverifiable', 'ctx_s'), row('design-PROJ-1', 'running', 'alive', 'ctx_1')]).person.length, 0);
+});
+
+test('stalls: a stalled story without a run id goes to the person', () => {
+  const dir = stories({});
+  write(dir, { 'PROJ-1/story.md': story({ key: 'PROJ-1', run: '', dispatches: '{agent-PROJ-1: ctx_1}' }, { Steps: [`- run completed ${T}`, `- code started ${T} dispatch ctx_1`] }) });
+  const v = stalls(dir, [row('agent-PROJ-1', 'running', 'lost', 'ctx_1')]);
+  assert.deepEqual(v.send, []);
+  assert.equal(v.person[0].kind, 'no-run');
+});
+
+test('stalls: a story that waits for the merge gets a merge check with the gh command and the wake', () => {
+  const dir = stories({});
+  write(dir, { 'PROJ-1/story.md': story({ key: 'PROJ-1', run: 'run_1', ...withPr, status: 'pr-open' }, { 'Gate results': round(1), Steps: [`- merge-gate started ${T}`, `- merge-gate completed ${T} merge`, `- wait-merge started ${T}`] }) });
+  const v = stalls(dir, []);
+  assert.deepEqual(v.send, []);
+  assert.equal(v.check[0].read, 'gh pr view 12 --json state,mergedAt');
+  assert.match(v.check[0].command, /--to run:run_1 --subject "Merged PROJ-1" --body "[^"`$]+--pr-state merged[^"`$]+"$/);
+});
+
+test('stalls: the text view lists the commands, and --precheck exits 4 when nothing is listed', () => {
+  const dir = stories({});
+  write(dir, { 'PROJ-1/story.md': story({ key: 'PROJ-1', run: 'run_1' }, { Steps: [`- code started ${T} dispatch c`] }) });
+  const gone = workersFile([row('agent-PROJ-1', 'running', 'exited')]);
+  const alive = workersFile([row('agent-PROJ-1', 'running', 'alive')]);
+  const listed = run('--stalls', dir, '--workers', gone, '--precheck');
+  assert.equal(listed.code, 0);
+  assert.match(listed.out, /^stalls: 1 stories under way, 1 to send, 0 for the person, 0 merge checks\nsend:\n- PROJ-1 code \(worker-gone\): orca orchestration send --to run:run_1 /);
+  const clear = run('--stalls', dir, '--workers', alive, '--precheck');
+  assert.equal(clear.code, 4);
+  assert.match(clear.out, /nothing stalled/);
+  assert.equal(run('--stalls', dir, '--workers', alive).code, 0);
+});
+
+test('stalls: the view writes nothing and sends nothing', () => {
+  const dir = stories({ 'PROJ-1': { status: 'running', run: 'run_1' } });
+  const before = readFileSync(join(dir, 'PROJ-1', 'story.md'), 'utf8');
+  stalls(dir, []);
+  assert.equal(readFileSync(join(dir, 'PROJ-1', 'story.md'), 'utf8'), before);
 });

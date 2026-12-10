@@ -46,6 +46,7 @@ function story(fields = {}, sections = {}) {
     title: 'Export the list',
     line: 'small',
     status: 'ready',
+    base: 'origin/main',
     branch: `agent/${fields.key ?? 'PROJ-1'}-export`,
     created: '2026-12-10T08:00:00Z',
     ...fields,
@@ -563,4 +564,106 @@ test('a sibling note without frontmatter is no story and blocks no start', () =>
   mkdirSync(join(dir, 'OLD-1'));
   writeFileSync(join(dir, 'OLD-1', 'story.md'), '# OLD-1: an older note\n\nNo frontmatter here.\n');
   assert.equal(check(join(dir, 'PROJ-1', 'story.md'), '--action', 'start', '--stories-dir', dir).code, 0);
+});
+
+// The base branch and the story branch on origin.
+
+function git(dir, ...args) {
+  const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+// A main checkout with origin/main and a second branch origin/dev-ana, and a story file under .agent-out/.
+function checkout(fields = {}, sections = {}) {
+  const dir = folder();
+  const origin = join(dir, 'origin.git');
+  const main = join(dir, 'main');
+  mkdirSync(origin);
+  mkdirSync(main);
+  git(origin, 'init', '--bare', '-q', '-b', 'main');
+  git(main, 'init', '-q', '-b', 'main');
+  write(main, { 'a.txt': 'a\n', '.gitignore': '.agent-out/\n' });
+  git(main, 'add', '.');
+  git(main, 'commit', '-q', '-m', 'init');
+  git(main, 'remote', 'add', 'origin', origin);
+  git(main, 'push', '-q', 'origin', 'main', 'main:dev-ana');
+  write(main, { '.agent-out/PROJ-1/story.md': story(fields, sections) });
+  const push = (branch, from = 'origin/main') => {
+    git(main, 'checkout', '-q', '-B', 'tmp', from);
+    write(main, { [`${branch.replace(/\W/g, '-')}.txt`]: 'x\n' });
+    git(main, 'add', '.');
+    git(main, 'commit', '-q', '-m', 'work');
+    git(main, 'push', '-q', 'origin', `tmp:${branch}`);
+    git(main, 'checkout', '-q', 'main');
+  };
+  return { main, file: join(main, '.agent-out', 'PROJ-1', 'story.md'), push };
+}
+
+test('a start and a gate round are refused while base is empty or a placeholder', () => {
+  for (const base of ['', '<base>']) {
+    const start = check(storyFile({ base }), '--action', 'start');
+    assert.equal(start.code, 1);
+    assert.match(start.out, /refused: base is ".*": set it to the base branch the user named, else to the upstream .*@\{upstream\}.*doctor/);
+    const gate = check(storyFile({ base, status: 'running', pr: '12', head: HEAD }), '--to', 'qc-gate', '--action', 'gate-round');
+    assert.equal(gate.code, 1);
+    assert.match(gate.out, /refused: base is /);
+  }
+  assert.equal(check(storyFile({ base: 'origin/dev-ana' }), '--action', 'start').code, 0);
+});
+
+test('the template leaves base empty, so no story starts on a default branch', () => {
+  assert.match(template, /^base:$/m);
+});
+
+test('a start is refused when origin has the story branch with commits from another run', () => {
+  const c = checkout();
+  assert.equal(check(c.file, '--action', 'start').code, 0);
+  c.push('agent/PROJ-1-export');
+  const r = check(c.file, '--action', 'start');
+  assert.equal(r.code, 1);
+  assert.match(r.out, /refused: branch origin\/agent\/PROJ-1-export already exists with 1 commit ahead of origin\/main from another story run: pick another key prefix/);
+});
+
+test('the branch rule compares with the story base, and a branch level with the base passes', () => {
+  const c = checkout({ base: 'origin/dev-ana' });
+  git(c.main, 'push', '-q', 'origin', 'origin/dev-ana:refs/heads/agent/PROJ-1-export');
+  git(c.main, 'fetch', '-q', 'origin');
+  assert.equal(check(c.file, '--action', 'start').code, 0);
+  c.push('agent/PROJ-1-export', 'origin/dev-ana');
+  assert.match(check(c.file, '--action', 'start').out, /1 commit ahead of origin\/dev-ana/);
+});
+
+test('the branch rule passes for another branch name, and for a base git cannot resolve it refuses', () => {
+  const c = checkout();
+  c.push('agent/PROJ-12-export');
+  c.push('agent/PROJ-1-other');
+  assert.equal(check(c.file, '--action', 'start').code, 0);
+  const d = checkout({ base: 'origin/gone' });
+  d.push('agent/PROJ-1-export');
+  assert.match(check(d.file, '--action', 'start').out, /cannot be compared with the base origin\/gone/);
+});
+
+test('a story that already started its coder keeps its own branch', () => {
+  for (const [fields, sections] of [
+    [{ dispatches: '{agent-PROJ-1: ctx_3}' }, {}],
+    [{ pr: '12', head: HEAD }, {}],
+    [{}, { Steps: '- code started 2026-12-10T08:00:00Z dispatch ctx_3' }],
+  ]) {
+    const c = checkout(fields, sections);
+    c.push('agent/PROJ-1-export');
+    assert.equal(check(c.file, '--action', 'start').code, 0, JSON.stringify(fields));
+  }
+  const other = checkout({ dispatches: '{design-PROJ-1: ctx_1, agent-PROJ-12: ctx_2}' });
+  other.push('agent/PROJ-1-export');
+  assert.equal(check(other.file, '--action', 'start').code, 1);
+});
+
+test('the branch rule reads local refs only: it changes nothing in the checkout', () => {
+  const c = checkout();
+  c.push('agent/PROJ-1-export');
+  const before = git(c.main, 'for-each-ref');
+  check(c.file, '--action', 'start');
+  assert.equal(git(c.main, 'for-each-ref'), before);
+  assert.equal(git(c.main, 'status', '--porcelain', '--untracked-files=no'), '');
 });

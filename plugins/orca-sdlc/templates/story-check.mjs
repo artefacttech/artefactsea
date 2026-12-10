@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // State check for an orca-sdlc story file. Reads the story (and, for a batch start, its sibling
 // stories; for memcheck, the memory folder) and says whether a move or an action is allowed.
+// A start also reads the local git refs of the story's checkout (refs/remotes/origin/<branch>), with no network call.
 // It writes one file only: the --record log, when that flag is given.
 //
 // Exit 0: allowed. Exit 1: refused, one "refused: <reason>" line per broken rule. Exit 2: usage or parse error.
 
 import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const USAGE = `usage: node story-check.mjs <story.md> [--to <status>] [--action merge-gate|gate-round|start] [--head <sha>] [--json]
        node story-check.mjs <story.md> --to running|qc-gate --reset-loops   (from needs-human, after the user's answer)
@@ -208,10 +210,35 @@ function siblings(dir, self) {
   return found;
 }
 
+// A story that has not started its coder owns no commit. When origin already has its branch with commits ahead of
+// the base, another story run pushed them (a second person using the same key in the same repository).
+// The check reads the remote-tracking ref, so the caller runs \`git fetch origin\` first. Outside a git checkout it passes.
+function branchReasons(story) {
+  const f = story.fields;
+  const branch = typeof f.branch === 'string' ? f.branch : '';
+  const started = Boolean(f.pr || f.head) || new RegExp(`(^|[{,\\s])agent-${f.key}\\s*:`).test(String(f.dispatches ?? '')) || /^- code started /m.test(story.sections.Steps ?? '');
+  if (!branch || started) return [];
+  const git = (...args) => spawnSync('git', ['-C', dirname(story.path), ...args], { encoding: 'utf8' });
+  if (git('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`).status !== 0) return [];
+  const base = f.base;
+  const ahead = git('rev-list', '--count', `${base}..refs/remotes/origin/${branch}`);
+  const n = ahead.status === 0 ? Number(ahead.stdout.trim()) : null;
+  if (n === 0) return [];
+  return [`branch origin/${branch} already exists with ${n === null ? `commits that cannot be compared with the base ${base}` : `${n} ${n === 1 ? 'commit' : 'commits'} ahead of ${base}`} from another story run: pick another key prefix for this story, so its branch gets a new name`];
+}
+
+// Every step that touches git reads the base from the story. An empty base would send a worker to a branch nobody chose.
+function baseReasons(f) {
+  const base = typeof f.base === 'string' ? f.base : '';
+  if (base && !/[<>\s]/.test(base)) return [];
+  return [`base is "${base}": set it to the base branch the user named, else to the upstream of the main checkout's branch (\`git rev-parse --abbrev-ref @{upstream}\`), else to the integration branch the doctor reports`];
+}
+
 function startReasons(story, opts) {
   const f = story.fields;
-  const reasons = [];
+  const reasons = baseReasons(f);
   if (f.status !== 'ready') reasons.push(`status is ${f.status}, a start needs ready`);
+  else if (!reasons.length) reasons.push(...branchReasons(story));
   if (!opts.storiesDir) return reasons;
   const others = [];
   for (const { path, story: other } of siblings(opts.storiesDir, story)) {
@@ -291,7 +318,7 @@ function main() {
   const reasons = fieldReasons(story.fields);
   if (opts.to) reasons.push(...moveReasons(story.fields.status, opts.to));
   reasons.push(...resetReasons(story, opts));
-  if (opts.action === 'gate-round') reasons.push(...gateRoundReasons(story, opts));
+  if (opts.action === 'gate-round') reasons.push(...baseReasons(story.fields), ...gateRoundReasons(story, opts));
   if (opts.action === 'merge-gate' || opts.to === 'pr-open') reasons.push(...mergeGateReasons(story, opts.head));
   if (opts.action === 'start') reasons.push(...startReasons(story, opts));
   finish(opts, story, [...new Set(reasons)]);
