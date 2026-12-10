@@ -177,8 +177,7 @@ function check(path, args) {
 // "Reference" names the row of the reference table in the sdlc-coordinator skill that holds the full spec text.
 function describe(kind, n, c) {
   const { key, dir, branch, base, pr } = c;
-  // Every new worktree starts from the story's base, or from the ref the flags name. No step assumes a branch name.
-  const start = (spec, name, flags) => `orca orchestration worker-start --spec-file ${dir}/${spec} --worktree new-child --name ${name} ${flags.includes('--base-branch') ? '' : `--base-branch ${base} `}${flags}`;
+  const start = (spec, name, flags) => `orca orchestration worker-start --spec-file ${dir}/${spec} --worktree new-child --name ${name} ${flags}`;
   const started = (id, dispatch = true) => `- ${id} started <UTC time>${dispatch ? ' dispatch <id>' : ''}`;
   const completed = (id, result) => `- ${id} completed <UTC time>${result ? ` ${result}` : ''}`;
   const coder = c.dispatches[`agent-${key}`] ?? '<implDispatch>';
@@ -225,7 +224,7 @@ function describe(kind, n, c) {
         action: `Write the spec ${dir}/impl.md (reference: code) with the story path, the base ref ${base} and the branch ${branch}, and start worker agent-${key}: \`${cmd}\`. The worker is the coder and follows \`orca-sdlc:test-first-coding\`, \`orca-sdlc:code-standard\`, \`orca-sdlc:systematic-debugging\`, \`orca-sdlc:verification-before-completion\`, \`orca-sdlc:receiving-code-review\`, \`orca-sdlc:pr-writing\` and \`orca-sdlc:story-format\`.${c.ui ? ' Add the [UI] lines of the reference: `orca-sdlc:ui-ux-pro-max`, screenshots on desktop and mobile before and after, one shared report linked in the PR body.' : ''} Record the dispatch id in \`dispatches\`. Keep this worker until the merge.`,
         log: started('code'),
         onReport: `When the coder reports that its last verification runs, write the gate spec ${dir}/gate-${c.next}.md now (reference: gate-round). When it reports its PR, record \`pr\` and \`head\` and append \`${completed('code', '<report path>')}\`. ${again} A question from the coder goes to the user.`,
-        recovery: `Restart the worker for code with the same spec${c.pushed ? ' on the pushed branch' : ''}: \`${c.pushed ? start('impl.md', `agent-${key}`, `--base-branch origin/${branch} --agent claude --setup run`) : cmd}\`. Record the new dispatch id and append \`${started('code')}\`.`,
+        recovery: `Restart the worker for code with the same spec${c.pushed ? ` on the pushed branch (add \`--base-branch origin/${branch}\`)` : ''}: \`${cmd}\`. Record the new dispatch id and append \`${started('code')}\`.`,
       };
     }
     case 'rebase': {
@@ -289,7 +288,7 @@ function describe(kind, n, c) {
       const cmd = start('retro.md', `retro-${key}`, '--agent claude --setup run');
       return {
         id: 'retro', workers: [`retro-${key}`],
-        action: `\`story-check --to merged\` and set status \`merged\`. Mark every other \`pr-open\` story of this repository \`stale\` (\`story-check --to stale\` on its file). Write the spec ${dir}/retro.md (reference: retro) and start worker retro-${key} from the base ${base}: \`${cmd}\`. The worker follows \`orca-sdlc:retro-notes\` and opens its PR against that base. Record the dispatch id, then \`orca orchestration worker-release --dispatch <id>\` for every other dispatch of the story.`,
+        action: `\`story-check --to merged\` and set status \`merged\`. Mark every other \`pr-open\` story of this repository \`stale\` (\`story-check --to stale\` on its file). Write the spec ${dir}/retro.md (reference: retro) and start worker retro-${key} from the base: \`${cmd}\`. The worker follows \`orca-sdlc:retro-notes\`. Record the dispatch id, then \`orca orchestration worker-release --dispatch <id>\` for every other dispatch of the story.`,
         log: [completed('wait-merge'), started('retro')].join(' and '),
         onReport: `Append \`${completed('retro', '<report path>')}\`. ${again}`,
         recovery: `Restart the worker for retro with the same spec: \`${cmd}\`. Record the new dispatch id and append \`${started('retro')}\`.`,
@@ -328,12 +327,12 @@ function evaluate(path, facts) {
   const lc = Number(f.loop_count);
   const head = facts.prHead ?? f.head ?? '';
   const out = {
-    story: { key, line: f.line, status: f.status, base: f.base ?? '', pr: f.pr ?? '', head: f.head ?? '', loop_count: lc, rounds: rounds.length },
+    story: { key, line: f.line, status: f.status, pr: f.pr ?? '', head: f.head ?? '', loop_count: lc, rounds: rounds.length },
     steps_section: 'Steps' in s,
     run: [], running: [], stalled: [], waits: [], user: [], done: false,
   };
   const c = {
-    key, title: f.title ?? '', dir: `.agent-out/${key}`, branch: f.branch, base: f.base || '<base>', pr: f.pr ?? '', head,
+    key, title: f.title ?? '', dir: `.agent-out/${key}`, branch: f.branch, base: f.base || 'origin/main', pr: f.pr ?? '', head,
     architecture: f.architecture === 'true', ui: f.ui === 'true', dispatches, next: rounds.length + 1, pushed: Boolean(f.pr), revise: false,
   };
 
@@ -443,7 +442,7 @@ function evaluate(path, facts) {
   const rebases = events.filter((e) => /^rebase-\d+$/.test(e.id) && e.kind === 'completed').length + 1;
   const stale = f.status === 'stale';
   const moved = facts.baseMoved === true || stale;
-  const baseFact = `pass --base-moved true|false: \`git fetch origin\`, then true when \`git merge-base --is-ancestor ${c.base} origin/${c.branch}\` fails`;
+  const baseFact = 'pass --base-moved true|false: `git fetch origin`, then true when `git merge-base --is-ancestor <base> origin/<branch>` fails';
 
   const round = last(`gate-round-${next}`);
   if (round?.kind === 'started' || (!round && dispatches[`gate-${key}-${next}`])) { busy('gate-round', next); return out; }
@@ -496,7 +495,7 @@ function evaluate(path, facts) {
 
 function printStory(v) {
   const st = v.story;
-  const lines = [`story ${st.key} (${st.line}, ${st.status}) base ${st.base || '-'} pr ${st.pr || '-'} head ${st.head ? st.head.slice(0, 7) : '-'} rounds ${st.rounds} loop_count ${st.loop_count}`];
+  const lines = [`story ${st.key} (${st.line}, ${st.status}) pr ${st.pr || '-'} head ${st.head ? st.head.slice(0, 7) : '-'} rounds ${st.rounds} loop_count ${st.loop_count}`];
   if (!v.steps_section) lines.push('note: the story has no "## Steps" section. The state is read from the fields, the dispatches map and the sections. Add "## Steps" as the last section before the first line.');
   if (v.done) lines.push('done: nothing to run');
   if (v.run.length) lines.push('run now:', ...v.run.flatMap((r) => [`- ${r.id}: ${r.why}`, `  do: ${r.action}`, `  then append: ${r.log}`]));
@@ -537,7 +536,7 @@ function batchView(opts) {
       out.summary.push({ key, line: f.line ?? '', status: 'invalid', pr: f.pr ?? '', rounds: 0, user: 'Fix the story file.' });
       continue;
     }
-    out.summary.push({ key, line: f.line, status: f.status, base: f.base ?? '', pr: f.pr ?? '', rounds: view.story.rounds, user: view.user.join(' ') });
+    out.summary.push({ key, line: f.line, status: f.status, pr: f.pr ?? '', rounds: view.story.rounds, user: view.user.join(' ') });
     const worker = `story-${key}`;
     const spec = `.agent-out/${key}/batch.md`;
     const cmd = `orca orchestration worker-start --spec-file ${spec} --worktree current --agent claude --name ${worker}`;
@@ -582,7 +581,7 @@ function printBatch(v) {
   if (v.stalled.length) lines.push('stalled:', ...v.stalled.map((s) => `- ${s.key}: ${s.recovery}`));
   if (v.overlap.length) lines.push('overlap:', ...v.overlap.map((s) => `- ${s.key} and ${s.first} both changed ${s.files.join(', ')}. ${s.action}`));
   if (v.wait.length) lines.push('wait:', ...v.wait.map((s) => `- ${s.key}: ${s.reasons.join('; ')}`));
-  lines.push('summary:', ...v.summary.map((s) => `- ${s.key} | ${s.line || '-'} | ${s.status} | pr ${s.pr || '-'} | rounds ${s.rounds} | base ${s.base || '-'} | ${s.user || '-'}`));
+  lines.push('summary:', ...v.summary.map((s) => `- ${s.key} | ${s.line || '-'} | ${s.status} | pr ${s.pr || '-'} | rounds ${s.rounds} | ${s.user || '-'}`));
   if (!v.start.length) lines.push(v.running.length + v.stalled.length ? 'nothing to start now: end the turn' : 'no story runs and none may start: the batch is finished or waits for the user');
   console.log(lines.join('\n'));
 }

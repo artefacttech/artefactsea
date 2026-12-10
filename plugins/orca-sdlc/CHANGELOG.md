@@ -8,10 +8,8 @@
 - Worktree cleanup: new step `cleanup` after `record`, once the story is `done`. `templates/story-cleanup.mjs` prints one `orca worktree rm --worktree "path:<path>" --json` command per worktree of that story and keeps every worktree with uncommitted files or unpushed commits.
 - Cost and tokens: `templates/story-cost.mjs` prints wall time per step, gate rounds, the track log row and tokens per worker from Claude Code's session transcripts, per story and per batch. The `record` step writes it to `.agent-out/<KEY>/cost.md`. No source gives a cost in money, and the script prints none.
 - UI design step: a feature story with `ui: true` gets a `## UI note` (layout, components, states, tokens, accessibility checks) from the design worker with `ui-ux-pro-max`, following the project's design file and screens. `story-next.mjs` counts the design step as complete only with the note. The QA run phase checks the UI criteria and the note in Orca's embedded browser and records a screenshot path per criterion.
-- Base branch: the coordinator and `batch` set `base` from the branch the user names, else the upstream of the main checkout's branch, else the doctor's integration branch, and show it. Every worktree start carries `--base-branch <base>`. The template leaves `base` empty, and `story-check.mjs` refuses a start and a gate round without it.
-- `story-check.mjs --action start` refuses a story whose branch `agent/<KEY>-<slug>` exists on origin with commits from another story run.
-- README sections "When a run stalls", "Automatic dispatch", "Cleanup after the merge", "Cost and tokens" and "Base branch".
-- Upgrade: a story file written before 1.1.0 keeps its `base`. A feature story with `ui: true` that has no code step yet needs its `## UI note` section before `code` is offered. A story that was `done` before 1.1.0 gets no cleanup step.
+- README sections "When a run stalls", "Automatic dispatch", "Cleanup after the merge" and "Cost and tokens".
+- Upgrade: a feature story with `ui: true` that has no code step yet needs its `## UI note` section before `code` is offered. A story that was `done` before 1.1.0 gets no cleanup step.
 
 ## 1.0.1 (2026-12-10)
 

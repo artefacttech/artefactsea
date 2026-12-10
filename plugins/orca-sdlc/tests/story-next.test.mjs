@@ -47,7 +47,7 @@ const failed = (n, o = {}) => round(n, { reviewer: 'FAIL', po: 'REJECT', finding
 
 // Builds a story from the shipped template, so the tests follow the template's fields and sections.
 function story(fields = {}, sections = {}) {
-  const f = { key: 'PROJ-1', title: 'Export the list', line: 'small', status: 'running', base: 'origin/main', branch: `agent/${fields.key ?? 'PROJ-1'}-export`, created: T, run: 'run_1', ...fields };
+  const f = { key: 'PROJ-1', title: 'Export the list', line: 'small', status: 'running', branch: `agent/${fields.key ?? 'PROJ-1'}-export`, created: T, run: 'run_1', ...fields };
   let text = template;
   for (const [k, v] of Object.entries(f)) {
     const re = new RegExp(`^${k}:.*$`, 'm');
@@ -573,38 +573,6 @@ test('batch: one summary line per story with key, line, status, pr, rounds and w
   const text = run('--batch', dir, '--among', 'PROJ-1,PROJ-2,PROJ-3');
   assert.match(text.out, /start now:\n- PROJ-2: /);
   assert.match(text.out, /summary:\n- PROJ-1 \| small \| pr-open \| pr 7 \| rounds 1 \| /);
-});
-
-// The base branch
-
-test('every worktree start names the story base, and no action carries a literal main for another base', () => {
-  const feature = next(storyFile({ line: 'feature', base: 'origin/dev-ana' }));
-  for (const step of feature.run) assert.match(step.action, /--name \S+ --base-branch origin\/dev-ana --agent claude/, step.id);
-  const code = next(storyFile({ base: 'origin/dev-ana' })).run[0];
-  assert.match(code.action, /the base ref origin\/dev-ana/);
-  assert.match(code.action, /--name agent-PROJ-1 --base-branch origin\/dev-ana /);
-  const gate = next(storyFile({ ...withPr, base: 'origin/dev-ana' }), ...still).run[0];
-  assert.match(gate.action, /git diff origin\/dev-ana\.\.\.origin\/agent\/PROJ-1-export/);
-  assert.match(gate.action, /--name gate-PROJ-1-1 --base-branch origin\/agent\/PROJ-1-export /);
-  const rebase = next(storyFile({ ...withPr, base: 'origin/dev-ana' }), '--base-moved', 'true').run[0];
-  assert.match(rebase.action, /rebase on origin\/dev-ana/);
-  const retro = next(storyFile({ ...withPr, base: 'origin/dev-ana', status: 'merged' })).run[0];
-  assert.match(retro.action, /--name retro-PROJ-1 --base-branch origin\/dev-ana /);
-  assert.match(retro.action, /opens its PR against that base/);
-  const waits = next(storyFile({ ...withPr, base: 'origin/dev-ana' })).waits[0].reasons.join(' ');
-  assert.match(waits, /git merge-base --is-ancestor origin\/dev-ana origin\/agent\/PROJ-1-export/);
-  for (const text of [...feature.run, code, gate, rebase, retro].map((s) => s.action)) assert.doesNotMatch(text, /\bmain\b/);
-});
-
-test('the first status line and the batch summary show the base', () => {
-  assert.match(run(storyFile({ base: 'origin/dev-ana' })).out, /^story PROJ-1 \(small, running\) base origin\/dev-ana pr - /);
-  const dir = stories({ 'PROJ-1': { base: 'origin/dev-ana' } });
-  assert.match(run('--batch', dir).out, /\n- PROJ-1 \| small \| ready \| pr - \| rounds 0 \| base origin\/dev-ana \| -/);
-});
-
-test('a restarted coder on a pushed branch starts from that branch', () => {
-  const file = storyFile({ ...withPr, base: 'origin/dev-ana' }, { 'Gate results': failed(1), Steps: [`- fix-1 started ${T}`] });
-  assert.match(next(file, ...still, '--alive', 'x').stalled[0].recovery, /--base-branch origin\/agent\/PROJ-1-export /);
 });
 
 // The UI note

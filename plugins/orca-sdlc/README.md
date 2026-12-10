@@ -38,7 +38,7 @@ Then run `/orca-sdlc:init` once per project, in the project root. It runs the do
 
 The skill `sdlc-coordinator` runs these steps in an Orca chat in the main checkout. The sequence script `templates/story-next.mjs` decides on every turn which of them may run now.
 
-1. Read the story and the matching notes of `docs/agent-memory/`, pick the line (feature, small or bug), set the base branch, and write `.agent-out/<KEY>/story.md` with the matching rules under "Knowledge used".
+1. Read the story and the matching notes of `docs/agent-memory/`, pick the line (feature, small or bug) and write `.agent-out/<KEY>/story.md` with the matching rules under "Knowledge used".
 2. Create an Orca run for the story.
 3. Feature line: start `design-<KEY>` (architect, then planner) and `qa-<KEY>-write` (held-out acceptance tests) together, as soon as the run exists and the criteria have text. On a story with `ui: true` the design worker first writes the UI note with `ui-ux-pro-max`, from the project's design file and screens, and the coder waits for it.
 4. Feature line: plan gate. The user approves the plan unless it ends with `Open decisions: none`.
@@ -87,7 +87,6 @@ node story-next.mjs --stalls <stories-dir> --workers <file|-> [--among <KEY,KEY>
 - A completed step never appears again, and two calls on the same file print the same view. A new chat continues with the same command.
 - A story file without `## Steps` still works: the script reads the fields, the `dispatches` map and the sections.
 - Exit 0: the view was printed. Exit 1: the story file breaks a state check rule. Exit 2: usage or parse error.
-- Every worktree start, the round diff and the rebase name the story's `base`. The first line of the view shows it.
 - `--stalls` is the watchdog view. See "When a run stalls".
 - `--batch` prints which stories may start now (the rules of `story-check --action start`, plus the stories started in the same call), which wait and why, which are stalled, each overlap in `files_changed`, and one summary line per story: key, line, status, PR, rounds, and what waits for the user.
 
@@ -141,15 +140,6 @@ Agents never call other agents. The main session of a worker launches them. Code
 
 The `batch` skill runs a list of stories with a limit of 3 running at once (the user can name another number). It writes each story file, orders the stories by `depends_on`, shared files and the `exclusive` flag, and shows the order for a yes. On each wake it runs `story-next.mjs --batch`, starts the stories the view prints, writes the view to `.agent-out/batch-<run>.md`, shows the summary and ends its turn. A story starts only when `story-check.mjs --action start` exits 0. It starts one story coordinator per story as a nested Orca coordinator. A story stops counting as running at `pr-open`, `needs-human` or `done`, and the next story starts. It never merges.
 
-## Base branch
-
-Several people can work in one repository, each on a personal base branch. The story's `base` field names the branch a story starts from and returns to.
-
-- The coordinator and `batch` set `base` from the first source that gives one: the branch the user names, the upstream of the main checkout's branch (`git rev-parse --abbrev-ref @{upstream}`), the integration branch the doctor reports. They show it in the batch order table and in the first status line of a story.
-- Every step reads it: `worker-start --base-branch <base>` for the design, QA, coder and retro worktrees, the round diff `git diff <base>...origin/agent/<KEY>-<slug>`, the `--base-moved` check, the rebase, the PR's `--base` and the retro PR.
-- The template leaves `base` empty. `story-check.mjs` refuses a start and a gate round while it is empty.
-- `story-check.mjs --action start` refuses a story whose branch `agent/<KEY>-<slug>` already exists on origin with commits ahead of the base while the story itself has started no coder. Two people used the same key: pick another key prefix. The check reads the local refs, so run `git fetch origin` first.
-
 ## Automatic dispatch
 
 The `dispatch` skill starts ready work without a person. Say "set up automatic dispatch" in an Orca chat in the main checkout. It creates one Orca automation:
@@ -189,7 +179,7 @@ It prints a `send` list with one `orca orchestration send --to run:<run id> --su
 
 The watchdog runs that view on an interval. Say "set up the watchdog" in an Orca chat in the main checkout. The `watchdog` skill creates one Orca automation whose precheck is the view with `--precheck` (exit 0 when something is listed, 4 when nothing is stalled), so a quiet tick starts no chat. A run sends the printed messages, and each coordinator does its own recovery.
 
-How a new chat continues a story: the story file holds the status, the base, the PR, the head, the rounds, the dispatch ids and the step lines. Open a chat in the main checkout, say "continue <KEY>", and the coordinator runs `orca orchestration run-use --id <run id>` (the `run` field of the story file) and `story-next.mjs` on the file. The script prints the same steps in any chat. A batch continues the same way from `.agent-out/batch-<run>.md`.
+How a new chat continues a story: the story file holds the status, the PR, the head, the rounds, the dispatch ids and the step lines. Open a chat in the main checkout, say "continue <KEY>", and the coordinator runs `orca orchestration run-use --id <run id>` (the `run` field of the story file) and `story-next.mjs` on the file. The script prints the same steps in any chat. A batch continues the same way from `.agent-out/batch-<run>.md`.
 
 ## Cleanup after the merge
 
@@ -264,10 +254,10 @@ node story-check.mjs --action memcheck --memory-dir docs/agent-memory
 |---|---|
 | any | `key`, `line`, `status`, `loop_count` (0 to 3) or `branch` (`agent/<key>-<slug>`) is invalid |
 | `--to <status>` | the move is outside the table in `story-format` |
-| `--action gate-round` | `base` is empty, `loop_count` is 3, `pr` or `head` is empty, the story has fewer than 2 criteria (a bug story: fewer than 1) or more than 30, or a feature story has no plan |
+| `--action gate-round` | `loop_count` is 3, `pr` or `head` is empty, the story has fewer than 2 criteria (a bug story: fewer than 1) or more than 30, or a feature story has no plan |
 | `--reset-loops` | the move differs from `needs-human` to `running` or `qc-gate`. It opens a new round at `loop_count` 3, and the coordinator uses it only after the user's own answer |
 | `--action merge-gate`, `--to pr-open` | the last round lacks reviewer PASS, security PASS, qa PASS, po ACCEPT or ci PASS or NONE, has a blocker or major finding, or its `Head:` line differs from the story's `head` or from `--head` |
-| `--action start` | `base` is empty, origin has the branch `agent/<KEY>-<slug>` with commits from another story run, the status differs from `ready`, a `depends_on` story is unmerged, a running story shares a file, another exclusive story runs, or N stories run |
+| `--action start` | the status differs from `ready`, a `depends_on` story is unmerged, a running story shares a file, another exclusive story runs, or N stories run |
 | `--action memcheck` | `INDEX.md` misses a note or lists a missing one, or a rule line ends without its source story key |
 
 ## Project memory
@@ -293,4 +283,4 @@ node story-check.mjs --action memcheck --memory-dir docs/agent-memory
 - The plugin reports time, rounds and tokens per story and sets no budget. It reports no cost in money: no source gives one.
 - The watchdog and dispatch automations were written against the help output of Orca 1.4.268. Their schedule, precheck and message delivery need one live run per project before you rely on them: `orca automations run <id>`, then `orca automations runs --id <id>`.
 - Project memory is standard: init creates `docs/agent-memory/` and every merge runs the retro. A repository set up before this step gets the folder from `/orca-sdlc:init --upgrade`.
-- The state check and the sequence script trust the story file. They read no PR and no CI result: the coordinator passes the PR head with `--head`. The one git read is the start check, which looks up `refs/remotes/origin/agent/<KEY>-<slug>` in the local refs.
+- The state check and the sequence script trust the story file. It reads no PR, no CI result and no git history: the coordinator passes the PR head with `--head`.

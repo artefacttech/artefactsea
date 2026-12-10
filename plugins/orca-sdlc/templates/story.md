@@ -9,7 +9,7 @@ depends_on: []
 exclusive: false
 files_expected: []
 files_changed: []
-base:
+base: origin/main
 branch: agent/PROJ-000-slug
 pr:
 head:

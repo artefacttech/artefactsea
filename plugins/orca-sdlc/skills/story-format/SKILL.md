@@ -45,7 +45,7 @@ The story file grows by appending, section by section. Nobody rewrites an earlie
 - `architecture` is `true` when the story changes module boundaries, the data model or public interfaces. The `design-<KEY>` worker runs the architect agent only then.
 - `ui` is `true` when the story changes what a user sees. On the feature line the design worker writes the UI note before the plan. qa checks each UI criterion and the UI note in Orca's embedded browser and records a screenshot path per criterion.
 - `files_expected` and `files_changed` hold repository-relative paths.
-- `base` is the base branch of the story, as a remote ref (`origin/<branch>`). The coordinator sets it from the branch the user named, else from the upstream of the main checkout's branch, else from the integration branch the doctor reports. Every worktree start, the round diff, the base-moved check, the rebase, the PR and the retro PR read it. The template leaves it empty, and the state check refuses a start and a gate round without it.
+- `base` is the ref the diff is taken against, for example `origin/main`.
 - `branch` is `agent/<KEY>-<slug>`.
 - `loop_count` is a whole number from 0 to 3: the count of failed gate rounds.
 - `created` is a UTC timestamp.
@@ -87,10 +87,10 @@ Every call checks the frontmatter: `key`, `line`, `status`, `loop_count` and `br
 
 A move to the same status is allowed.
 
-- `--action gate-round` needs `base`, `pr` and `head`, 2 to 30 acceptance criteria with text (a bug story: 1 to 30), `loop_count` below 3, and on the feature line a written Plan.
+- `--action gate-round` needs `pr` and `head`, 2 to 30 acceptance criteria with text (a bug story: 1 to 30), `loop_count` below 3, and on the feature line a written Plan.
 - `--reset-loops` opens a new round for a story at `loop_count` 3. It applies only to the move from `needs-human` to `running` or `qc-gate`, and the coordinator uses it only after the user's own answer to continue. The coordinator then sets `loop_count` to 0 and writes the Work log line `- user <time>: continue after 3 rounds: <the user's words>`. That line is the one Work log line the coordinator writes. Without the flag, the gate round stays refused.
 - `--action merge-gate`, and every `--to pr-open`, reads the last round block: reviewer PASS, security PASS, qa PASS, po ACCEPT, ci PASS or NONE, no `blocker` or `major` finding, and a `Head:` line that matches the story's `head` and `--head`.
-- `--action start --stories-dir .agent-out --limit <N>` is the batch start: `base` set, no branch `agent/<KEY>-<slug>` on origin with commits from another story run (read from the local refs after `git fetch origin`), status `ready`, every `depends_on` story `merged` or `done`, no shared file with a `running` or `qc-gate` story, one `exclusive` story at a time, and fewer than N stories at `running` or `qc-gate`.
+- `--action start --stories-dir .agent-out --limit <N>` is the batch start: status `ready`, every `depends_on` story `merged` or `done`, no shared file with a `running` or `qc-gate` story, one `exclusive` story at a time, and fewer than N stories at `running` or `qc-gate`.
 - `--action memcheck --memory-dir docs/agent-memory` checks project memory and takes no story file.
 
 When the status becomes `needs-human`, the coordinator writes the reason under "Needs human" as one line: `Question: <what the user must decide, with the step and the last error>. Recommended: <the action you advise>. Other options: <the alternatives>.` The coordinator then asks the user, through a gate or a plain question. A worker that needs a decision reports `worker_done` with outcome failed and that line, or asks through `orca orchestration ask`.

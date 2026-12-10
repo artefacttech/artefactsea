@@ -197,35 +197,9 @@ test('plugin.json has version 1.1.0', () => {
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
-// 1.1.0: base branch, UI note, cleanup, cost, dispatch and watchdog
+// 1.1.0: UI note, cleanup, cost, dispatch and watchdog
 
 const read = (...parts) => readFileSync(join(root, ...parts), 'utf8');
-
-test('no skill, agent or template names a literal main branch as the base', () => {
-  const hits = [];
-  for (const file of [...walk(join(root, 'skills')), ...walk(join(root, 'agents')), join(root, 'templates', 'story.md'), join(root, 'templates', 'story-next.mjs')]) {
-    if (!/\.(md|mjs)$/.test(file) || file.includes(join('skills', 'audit', 'security-audit')) || file.includes(join('skills', 'ui-ux-pro-max'))) continue;
-    readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
-      if (/origin\/main\b|--base(-branch)? main\b|\bon main\b|\binto main\b/.test(line)) hits.push(`${relative(root, file)}:${i + 1}`);
-    });
-  }
-  assert.deepEqual(hits, []);
-});
-
-test('the coordinator and batch set the base from the user, the upstream, then the doctor, and show it', () => {
-  for (const name of ['sdlc-coordinator', 'batch']) {
-    const text = read('skills', name, 'SKILL.md');
-    const order = ['the base branch the user named', 'git rev-parse --abbrev-ref @{upstream}', 'facts.integration_branch'].map((part) => text.indexOf(part));
-    assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2], `${name} names the three sources in order`);
-  }
-  assert.ok(read('skills', 'sdlc-coordinator', 'SKILL.md').includes('`<KEY> (<line>) on base <base>`'));
-  assert.match(read('skills', 'batch', 'SKILL.md'), /one table: key, line, base, depends_on/);
-  for (const worker of ['design-<KEY>', 'qa-<KEY>-write', 'agent-<KEY>', 'retro-<KEY>']) {
-    assert.ok(read('skills', 'sdlc-coordinator', 'SKILL.md').includes(`--name ${worker} --base-branch <base>`), `${worker} starts from the base`);
-  }
-  assert.match(read('skills', 'pr-writing', 'SKILL.md'), /--base <base branch>/);
-  assert.match(read('skills', 'retro-notes', 'SKILL.md'), /gh pr create --base <base without origin\/>/);
-});
 
 test('the UI note is in the template, story-format, the coordinator, the planner and the qa method', () => {
   assert.match(read('templates', 'story.md'), /^## UI note$/m);
@@ -268,6 +242,6 @@ test('no skill or agent text tells an agent to merge', () => {
 
 test('the README has the sections of 1.1.0', () => {
   const text = read('README.md');
-  for (const heading of ['## When a run stalls', '## Automatic dispatch', '## Cleanup after the merge', '## Cost and tokens', '## Base branch']) assert.ok(text.includes(`\n${heading}\n`), heading);
+  for (const heading of ['## When a run stalls', '## Automatic dispatch', '## Cleanup after the merge', '## Cost and tokens']) assert.ok(text.includes(`\n${heading}\n`), heading);
   assert.match(text, /cost: no source/);
 });

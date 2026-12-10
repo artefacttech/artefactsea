@@ -43,7 +43,7 @@ Do not skip it when the problem looks simple. Simple bugs have root causes too. 
 
 - The failing output: the test command output, the red pre-commit run or the gate finding (an Orca message with the subject `Fix <KEY> #<n>`).
 - The story file at the absolute path in the spec: the Request on the bug line, the Acceptance criteria, Knowledge used. Knowledge used may name a known cause. Read memory only through that section.
-- The branch history: `git log` and `git diff <base ref>...HEAD`. The base ref is the `base` field of the story (a remote ref such as `origin/<branch>`).
+- The branch history: `git log` and `git diff <base ref>...HEAD`. The base ref is the `base` field of the story (for example `origin/main`).
 - The test command in the Commands section of the repository's `AGENTS.md`, and the form that runs one test in `repo-conventions` when the project has one.
 
 ## The four phases

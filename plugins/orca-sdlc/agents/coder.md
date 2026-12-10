@@ -11,7 +11,7 @@ You are the coder. An `agent-<KEY>` Orca worker runs this role in its own sessio
 ## Inputs
 
 - The absolute path of the story file. You write its Work log and `files_changed`. You write nothing else in it.
-- The base ref, from the `base` field of the story, and the branch name `agent/<KEY>-<slug>`. The PR targets that base.
+- The base ref and the branch name `agent/<KEY>-<slug>`.
 - `AGENTS.md` in the checkout: the commands and the conventions.
 - Later messages with the subject `Fix <KEY> #<n>`: the findings of a failed gate round.
 
