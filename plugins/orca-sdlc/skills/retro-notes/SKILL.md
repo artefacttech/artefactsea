@@ -6,7 +6,7 @@ user-invocable: false
 
 # Retro notes
 
-The coordinator uses this skill after every merge of a story PR. The skill turns what the story taught into two outputs: regression tests for the defects the gate caught, and rule lines for the project's memory. A `retro-<KEY>` Orca worker, started from the base after the merge, runs this skill. It writes the regression tests and the notes on branch `agent/<KEY>-retro`, commits, pushes and opens one small PR. The coordinator receives the lessons in worker_done and owns the Jira comment.
+The coordinator uses this skill after every merge of a story PR. The skill turns what the story taught into two outputs: regression tests for the defects the gate caught, and rule lines for the project's memory. A `retro-<KEY>` Orca worker, started from the story's `base` after the merge, runs this skill. Its PR targets that base (`gh pr create --base <base without origin/>`), never a branch name of your own choice. It writes the regression tests and the notes on branch `agent/<KEY>-retro`, commits, pushes and opens one small PR. The coordinator receives the lessons in worker_done and owns the Jira comment.
 
 A story whose gate caught no defect gets no test and at most one new rule line. Write nothing when the story taught no lesson: open no branch and no PR, and return `Lessons: none`.
 

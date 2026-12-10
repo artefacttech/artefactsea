@@ -26,6 +26,7 @@ The coordinator writes everything except the Work log and `files_changed`, which
 | Request, Acceptance criteria, Knowledge used | coordinator, from the `story-splitting` output |
 | `branch`, `pr`, `head`, `run`, `dispatches` | coordinator |
 | Architecture note | coordinator, from the `design-<KEY>` worker's report file |
+| UI note | coordinator, from the `design-<KEY>` worker's report file, on a feature story with `ui: true` |
 | Plan | coordinator, from the `design-<KEY>` worker's report file |
 | Acceptance tests | coordinator, from the `qa-<KEY>-write` worker's reply |
 | Work log, `files_changed` | coder (`agent-<KEY>`) |
@@ -42,9 +43,9 @@ The story file grows by appending, section by section. Nobody rewrites an earlie
 - Keep the YAML valid. Write lists in flow style: `depends_on: [PROJ-101, PROJ-103]`.
 - `line` is one of `feature`, `small`, `bug`.
 - `architecture` is `true` when the story changes module boundaries, the data model or public interfaces. The `design-<KEY>` worker runs the architect agent only then.
-- `ui` is `true` when the story changes what a user sees. qa checks such a criterion in Orca's embedded browser.
+- `ui` is `true` when the story changes what a user sees. On the feature line the design worker writes the UI note before the plan. qa checks each UI criterion and the UI note in Orca's embedded browser and records a screenshot path per criterion.
 - `files_expected` and `files_changed` hold repository-relative paths.
-- `base` is the ref the diff is taken against, for example `origin/main`.
+- `base` is the base branch of the story, as a remote ref (`origin/<branch>`). The coordinator sets it from the branch the user named, else from the upstream of the main checkout's branch, else from the integration branch the doctor reports. Every worktree start, the round diff, the base-moved check, the rebase, the PR and the retro PR read it. The template leaves it empty, and the state check refuses a start and a gate round without it.
 - `branch` is `agent/<KEY>-<slug>`.
 - `loop_count` is a whole number from 0 to 3: the count of failed gate rounds.
 - `created` is a UTC timestamp.
@@ -86,10 +87,10 @@ Every call checks the frontmatter: `key`, `line`, `status`, `loop_count` and `br
 
 A move to the same status is allowed.
 
-- `--action gate-round` needs `pr` and `head`, 2 to 30 acceptance criteria with text (a bug story: 1 to 30), `loop_count` below 3, and on the feature line a written Plan.
+- `--action gate-round` needs `base`, `pr` and `head`, 2 to 30 acceptance criteria with text (a bug story: 1 to 30), `loop_count` below 3, and on the feature line a written Plan.
 - `--reset-loops` opens a new round for a story at `loop_count` 3. It applies only to the move from `needs-human` to `running` or `qc-gate`, and the coordinator uses it only after the user's own answer to continue. The coordinator then sets `loop_count` to 0 and writes the Work log line `- user <time>: continue after 3 rounds: <the user's words>`. That line is the one Work log line the coordinator writes. Without the flag, the gate round stays refused.
 - `--action merge-gate`, and every `--to pr-open`, reads the last round block: reviewer PASS, security PASS, qa PASS, po ACCEPT, ci PASS or NONE, no `blocker` or `major` finding, and a `Head:` line that matches the story's `head` and `--head`.
-- `--action start --stories-dir .agent-out --limit <N>` is the batch start: status `ready`, every `depends_on` story `merged` or `done`, no shared file with a `running` or `qc-gate` story, one `exclusive` story at a time, and fewer than N stories at `running` or `qc-gate`.
+- `--action start --stories-dir .agent-out --limit <N>` is the batch start: `base` set, no branch `agent/<KEY>-<slug>` on origin with commits from another story run (read from the local refs after `git fetch origin`), status `ready`, every `depends_on` story `merged` or `done`, no shared file with a `running` or `qc-gate` story, one `exclusive` story at a time, and fewer than N stories at `running` or `qc-gate`.
 - `--action memcheck --memory-dir docs/agent-memory` checks project memory and takes no story file.
 
 When the status becomes `needs-human`, the coordinator writes the reason under "Needs human" as one line: `Question: <what the user must decide, with the step and the last error>. Recommended: <the action you advise>. Other options: <the alternatives>.` The coordinator then asks the user, through a gate or a plain question. A worker that needs a decision reports `worker_done` with outcome failed and that line, or asks through `orca orchestration ask`.
@@ -106,11 +107,29 @@ When the status becomes `needs-human`, the coordinator writes the reason under "
 ```
 
 - The line format is `- <step id> started <UTC time> [dispatch <id>]` and `- <step id> completed <UTC time> [<result path>]`. The time comes from `date -u +%Y-%m-%dT%H:%M:%SZ`.
-- Step ids: `run`, `design`, `qa-write`, `plan-gate`, `code`, `rebase-<k>`, `gate-round-<N>`, `fix-<N>`, `needs-human`, `merge-gate`, `wait-merge`, `retro`, `record`.
+- Step ids: `run`, `design`, `qa-write`, `plan-gate`, `code`, `rebase-<k>`, `gate-round-<N>`, `fix-<N>`, `needs-human`, `merge-gate`, `wait-merge`, `retro`, `record`, `cleanup`.
 - The result of `plan-gate` is the user's answer `approve` or `revise`. The result of `merge-gate` is `merge` or `revise`. Every other result is the path of the worker's report file.
 - A step with a `started` line and no later `completed` line is running. A `started` line after a `completed` line runs the step again (the design after a "revise" answer).
 - The coordinator appends lines and never rewrites or removes an earlier one.
 - `${CLAUDE_PLUGIN_ROOT}/templates/story-next.mjs` reads this section, the frontmatter and the other sections, and prints the steps that may run now. A story file without the section still works: the script then reads the fields, the `dispatches` map and the sections alone.
+
+## UI note
+
+A feature story with `ui: true` has a `## UI note` section between the Architecture note and the Plan. The `design-<KEY>` worker writes it with `orca-sdlc:ui-ux-pro-max` before the planner runs, and the coordinator copies it in. At most 40 lines:
+
+```markdown
+Sources: DESIGN.md, src/screens/receipts/List.tsx
+Layout: one table under the page header, filters in the existing toolbar
+Components: DataTable, FilterChip, EmptyState (all existing)
+States: loading skeleton rows, empty with EmptyState, error banner with retry, success toast
+Tokens: color.surface, color.danger, space.4, type.body
+Accessibility checks: contrast 4.5:1 on the banner text; Tab reaches every filter in visual order; every input has a label
+```
+
+- When the project has a design file or existing screens, the note follows them and proposes nothing that departs from them. Tokens carry the names the design file uses.
+- A project with neither names the `ui-ux-pro-max` design system output under Sources.
+- The planner plans to the note, the coder builds to it, and qa checks it in the browser.
+- `story-next.mjs` counts the design step of such a story as complete only when this section has text.
 
 ## Reports
 
@@ -142,6 +161,7 @@ Findings:
 - A gate agent returns its verdict and findings in exactly this format to the gate worker's main session. The gate worker assembles the round, posts it as one PR comment and returns it in `worker_done`. The coordinator copies it into the story unchanged.
 - With no findings, an agent writes the line `Findings: none`.
 - qa and po add a `Criteria:` list after their verdict line: one line per criterion with its test or its evidence. The coordinator copies it with the rest of the reply.
+- On a story with `ui: true`, each qa line of a UI criterion ends with `screenshot <absolute path>`, the file `orca screenshot` saved for that criterion.
 
 ## Assumptions
 

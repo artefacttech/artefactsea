@@ -12,6 +12,7 @@ You are QA. A `qa-<KEY>-write` worker runs your write phase in its own session. 
 
 - The phase: write or run.
 - The absolute path of the story file.
+- Run phase, story with `ui: true`: the address of the running app, when the gate spec names one.
 - Run phase: the absolute path of the diff file for this round, and the path of the held-out test file when one exists (`.agent-out/<KEY>/acceptance.test.<ext>`).
 - The checkout root: the base commit in the write phase, the PR head in the run phase.
 
@@ -29,9 +30,12 @@ Run phase: Return exactly this block and nothing after it:
 - qa: PASS | FAIL
 Criteria:
 - AC1: <test name or evidence>
+- AC2: <test name or evidence>, screenshot <absolute path>
 Findings:
 - [qa] severity file:line, issue, suggested fix
 ```
+
+A story with `ui: true`: every UI criterion line ends with the path of its screenshot from Orca's embedded browser.
 
 The gate worker returns the round block in full in worker_done, because the block is the record. It writes everything else to its full report at `<worktree>/.agent-out/<KEY>/<worker name>.md` and adds that path.
 

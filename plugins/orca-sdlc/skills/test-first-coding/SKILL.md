@@ -208,7 +208,7 @@ After each commit:
 
 - Run `git log -1 --oneline` to confirm the commit exists.
 - Append one line to the Work log: `- <short hash> <subject>: <test command> <N> passed, <M> failed`.
-- Set `files_changed` to the output of `git diff --name-only <base ref>...HEAD`, in flow style. The base ref is the `base` field of the story (for example `origin/main`). The coordinator compares `files_changed` across running stories to find overlap, so keep it current.
+- Set `files_changed` to the output of `git diff --name-only <base ref>...HEAD`, in flow style. The base ref is the `base` field of the story (a remote ref such as `origin/<branch>`). The coordinator compares `files_changed` across running stories to find overlap, so keep it current.
 
 ## Bug line
 

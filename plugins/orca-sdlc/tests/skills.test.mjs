@@ -137,7 +137,7 @@ test('every step id of the sequence script has a row in the coordinator referenc
   const coordinator = readFileSync(join(root, 'skills', 'sdlc-coordinator', 'SKILL.md'), 'utf8');
   const script = readFileSync(join(root, 'templates', 'story-next.mjs'), 'utf8');
   const kinds = [...script.matchAll(/^    case '([a-z-]+)':/gm)].map((m) => m[1]);
-  assert.equal(kinds.length, 13);
+  assert.equal(kinds.length, 14);
   for (const kind of kinds) {
     assert.match(coordinator, new RegExp(`^### ${kind}$`, 'm'), `reference section for ${kind}`);
     assert.match(coordinator, new RegExp(`^\\| \`${kind}(-<[kN]>)?\` \\|`, 'm'), `reference row for ${kind}`);
@@ -195,4 +195,79 @@ test('plugin.json has version 1.0.1', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
   assert.equal(plugin.version, '1.0.1');
   assert.equal(plugin.name, 'orca-sdlc');
+});
+
+// 1.1.0: base branch, UI note, cleanup, cost, dispatch and watchdog
+
+const read = (...parts) => readFileSync(join(root, ...parts), 'utf8');
+
+test('no skill, agent or template names a literal main branch as the base', () => {
+  const hits = [];
+  for (const file of [...walk(join(root, 'skills')), ...walk(join(root, 'agents')), join(root, 'templates', 'story.md'), join(root, 'templates', 'story-next.mjs')]) {
+    if (!/\.(md|mjs)$/.test(file) || file.includes(join('skills', 'audit', 'security-audit')) || file.includes(join('skills', 'ui-ux-pro-max'))) continue;
+    readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+      if (/origin\/main\b|--base(-branch)? main\b|\bon main\b|\binto main\b/.test(line)) hits.push(`${relative(root, file)}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(hits, []);
+});
+
+test('the coordinator and batch set the base from the user, the upstream, then the doctor, and show it', () => {
+  for (const name of ['sdlc-coordinator', 'batch']) {
+    const text = read('skills', name, 'SKILL.md');
+    const order = ['the base branch the user named', 'git rev-parse --abbrev-ref @{upstream}', 'facts.integration_branch'].map((part) => text.indexOf(part));
+    assert.ok(order.every((i) => i > 0) && order[0] < order[1] && order[1] < order[2], `${name} names the three sources in order`);
+  }
+  assert.ok(read('skills', 'sdlc-coordinator', 'SKILL.md').includes('`<KEY> (<line>) on base <base>`'));
+  assert.match(read('skills', 'batch', 'SKILL.md'), /one table: key, line, base, depends_on/);
+  for (const worker of ['design-<KEY>', 'qa-<KEY>-write', 'agent-<KEY>', 'retro-<KEY>']) {
+    assert.ok(read('skills', 'sdlc-coordinator', 'SKILL.md').includes(`--name ${worker} --base-branch <base>`), `${worker} starts from the base`);
+  }
+  assert.match(read('skills', 'pr-writing', 'SKILL.md'), /--base <base branch>/);
+  assert.match(read('skills', 'retro-notes', 'SKILL.md'), /gh pr create --base <base without origin\/>/);
+});
+
+test('the UI note is in the template, story-format, the coordinator, the planner and the qa method', () => {
+  assert.match(read('templates', 'story.md'), /^## UI note$/m);
+  assert.match(read('skills', 'story-format', 'SKILL.md'), /^## UI note$/m);
+  const coordinator = read('skills', 'sdlc-coordinator', 'SKILL.md');
+  for (const part of ['orca-sdlc:ui-ux-pro-max', '`## UI note`', 'DESIGN.md', 'proposes nothing that departs from them', 'Accessibility checks']) assert.ok(coordinator.includes(part), `the coordinator names ${part}`);
+  assert.match(read('agents', 'planner.md'), /plan to the UI note/);
+  const qa = read('skills', 'criteria-testing', 'SKILL.md');
+  for (const part of ['orca skills get orca-cli --reference references/browser.md', 'orca screenshot --page <id> --json', '`## UI note`', 'screenshot <absolute path>']) assert.ok(qa.includes(part), `criteria-testing names ${part}`);
+  assert.match(read('agents', 'qa.md'), /screenshot <absolute path>/);
+});
+
+test('the cleanup, cost and stall scripts exist and the skills call them with their real flags', () => {
+  for (const name of ['story-cleanup.mjs', 'story-cost.mjs']) assert.ok(existsSync(join(root, 'templates', name)), name);
+  const coordinator = read('skills', 'sdlc-coordinator', 'SKILL.md');
+  assert.ok(coordinator.includes('orca worktree list --json | node "${CLAUDE_PLUGIN_ROOT}/templates/story-cleanup.mjs" .agent-out/<KEY>/story.md --worktrees -'));
+  assert.ok(coordinator.includes('node "${CLAUDE_PLUGIN_ROOT}/templates/story-cost.mjs" .agent-out/<KEY>/story.md --track-log .agent-out/track-log.csv --transcripts'));
+  assert.ok(read('skills', 'batch', 'SKILL.md').includes('templates/story-cost.mjs" --batch .agent-out --among'));
+  const watchdog = read('skills', 'watchdog', 'SKILL.md');
+  assert.ok(watchdog.includes('orca orchestration worker-list --json --limit 100 | node "${CLAUDE_PLUGIN_ROOT}/templates/story-next.mjs" --stalls .agent-out --workers -'));
+  for (const part of ['orca automations create --name "orca-sdlc watchdog"', '--precheck', 'orca orchestration send --to run:<run id>', 'orca orchestration run-use --id <run id>']) assert.ok(watchdog.includes(part), `watchdog names ${part}`);
+});
+
+test('dispatch creates one automation, keeps the story file as the lock and leaves the merge to the person', () => {
+  const text = read('skills', 'dispatch', 'SKILL.md');
+  for (const part of ['orca automations create --name "orca-sdlc dispatch"', '--workspace "path:', '--precheck', 'gh issue list -R <owner>/<repo> --label <label> --state open', 'glab issue list', 'orca jira search', 'orca-sdlc:batch', 'orca-sdlc:story-splitting', 'Definition of Ready', 'in any status but `ready`', '--disabled']) assert.ok(text.includes(part), `dispatch names ${part}`);
+  assert.match(read('skills', 'batch', 'SKILL.md'), /When `orca-sdlc:dispatch` started this batch[^\n]*go on without the yes/);
+});
+
+test('no skill or agent text tells an agent to merge', () => {
+  const hits = [];
+  for (const file of [...walk(join(root, 'skills')), ...walk(join(root, 'agents'))].filter((f) => f.endsWith('.md') && !f.includes(join('skills', 'audit', 'security-audit')))) {
+    readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+      if (/\b(gh pr merge|glab mr merge)\b/.test(line) && !/\b(never|no|not)\b/i.test(line)) hits.push(`${relative(root, file)}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(hits, []);
+  for (const name of ['dispatch', 'watchdog', 'batch', 'sdlc-coordinator']) assert.match(read('skills', name, 'SKILL.md'), /never merge/i, name);
+});
+
+test('the README has the sections of 1.1.0', () => {
+  const text = read('README.md');
+  for (const heading of ['## When a run stalls', '## Automatic dispatch', '## Cleanup after the merge', '## Cost and tokens', '## Base branch']) assert.ok(text.includes(`\n${heading}\n`), heading);
+  assert.match(text, /cost: no source/);
 });

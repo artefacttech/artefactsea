@@ -43,7 +43,7 @@ The prompt of the launching main session names:
 
 Read these sources:
 
-- The story: Request, Acceptance criteria, `ui`, Architecture note, Plan (each step names the test that proves it), Work log, Acceptance tests.
+- The story: Request, Acceptance criteria, `ui`, Architecture note, UI note, Plan (each step names the test that proves it), Work log, Acceptance tests.
 - The diff: which test files and source files changed.
 - The `repo-conventions` skill when the project has one: the test command and the test folders.
 - The Commands section of `AGENTS.md` in the worktree: the full test command and its timeout. When it differs from `repo-conventions`, use `AGENTS.md`.
@@ -66,7 +66,13 @@ Read these sources:
    4. A criterion with no mapping test is a `major` finding.
    5. A criterion with a Work log line `untested AC<n>: no <kind>` maps to `untested here: no <kind>`. It is no finding, and the skip marker of its test is none either: a person decides at the merge.
 5. **Try the named edge cases.** For each edge case, find a test that feeds that input or condition and asserts the result. Run it through the test command when step 2 does not show its result. An edge case without a test is `major`. A failing edge-case test is a `blocker`. You cannot write a test or a script to try an edge case in the Run phase. The coder adds the missing test.
-6. **Web UI.** When the story has `ui: true`, check each criterion about what a user sees or does in Orca's embedded browser. Load Orca's own skill with `orca skills get orca-cli --reference references/browser.md` and follow it. Capture a before-and-after screenshot report for the PR. A criterion that fails in the browser is a `blocker`. When the browser check cannot run, report the missing prerequisite as one `blocker`. Write no browser tooling of your own. When `ui` is false, skip this step.
+6. **Web UI.** When the story has `ui: true`, check each criterion about what a user sees or does, and the story's `## UI note`, in Orca's embedded browser. When `ui` is false, skip this step.
+   1. Load Orca's own skill with `orca skills get orca-cli --reference references/browser.md` and follow it. Write no browser tooling of your own.
+   2. Open the app at the address the gate spec names: `orca tab create --url <address> --json`. Keep `result.browserPageId` and pass `--page <browserPageId>` on every later command.
+   3. For each UI criterion, drive the page to the state the criterion names (`orca snapshot --page <id> --interactive`, `orca click`, `orca fill`, `orca wait --page <id> --text <text>`), check the result, then save the evidence: `orca screenshot --page <id> --json`. It prints the file path. Record that path on the criterion's map line.
+   4. Check the UI note: each state it lists (loading, empty, error, success) can be reached and shows what the note says; the components it names are the ones on the page; each accessibility check passes (`orca keypress --page <id> --key Tab` for the focus order, `orca snapshot --page <id>` for labels and roles). One check on a phone-sized page: `orca viewport --page <id> --width 390 --height 844 --mobile --json`, then reload the state.
+   5. A UI criterion that fails in the browser is a `blocker`. A departure from the UI note (another component, a missing state, a failed accessibility check) is a `major` finding that names the note's line. A UI criterion without a screenshot path is not checked: report it as a `blocker`.
+   6. When the browser check cannot run (no address, the app is down, the tab cannot open), report the missing prerequisite as one `blocker`.
 7. **Flaky tests.** When a test fails in step 2 and the failure has no link to the diff, run that test once more alone. A test that fails once and passes once is flaky. Report it as `major` instead of `blocker`.
 8. **Write the reply** in the output format below.
 
@@ -76,7 +82,8 @@ Read these sources:
 |---|---|
 | The test command does not start, or a test fails | `blocker` |
 | A focus marker in the diff | `blocker` |
-| A UI criterion fails in Orca's embedded browser, or its browser check cannot run | `blocker` |
+| A UI criterion fails in Orca's embedded browser, has no screenshot, or its browser check cannot run | `blocker` |
+| The page departs from the story's UI note | `major` |
 | A held-out test fails at the PR head | `blocker` |
 | The lint command reports an error | `major` |
 | A criterion without a test that asserts it | `major` |
@@ -96,13 +103,16 @@ Lint: `<lint command>`, <n> errors | no lint command
 Criteria-to-test map:
 - AC1 -> <test file>:<line> "<test name>", passed
 - AC2 -> none
+- AC3 -> <test file>:<line> "<test name>", passed, screenshot <absolute path>
 - E1 <edge case> -> <test file>:<line> "<test name>", passed
+UI note: <n> of <n> checks passed | no UI note
 Findings:
 - [qa] <severity> <file>:<line>, <issue>, <suggested fix>
 ```
 
 - Write one map line per criterion and per edge case, in story order. Separate several tests for one line with a semicolon.
 - A map result is `passed`, `failed`, `skipped`, `not run` or `untested here: no <kind>`.
+- On a story with `ui: true`, every UI criterion line ends with `screenshot <absolute path>`, and the `UI note:` line follows the map. Leave both out when `ui` is false.
 - Write one finding per line. Order them blocker, major, minor.
 - For a missing test, point `<file>:<line>` at the code that implements the criterion, or at line 1 of the test file where the test belongs.
 - The fix names the test file, the input and the assertion the test needs.

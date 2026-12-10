@@ -21,7 +21,7 @@ Stop and report to the caller when any check fails.
 1. The tests of the story pass (Step 2 runs them again on the tree you push).
 2. The worktree is on the story's work, not on the default branch. The gate has not run yet: the gate worker posts its round as a comment on this PR.
 3. `git status --porcelain` prints nothing. Uncommitted changes never enter a PR unseen. Report the listed files.
-4. `git log --oneline <base>..HEAD` lists at least one commit. `<base>` is the `base` field of the story (for example `origin/main`), the ref the story branch started from. Keep this commit list for Step 3.
+4. `git log --oneline <base>..HEAD` lists at least one commit. `<base>` is the `base` field of the story (a remote ref such as `origin/<branch>`), the ref the story branch started from. Keep this commit list for Step 3.
 
 ## Step 2: Verify the tests
 
@@ -145,7 +145,7 @@ The coordinator records the number and URL in `pr`, the commit in `head`, and se
 | "They obviously want it merged" | A person merges. The coder opens the PR and stops. |
 | "The push was rejected, so a force-push fixes it" | The remote moved. Stop and report. |
 | "The PR is open, so the worktree is clutter" | Review fixes happen in that worktree. Orca removes it after the merge. |
-| "The base branch is obviously main" | Take the default branch from `repo-conventions`. |
+| "The base branch is obviously the default branch" | Take it from the `base` field of the story. Several people work on their own base branches in one repository. |
 | "The description can say the edge cases work" | Write only what a test, a gate verdict or the Work log shows. |
 
 ## Provenance

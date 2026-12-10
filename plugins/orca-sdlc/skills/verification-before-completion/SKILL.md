@@ -21,7 +21,7 @@ A command you did not run in this step proves nothing about this step.
 ## The commands
 
 - Test, lint and build: the test, lint and build commands in the Commands section of the repository's `AGENTS.md`. The `repo-conventions` skill, when the project has one, lists the same commands. Skip a command only when `AGENTS.md` leaves it empty, and write `not configured` for it.
-- Changed files: `git diff --name-only <base ref>...HEAD`. The base ref is the `base` field of the story (for example `origin/main`).
+- Changed files: `git diff --name-only <base ref>...HEAD`. The base ref is the `base` field of the story (a remote ref such as `origin/<branch>`).
 - Uncommitted work: `git status --short`.
 - The last commit: `git log -1 --oneline`.
 
