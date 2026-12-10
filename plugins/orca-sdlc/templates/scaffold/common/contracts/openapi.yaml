@@ -1,0 +1,122 @@
+openapi: 3.1.0
+info:
+  title: "{{PROD}} API"
+  version: 0.1.0
+  description: >-
+    The HTTP contract of {{PROD}}. Change this file first, run make gen, then
+    implement. Resources live under /api/v1. The probes live outside it.
+servers:
+  - url: /
+paths:
+  /livez:
+    get:
+      operationId: getLivez
+      summary: Answers 200 while the process can serve requests. Checks no dependency.
+      tags: [probes]
+      responses:
+        "200":
+          description: The process is alive.
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Alias of /livez.
+      tags: [probes]
+      responses:
+        "200":
+          description: The process is alive.
+  /readyz:
+    get:
+      operationId: getReadyz
+      summary: Answers 200 when the dependencies the process needs are reachable.
+      tags: [probes]
+      responses:
+        "200":
+          description: The process is ready.
+        "503":
+          description: A dependency is not reachable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /api/v1/items:
+    post:
+      operationId: registerItem
+      summary: Registers an item.
+      tags: [items]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterItemRequest"
+      responses:
+        "201":
+          description: The item is registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "422":
+          description: The request is not valid.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+components:
+  schemas:
+    RegisterItemRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+    Item:
+      type: object
+      required: [item_id, name, created_at]
+      properties:
+        item_id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    Problem:
+      description: An error response in the shape of RFC 9457.
+      type: object
+      required: [type, title, status, correlation_id]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        correlation_id:
+          description: The trace ID, 32 lowercase hex characters.
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+        errors:
+          description: One item per validation error.
+          type: array
+          items:
+            $ref: "#/components/schemas/ProblemError"
+    ProblemError:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          description: What is wrong, for a person.
+          type: string
+        pointer:
+          description: A JSON Pointer into the request body, such as "#/items/0/amount".
+          type: string
+        parameter:
+          description: The query, path or header parameter that is wrong.
+          type: string

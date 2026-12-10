@@ -1,0 +1,13 @@
+{
+  "standard": {
+    "mode": "gate",
+    "branch_exempt": ["agent/*", "promote/*", "dependabot/*", "renovate/*"],
+    "commands": {
+      "boundaries": "make lint",
+      "gen": "make gen",
+      "secrets": "make secrets",
+      "deps": "make deps-check"
+    },
+    "baseline": ".orca-sdlc/standard-baseline.json"
+  }
+}
