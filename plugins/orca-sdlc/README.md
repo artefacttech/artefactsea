@@ -204,6 +204,7 @@ orca worktree list --json | node story-cleanup.mjs <story.md> --worktrees - [--j
 - A `qa-` or `gate-` worktree whose only untracked files are byte-equal copies of the held-out tests saved in `.agent-out/<KEY>/` gets `--force`.
 - Exit 1: the story is not `done`. The retro worktree stays until its branch is pushed.
 - After a squash merge with the remote branch deleted and pruned, the coder's commits are on no remote ref, and its worktree is listed as kept. Remove it by hand with the same command.
+- A gate worktree of a round before a rebase holds the commits the rebase replaced. No remote ref has them, so it is listed as kept.
 
 ## Cost and tokens
 
@@ -263,7 +264,7 @@ node story-check.mjs --action memcheck --memory-dir docs/agent-memory
 |---|---|
 | any | `key`, `line`, `status`, `loop_count` (0 to 3) or `branch` (`agent/<key>-<slug>`) is invalid |
 | `--to <status>` | the move is outside the table in `story-format` |
-| `--action gate-round` | `base` is empty, `loop_count` is 3, `pr` or `head` is empty, the story has fewer than 2 criteria (a bug story: fewer than 1) or more than 5, or a feature story has no plan |
+| `--action gate-round` | `base` is empty, `loop_count` is 3, `pr` or `head` is empty, the story has fewer than 2 criteria (a bug story: fewer than 1) or more than 30, or a feature story has no plan |
 | `--reset-loops` | the move differs from `needs-human` to `running` or `qc-gate`. It opens a new round at `loop_count` 3, and the coordinator uses it only after the user's own answer |
 | `--action merge-gate`, `--to pr-open` | the last round lacks reviewer PASS, security PASS, qa PASS, po ACCEPT or ci PASS or NONE, has a blocker or major finding, or its `Head:` line differs from the story's `head` or from `--head` |
 | `--action start` | `base` is empty, origin has the branch `agent/<KEY>-<slug>` with commits from another story run, the status differs from `ready`, a `depends_on` story is unmerged, a running story shares a file, another exclusive story runs, or N stories run |

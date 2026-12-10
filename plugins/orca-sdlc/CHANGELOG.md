@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0 (2026-12-10)
+
+- Automatic dispatch: skill `dispatch` creates one Orca automation (`orca automations create` with a precheck) that lists the stories marked ready on the code host and hands them to `batch`. A story with a story file in any status but `ready` is never started again. The batch order confirmation is skipped only for labelled stories that pass the Definition of Ready. The merge gate stays with the person.
+- Wake signal for stalled runs: `story-next.mjs --stalls <stories-dir> --workers <file|->` reads the output of `orca orchestration worker-list --json` and prints one `orca orchestration send --to run:<id>` command per stalled story (a worker `exited` or `lost`, a report nobody handled, no step event for `--idle-minutes`), a line for the person when a story coordinator is gone, and a merge check for a story that waits for its merge. Skill `watchdog` runs it from an Orca automation; `--precheck` makes a quiet tick start no chat.
+- `story-next.mjs <story.md> --workers <file|->` reads worker state and liveness from the same list, beside `--alive`.
+- Worktree cleanup: new step `cleanup` after `record`, once the story is `done`. `templates/story-cleanup.mjs` prints one `orca worktree rm --worktree "path:<path>" --json` command per worktree of that story and keeps every worktree with uncommitted files or unpushed commits.
+- Cost and tokens: `templates/story-cost.mjs` prints wall time per step, gate rounds, the track log row and tokens per worker from Claude Code's session transcripts, per story and per batch. The `record` step writes it to `.agent-out/<KEY>/cost.md`. No source gives a cost in money, and the script prints none.
+- UI design step: a feature story with `ui: true` gets a `## UI note` (layout, components, states, tokens, accessibility checks) from the design worker with `ui-ux-pro-max`, following the project's design file and screens. `story-next.mjs` counts the design step as complete only with the note. The QA run phase checks the UI criteria and the note in Orca's embedded browser and records a screenshot path per criterion.
+- Base branch: the coordinator and `batch` set `base` from the branch the user names, else the upstream of the main checkout's branch, else the doctor's integration branch, and show it. Every worktree start carries `--base-branch <base>`. The template leaves `base` empty, and `story-check.mjs` refuses a start and a gate round without it.
+- `story-check.mjs --action start` refuses a story whose branch `agent/<KEY>-<slug>` exists on origin with commits from another story run.
+- README sections "When a run stalls", "Automatic dispatch", "Cleanup after the merge", "Cost and tokens" and "Base branch".
+- Upgrade: a story file written before 1.1.0 keeps its `base`. A feature story with `ui: true` that has no code step yet needs its `## UI note` section before `code` is offered. A story that was `done` before 1.1.0 gets no cleanup step.
+
 ## 1.0.1 (2026-12-10)
 
 - A gate round accepts a story with up to 30 acceptance criteria (before: 5). A split story still gets 2 to 5; a ticket run whole keeps its own criteria.
