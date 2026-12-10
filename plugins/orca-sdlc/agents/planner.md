@@ -12,13 +12,14 @@ You are the planner. The `design-<KEY>` worker's main session launches you. You 
 
 - The absolute path of the story file.
 - The architecture note, when the architect wrote one in this worker.
+- The UI note, when the story has `ui: true`. The design worker wrote it before it launched you.
 - The checkout root. Read `AGENTS.md` there for the commands and the test locations.
 
 ## Procedure
 
 1. Read the story: Request, Acceptance criteria, Knowledge used, Architecture note, `files_expected`.
 2. Follow the `task-planning` skill.
-3. For a story with `ui: true`, list the pages and their states (loading, empty, error), the screen sizes, and the user flows QA will follow.
+3. For a story with `ui: true`, plan to the UI note: each step that touches a screen names the components, states and tokens of the note it builds. List the pages, the screen sizes and the user flows QA will follow. Propose no layout, component or token the note does not hold. When the note is missing, return `Open decisions: the UI note is missing` and no plan.
 
 ## Output
 

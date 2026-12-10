@@ -2,6 +2,7 @@
 // Sequence script for an orca-sdlc story. It reads one story file plus the facts passed in flags and
 // prints the steps of the coordinator's procedure that may run now, as a dependency graph.
 // It decides only: it calls no network and no Orca command, and it writes no file.
+// --stalls is the watchdog view: every story of a folder whose step stalled, with the message for its coordinator.
 // The rules of the story file stay in story-check.mjs, which this script runs as a child process.
 //
 // Exit 0: the view was printed. Exit 1: the story file breaks a story-check rule. Exit 2: usage or parse error.
@@ -13,10 +14,14 @@ import { fileURLToPath } from 'node:url';
 
 const CHECK = join(dirname(fileURLToPath(import.meta.url)), 'story-check.mjs');
 
-const USAGE = `usage: node story-next.mjs <story.md> [--json] [--pr-state open|merged|closed] [--pr-head <sha>] [--base-moved true|false] [--alive <name,name>]
-       node story-next.mjs --batch <stories-dir> [--among <KEY,KEY>] [--limit <N>] [--alive <name,name>] [--json]`;
+const USAGE = `usage: node story-next.mjs <story.md> [--json] [--pr-state open|merged|closed] [--pr-head <sha>] [--base-moved true|false] [--alive <name,name> | --workers <file|->]
+       node story-next.mjs --batch <stories-dir> [--among <KEY,KEY>] [--limit <N>] [--alive <name,name>] [--json]
+       node story-next.mjs --stalls <stories-dir> --workers <file|-> [--among <KEY,KEY>] [--idle-minutes <N>] [--now <UTC time>] [--precheck] [--json]
+       --workers takes the output of \`orca orchestration worker-list --json\`, as a file or on stdin (-).`;
 
-const VALUE_FLAGS = ['--pr-state', '--pr-head', '--base-moved', '--alive', '--batch', '--among', '--limit'];
+const VALUE_FLAGS = ['--pr-state', '--pr-head', '--base-moved', '--alive', '--batch', '--among', '--limit', '--stalls', '--workers', '--idle-minutes', '--now'];
+const GONE = ['exited', 'lost'];
+const SETTLED = ['succeeded', 'failed'];
 const PR_STATES = ['open', 'merged', 'closed'];
 const RUNNING = ['running', 'qc-gate'];
 const MAX_ROUNDS = 3;
@@ -26,11 +31,12 @@ const REPORT = (key, worker) => `Write your full report to \`<worktree>/.agent-o
 class UsageError extends Error {}
 
 function parseArgs(argv) {
-  const opts = { limit: 3 };
+  const opts = { limit: 3, idleMinutes: 15 };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
+    else if (a === '--precheck') opts.precheck = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else if (VALUE_FLAGS.includes(a)) {
       const v = argv[++i];
@@ -46,7 +52,14 @@ function parseArgs(argv) {
   if (!/^[1-9]\d*$/.test(String(opts.limit))) throw new UsageError(`--limit ${opts.limit}: a whole number from 1`);
   opts.limit = Number(opts.limit);
   for (const k of ['alive', 'among']) if (typeof opts[k] === 'string') opts[k] = opts[k].split(',').map((s) => s.trim()).filter(Boolean);
-  if (opts.batch ? positional.length !== 0 : positional.length !== 1) throw new UsageError(opts.batch ? '--batch takes no story file' : 'give one story file');
+  if (!/^[1-9]\d*$/.test(String(opts.idleMinutes))) throw new UsageError(`--idle-minutes ${opts.idleMinutes}: a whole number from 1`);
+  opts.idleMinutes = Number(opts.idleMinutes);
+  if (opts.now !== undefined && Number.isNaN(Date.parse(opts.now))) throw new UsageError(`--now ${opts.now}: a UTC time such as 2026-12-10T08:00:00Z`);
+  if (opts.batch && opts.stalls) throw new UsageError('give --batch or --stalls');
+  if (opts.stalls && !opts.workers) throw new UsageError('--stalls needs --workers');
+  if (opts.alive && opts.workers) throw new UsageError('give --alive or --workers');
+  const folder = opts.batch || opts.stalls;
+  if (folder ? positional.length !== 0 : positional.length !== 1) throw new UsageError(folder ? `${opts.batch ? '--batch' : '--stalls'} takes no story file` : 'give one story file');
   opts.story = positional[0];
   return opts;
 }
@@ -131,6 +144,28 @@ function parseDispatches(raw) {
   return map;
 }
 
+// Reads the output of \`orca orchestration worker-list --json\`: one row per Dispatch, newest first.
+// A row names its worktree in "workspace" (<repo id>::<path>); the last path segment is the worker name.
+function readWorkers(source) {
+  let j;
+  try {
+    j = JSON.parse(readFileSync(source === '-' ? 0 : source, 'utf8'));
+  } catch (e) {
+    throw new UsageError(`--workers ${source}: ${e.message}`);
+  }
+  const rows = j?.result?.workers ?? j?.workers ?? (Array.isArray(j) ? j : null);
+  if (!Array.isArray(rows)) throw new UsageError(`--workers ${source}: no workers list, expected the output of \`orca orchestration worker-list --json\``);
+  return rows.map((r) => ({ dispatch: r.dispatchId ?? '', name: String(r.workspace ?? '').split('::').pop().split('/').filter(Boolean).pop() ?? '', state: r.state ?? '', liveness: r.liveness ?? '' }));
+}
+
+// What the worker list proves about one worker: its newest row, or null when the list has none.
+// Orca's rule holds: only \`exited\` and \`lost\` prove a worker gone. \`unverifiable\` and a missing row prove nothing.
+function probe(rows, match) {
+  const row = rows.find(match);
+  if (!row) return null;
+  return { ...row, gone: GONE.includes(row.liveness), settled: SETTLED.includes(row.state) };
+}
+
 // Runs story-check.mjs, the judge of the story file's rules.
 function check(path, args) {
   const r = spawnSync(process.execPath, [CHECK, path, ...args, '--json'], { encoding: 'utf8' });
@@ -158,9 +193,9 @@ function describe(kind, n, c) {
       const cmd = start('design.md', `design-${key}`, '--agent claude --setup skip');
       return {
         id: 'design', workers: [`design-${key}`],
-        action: `Write the spec ${dir}/design.md (reference: design) and start worker design-${key}: \`${cmd}\`. The worker launches ${c.architecture ? 'the `orca-sdlc:architect` agent, then ' : ''}the \`orca-sdlc:planner\` agent${c.architecture ? ' with the note' : ''}. When qa-write is listed too, start both from one shell command. Record the dispatch id in \`dispatches\`.`,
+        action: `Write the spec ${dir}/design.md (reference: design) and start worker design-${key}: \`${cmd}\`. ${c.ui ? 'The story has `ui: true`: add the [UI] lines of the reference, so the worker writes the UI note with `orca-sdlc:ui-ux-pro-max` before any agent runs. ' : ''}The worker launches ${c.architecture ? 'the `orca-sdlc:architect` agent, then ' : ''}the \`orca-sdlc:planner\` agent${c.architecture || c.ui ? ` with the ${[c.ui && 'UI note', c.architecture && 'note'].filter(Boolean).join(' and the ')}` : ''}. When qa-write is listed too, start both from one shell command. Record the dispatch id in \`dispatches\`.`,
         log: started('design'),
-        onReport: `Copy ${c.architecture ? 'the Architecture note and ' : ''}the Plan from the report file into the story. Append \`${completed('design', '<report path>')}\`. ${again}`,
+        onReport: `Copy ${c.ui ? 'the UI note under "UI note", ' : ''}${c.architecture ? 'the Architecture note and ' : ''}the Plan from the report file into the story. Append \`${completed('design', '<report path>')}\`. ${again}`,
         recovery: `Restart the worker for design with the same spec: \`${cmd}\`. Record the new dispatch id and append \`${started('design')}\`.`,
       };
     }
@@ -262,8 +297,14 @@ function describe(kind, n, c) {
     case 'record':
       return {
         id: 'record', workers: [],
-        action: `Append one line to .agent-out/track-log.csv (header \`key,date,line,src_lines,test_lines,fix_rounds,blocking,minutes\`). Write the summary to ${dir}/jira.md and post it with \`orca jira comment add ${key} --body-file ${dir}/jira.md\` when the story came from Jira (reference: record). Release the retro dispatch. Then \`story-check --to done\` and set status \`done\`.`,
+        action: `Append one line to .agent-out/track-log.csv (header \`key,date,line,src_lines,test_lines,fix_rounds,blocking,minutes\`). Write the summary to ${dir}/jira.md and post it with \`orca jira comment add ${key} --body-file ${dir}/jira.md\` when the story came from Jira (reference: record). Release the retro dispatch. Write the output of \`node "\${CLAUDE_PLUGIN_ROOT}/templates/story-cost.mjs" ${dir}/story.md --track-log .agent-out/track-log.csv --transcripts "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"\` to ${dir}/cost.md and add it to the summary. Then \`story-check --to done\` and set status \`done\`. ${again}`,
         log: completed('record'),
+      };
+    case 'cleanup':
+      return {
+        id: 'cleanup', workers: [],
+        action: `Read \`gh pr view ${pr || '<number>'} --json state,mergedAt\` and go on only when the state is MERGED. Run \`orca worktree list --json | node "\${CLAUDE_PLUGIN_ROOT}/templates/story-cleanup.mjs" ${dir}/story.md --worktrees -\` (reference: cleanup). Run each command it prints under "remove", unchanged. Show the user each line under "kept" and leave those worktrees. Remove no other worktree and add no flag.`,
+        log: completed('cleanup'),
       };
     default:
       throw new Error(`unknown step ${kind}`);
@@ -305,8 +346,11 @@ function evaluate(path, facts) {
   const busy = (kind, n) => {
     const d = describe(kind, n, c);
     const worker = d.workers[0] ?? null;
+    const seen = facts.workers && worker ? probe(facts.workers, (r) => r.name === worker || (worker === `agent-${key}` && r.name.startsWith(`agent-${key}-fix-`))) : null;
     const alive = !facts.alive || !worker || (worker === `agent-${key}` ? coderAlive(facts.alive) : facts.alive.includes(worker));
-    if (!alive) out.stalled.push({ id: d.id, worker, recovery: `Worker ${worker} is not alive. ${d.recovery}` });
+    if (seen?.settled) out.stalled.push({ id: d.id, worker, kind: 'report-unhandled', recovery: `Worker ${worker} reported (${seen.state}) and ${d.id} has no completed line. Read its report with \`orca orchestration inbox --terminal run:${f.run || '<run>'} --limit 50\`, then: ${d.onReport ?? 'handle the report.'}` });
+    else if (seen?.gone) out.stalled.push({ id: d.id, worker, kind: 'worker-gone', recovery: `Worker ${worker} is ${seen.liveness}. ${d.recovery}` });
+    else if (!alive) out.stalled.push({ id: d.id, worker, kind: 'worker-gone', recovery: `Worker ${worker} is not alive. ${d.recovery}` });
     else out.running.push({ id: d.id, worker, since: last(d.id)?.time ?? null, on_report: d.onReport ?? '' });
     if (alive && d.user) out.user.push(d.user);
   };
@@ -318,7 +362,12 @@ function evaluate(path, facts) {
     return 'open';
   };
 
-  if (f.status === 'done') { out.done = true; return out; }
+  if (f.status === 'done') {
+    // Cleanup follows the record step. A done story without a record line is from before the step and stays done.
+    if (last('record')?.kind === 'completed' && last('cleanup')?.kind !== 'completed') offer('cleanup', null, 'the story is done and its worktrees are still on disk');
+    else out.done = true;
+    return out;
+  }
 
   if (facts.prState === 'merged' || f.status === 'merged') {
     const retro = state('retro', { worker: `retro-${key}` });
@@ -353,10 +402,15 @@ function evaluate(path, facts) {
       const gate = last('plan-gate');
       const revise = gate?.kind === 'completed' && /^revise\b/.test(gate.rest);
       const plan = s.Plan ?? '';
-      const design = state('design', { worker: `design-${key}`, evidence: !revise && !unwritten(plan), after: revise ? gate.idx : -1 });
-      if (design === 'open') offer('design', null, revise ? 'the user answered revise at the plan gate: add the notes to the spec' : 'feature line, the run exists and the Plan is empty');
+      // A ui story needs its UI note before the plan counts: the design step is complete with both.
+      const noted = !c.ui || !unwritten(s['UI note']);
+      const design = state('design', { worker: `design-${key}`, evidence: !revise && !unwritten(plan) && noted, after: revise ? gate.idx : -1 });
+      const designed = design === 'done' && noted && !unwritten(plan);
+      if (design === 'open') offer('design', null, revise ? 'the user answered revise at the plan gate: add the notes to the spec' : !unwritten(plan) && !noted ? 'the story has ui: true and its "UI note" section is empty: the design step writes the UI note before the plan' : 'feature line, the run exists and the Plan is empty');
       else if (design === 'running') busy('design');
+      else if (!noted) wait('design', ['the story has ui: true and its "UI note" section is empty: copy the UI note from the design report into the story']);
       if (design !== 'done') missing.push('design is not completed');
+      else if (!noted) missing.push('the UI note is not written');
 
       const criteria = (s['Acceptance criteria'] ?? '').split('\n').filter((l) => /^- \[[ xX]\] AC\d+:\s*\S/.test(l)).length;
       const qa = state('qa-write', { worker: `qa-${key}-write`, evidence: !unwritten(s['Acceptance tests']) });
@@ -365,7 +419,7 @@ function evaluate(path, facts) {
       else if (qa === 'running') busy('qa-write');
       if (qa !== 'done') missing.push('qa-write is not completed');
 
-      if (design === 'done' && !/Open decisions:\s*none\.?\s*$/i.test(plan)) {
+      if (designed && !/Open decisions:\s*none\.?\s*$/i.test(plan)) {
         const answer = state('plan-gate', { after: last('design')?.idx ?? -1 });
         if (answer === 'open') offer('plan-gate', null, 'the Plan ends with open decisions');
         else if (answer === 'running') busy('plan-gate');
@@ -532,9 +586,77 @@ function printBatch(v) {
   console.log(lines.join('\n'));
 }
 
+// The watchdog view. For every story of the folder that is under way: a step whose worker is proven gone or whose
+// report nobody handled, a story with no step event for --idle-minutes, a coordinator that is gone, a merge to look up.
+// It sends nothing: each entry carries the Orca command for the watchdog chat to run.
+function stallView(opts) {
+  const dir = opts.stalls;
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new UsageError(`--stalls ${dir} is no folder`);
+  const rows = readWorkers(opts.workers);
+  const now = opts.now ? Date.parse(opts.now) : Date.now();
+  const found = readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && existsSync(join(dir, e.name, 'story.md'))).map((e) => e.name).sort();
+  const out = { idle_minutes: opts.idleMinutes, send: [], person: [], check: [], stories: 0 };
+  const send = (run, subject, body) => `orca orchestration send --to run:${run} --subject "${subject}" --body "${body}"`;
+  for (const key of opts.among ?? found) {
+    const path = join(dir, key, 'story.md');
+    const story = existsSync(path) ? readStory(path) : null;
+    if (!story || ['ready', 'needs-human'].includes(story.fields.status)) continue;
+    const view = evaluate(path, { workers: rows });
+    if (view.invalid || view.done) continue;
+    out.stories += 1;
+    const f = story.fields;
+    // The message body goes through a shell in double quotes: it carries no quote, backtick or dollar sign.
+    const again = `story-next for ${path}`;
+    const chat = `Open a chat in the main checkout, run \`orca orchestration run-use --id ${f.run || '<run>'}\` and follow \`orca-sdlc:sdlc-coordinator\` for ${key} from step 2: the story file holds the state.`;
+    const coordinator = parseDispatches(f.dispatches)[`story-${key}`];
+    const seen = coordinator ? probe(rows, (r) => r.dispatch === coordinator) : null;
+    if (seen?.gone && RUNNING.includes(f.status)) {
+      out.person.push({ key, kind: 'coordinator-gone', text: `The coordinator of ${key} (story-${key}, dispatch ${coordinator}) is ${seen.liveness} and the story is ${f.status}. ${chat}` });
+      continue;
+    }
+    if (!f.run) {
+      if (view.stalled.length) out.person.push({ key, kind: 'no-run', text: `${key} has a stalled step (${view.stalled.map((s) => s.id).join(', ')}) and no run id to send to. ${chat}` });
+      continue;
+    }
+    for (const s of view.stalled) {
+      out.send.push({ key, step: s.id, kind: s.kind, worker: s.worker, command: send(f.run, `Stalled ${key} ${s.id}`, `Step ${s.id} of ${key} is stalled (${s.kind}): worker ${s.worker}. Pipe the output of orca orchestration worker-list --json into ${again} with --workers - and your other fact flags, then do the recovery it prints under stalled.`) });
+    }
+    const merge = view.running.find((r) => r.id === 'wait-merge');
+    if (merge && f.pr) {
+      out.check.push({ key, pr: f.pr, read: `gh pr view ${f.pr} --json state,mergedAt`, command: send(f.run, `Merged ${key}`, `PR ${f.pr} of ${key} is merged on the host. Run ${again} with --pr-state merged and do what it prints.`) });
+      continue;
+    }
+    if (view.stalled.length || view.running.length || view.user.length) continue;
+    const times = parseSteps(story.sections.Steps).map((e) => Date.parse(e.time)).filter((t) => !Number.isNaN(t));
+    const lastEvent = times.length ? Math.max(...times) : Date.parse(f.created ?? '');
+    if (Number.isNaN(lastEvent)) continue;
+    const minutes = Math.floor((now - lastEvent) / 60000);
+    if (minutes < opts.idleMinutes) continue;
+    const open = [...view.run.map((r) => r.id), ...view.waits.map((w) => w.id)].join(', ');
+    out.send.push({ key, step: open, kind: 'idle', minutes, command: send(f.run, `Idle ${key}`, `${key} is ${f.status}, no worker runs and its last step event is ${minutes} minutes old. Open: ${open}. Run ${again} with your fact flags and do what it prints.`) });
+  }
+  return out;
+}
+
+function printStalls(v) {
+  const lines = [`stalls: ${v.stories} stories under way, ${v.send.length} to send, ${v.person.length} for the person, ${v.check.length} merge checks`];
+  if (v.send.length) lines.push('send:', ...v.send.map((s) => `- ${s.key} ${s.step} (${s.kind}): ${s.command}`));
+  if (v.person.length) lines.push('tell the person:', ...v.person.map((s) => `- ${s.key} (${s.kind}): ${s.text}`));
+  if (v.check.length) lines.push('check:', ...v.check.map((s) => `- ${s.key}: read \`${s.read}\`. When the state is MERGED: ${s.command}`));
+  if (!v.send.length && !v.person.length && !v.check.length) lines.push('nothing stalled');
+  console.log(lines.join('\n'));
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) { console.log(USAGE); return; }
+  if (opts.stalls) {
+    const view = stallView(opts);
+    if (opts.json) console.log(JSON.stringify(view));
+    else printStalls(view);
+    if (opts.precheck && !view.send.length && !view.person.length && !view.check.length) process.exit(4);
+    return;
+  }
   if (opts.batch) {
     const view = batchView(opts);
     if (opts.json) console.log(JSON.stringify(view));
@@ -542,7 +664,7 @@ function main() {
     return;
   }
   if (!existsSync(opts.story) || !statSync(opts.story).isFile()) throw new UsageError(`${opts.story} is no file`);
-  const view = evaluate(opts.story, { prState: opts.prState, prHead: opts.prHead, baseMoved: opts.baseMoved, alive: opts.alive });
+  const view = evaluate(opts.story, { prState: opts.prState, prHead: opts.prHead, baseMoved: opts.baseMoved, alive: opts.alive, workers: opts.workers ? readWorkers(opts.workers) : undefined });
   if (view.invalid) {
     if (opts.json) console.log(JSON.stringify({ allowed: false, reasons: view.invalid }));
     else for (const r of view.invalid) console.log(`refused: ${r}`);

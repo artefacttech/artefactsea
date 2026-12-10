@@ -32,6 +32,9 @@ created:
 ## Architecture note
 <architect, feature line only when architecture is true>
 
+## UI note
+<design worker, feature line only when ui is true: layout, components, states, tokens and accessibility checks, from the project's design file and screens>
+
 ## Plan
 <planner: ordered steps, each with files and the test that proves it>
 
