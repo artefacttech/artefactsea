@@ -1,6 +1,6 @@
 ---
 name: criteria-testing
-description: QA method for one Orca story in two phases. Write phase, on the base commit and from the acceptance criteria only, writes held-out acceptance tests in qa/<KEY>/. Run phase, at the PR head, runs the full test suite and the held-out tests, maps every acceptance criterion and every edge case the story names to a passing test, checks ui criteria in Orca's embedded browser, and returns a PASS or FAIL verdict with a criteria-to-test map in the story format. Use as the orca-sdlc qa agent in the qa-<KEY>-write worker and in every gate round.
+description: QA method for one Orca story in two phases. Write phase, on the base commit and from the acceptance criteria only, writes held-out acceptance tests in qa/<KEY>/. Run phase, at the PR head, runs the full test suite and the held-out tests, maps every acceptance criterion and every edge case the story names to a passing test, checks ui criteria in Orca's embedded browser in a browser pass once the round's other checks pass, and returns a PASS or FAIL verdict with a criteria-to-test map in the story format. Use as the orca-sdlc qa agent in the qa-<KEY>-write worker and in every gate round.
 user-invocable: false
 ---
 
@@ -39,7 +39,8 @@ The prompt of the launching main session names:
 - the story key and the gate round `N`;
 - the story file, as an absolute path (`.agent-out/<KEY>/story.md`);
 - the diff file, as an absolute path (`.agent-out/<KEY>/round<N>.diff`);
-- the path of the held-out tests, when the story has them (`.agent-out/<KEY>/acceptance.test.<ext>`, the copy the coordinator made from the Write phase).
+- the path of the held-out tests, when the story has them (`.agent-out/<KEY>/acceptance.test.<ext>`, the copy the coordinator made from the Write phase);
+- on a story with `ui: true`, the words `browser pass` when this launch is the browser pass of the round, with the qa block of your first launch.
 
 Read these sources:
 
@@ -66,12 +67,14 @@ Read these sources:
    4. A criterion with no mapping test is a `major` finding.
    5. A criterion with a Work log line `untested AC<n>: no <kind>` maps to `untested here: no <kind>`. It is no finding, and the skip marker of its test is none either: a person decides at the merge.
 5. **Try the named edge cases.** For each edge case, find a test that feeds that input or condition and asserts the result. Run it through the test command when step 2 does not show its result. An edge case without a test is `major`. A failing edge-case test is a `blocker`. You cannot write a test or a script to try an edge case in the Run phase. The coder adds the missing test.
-6. **Web UI.** When the story has `ui: true`, check each criterion about what a user sees or does, and the story's `## UI note`, in Orca's embedded browser. When `ui` is false, skip this step.
+6. **Web UI (browser pass).** When `ui` is false, skip this step. On a story with `ui: true` this step runs once per round, in a second launch that the gate worker makes only after reviewer, security and your first launch all returned PASS on this head. A round that fails on code or tests therefore spends no time in the browser.
+   - First launch (the prompt has no `browser pass`): skip this step. End each UI criterion line with `browser pending` and write the line `UI note: browser pending`. Steps 1 to 5 and 7 decide the verdict.
+   - Browser pass (the prompt says `browser pass` and carries your first block): run no test command again. Keep the map lines of the first block, check each criterion about what a user sees or does, and the story's `## UI note`, in Orca's embedded browser with the sub-steps below, and return the whole block again with the screenshot paths and the findings of this step.
    1. Load Orca's own skill with `orca skills get orca-cli --reference references/browser.md` and follow it. Write no browser tooling of your own.
    2. Open the app at the address the gate spec names: `orca tab create --url <address> --json`. Keep `result.browserPageId` and pass `--page <browserPageId>` on every later command.
    3. For each UI criterion, drive the page to the state the criterion names (`orca snapshot --page <id> --interactive`, `orca click`, `orca fill`, `orca wait --page <id> --text <text>`), check the result, then save the evidence: `orca screenshot --page <id> --json`. It prints the file path. Record that path on the criterion's map line.
    4. Check the UI note: each state it lists (loading, empty, error, success) can be reached and shows what the note says; the components it names are the ones on the page; each accessibility check passes (`orca keypress --page <id> --key Tab` for the focus order, `orca snapshot --page <id>` for labels and roles). One check on a phone-sized page: `orca viewport --page <id> --width 390 --height 844 --mobile --json`, then reload the state.
-   5. A UI criterion that fails in the browser is a `blocker`. A departure from the UI note (another component, a missing state, a failed accessibility check) is a `major` finding that names the note's line. A UI criterion without a screenshot path is not checked: report it as a `blocker`.
+   5. A UI criterion that fails in the browser is a `blocker`. A departure from the UI note (another component, a missing state, a failed accessibility check) is a `major` finding that names the note's line. In the browser pass, a UI criterion without a screenshot path is not checked: report it as a `blocker`.
    6. When the browser check cannot run (no address, the app is down, the tab cannot open), report the missing prerequisite as one `blocker`.
 7. **Flaky tests.** When a test fails in step 2 and the failure has no link to the diff, run that test once more alone. A test that fails once and passes once is flaky. Report it as `major` instead of `blocker`.
 8. **Write the reply** in the output format below.
@@ -112,7 +115,7 @@ Findings:
 
 - Write one map line per criterion and per edge case, in story order. Separate several tests for one line with a semicolon.
 - A map result is `passed`, `failed`, `skipped`, `not run` or `untested here: no <kind>`.
-- On a story with `ui: true`, every UI criterion line ends with `screenshot <absolute path>`, and the `UI note:` line follows the map. Leave both out when `ui` is false.
+- On a story with `ui: true`, every UI criterion line ends with `screenshot <absolute path>` in the block of the browser pass and with `browser pending` in the block of the first launch, and the `UI note:` line follows the map. Leave both out when `ui` is false.
 - Write one finding per line. Order them blocker, major, minor.
 - For a missing test, point `<file>:<line>` at the code that implements the criterion, or at line 1 of the test file where the test belongs.
 - The fix names the test file, the input and the assertion the test needs.

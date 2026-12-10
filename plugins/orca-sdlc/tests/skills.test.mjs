@@ -212,6 +212,15 @@ test('the UI note is in the template, story-format, the coordinator, the planner
   assert.match(read('agents', 'qa.md'), /screenshot <absolute path>/);
 });
 
+test('the browser pass runs only after reviewer, security and qa pass in the round', () => {
+  const qa = read('skills', 'criteria-testing', 'SKILL.md');
+  for (const part of ['Web UI (browser pass)', 'only after reviewer, security and your first launch all returned PASS', '`browser pending`', 'run no test command again']) assert.ok(qa.includes(part), `criteria-testing names ${part}`);
+  const coordinator = read('skills', 'sdlc-coordinator', 'SKILL.md');
+  for (const part of ['Launch qa first without the browser pass', 'Only when reviewer, security and qa all return PASS', 'launch no browser pass']) assert.ok(coordinator.includes(part), `the coordinator names ${part}`);
+  assert.match(read('agents', 'qa.md'), /browser pending/);
+  assert.match(read('skills', 'story-format', 'SKILL.md'), /a passed round never does/);
+});
+
 test('the cleanup, cost and stall scripts exist and the skills call them with their real flags', () => {
   for (const name of ['story-cleanup.mjs', 'story-cost.mjs']) assert.ok(existsSync(join(root, 'templates', name)), name);
   const coordinator = read('skills', 'sdlc-coordinator', 'SKILL.md');
