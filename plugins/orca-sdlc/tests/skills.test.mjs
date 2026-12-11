@@ -321,3 +321,14 @@ test('specify asks about discover only for a new product or a redesign; an exist
   assert.match(specify, /A project whose UI exists, in code or on a Claude Design canvas the user names, gets no question/);
   assert.match(readFileSync(join(root, 'agents', 'spec-ux.md'), 'utf8'), /first record that UI as `DESIGN\.md` from the shipped screens/);
 });
+
+test('screens are desktop by default; discover and spec-ux draw a phone screen only when asked', () => {
+  const skill = readFileSync(join(root, 'skills', 'discover', 'SKILL.md'), 'utf8');
+  assert.ok(skill.includes('Phone screens are optional: draw them only when the user asks for a phone or mobile view'));
+  assert.ok(skill.includes('recommended: no, desktop only'));
+  assert.doesNotMatch(skill, /main screen on desktop and on a phone/);
+  assert.ok(readFileSync(join(root, 'agents', 'discover-directions.md'), 'utf8').includes('only when the brief or the answers ask for phone screens'));
+  const ux = readFileSync(join(root, 'agents', 'spec-ux.md'), 'utf8');
+  assert.ok(ux.includes('Draw phone screens (`390,844`) only when the product spec or the user asks for them'));
+  assert.doesNotMatch(ux, /or `390,844` for a phone\)/);
+});

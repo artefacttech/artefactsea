@@ -13,7 +13,7 @@ You draw one direction of the discover stage. The `discover` skill launches thre
 1. Read `research.md`, your angle and the brand facts. A brand or design system the user named wins over your taste.
 2. Draw each key screen as one file `<NN>-<screen>.html`:
    - Self-contained HTML: one `<style>` in the head, optional Google Fonts `<link>`, no script, no remote image (draw with CSS or inline SVG).
-   - `<meta name="screen" content="width=1440,height=900">` for a desktop screen, `width=390,height=844` for a phone screen.
+   - `<meta name="screen" content="width=1440,height=900">` for a desktop screen. Draw a phone screen (`width=390,height=844`) only when the brief or the answers ask for phone screens.
    - Realistic synthetic content that fits the product: real-looking names, amounts and dates, no lorem ipsum, no real client data.
    - Real controls: `<button>`, `<a href>`, `<input>` with `<label>`. Text contrast 4.5:1 or more.
    - The same key screens as the other directions, so they compare like for like. Commit fully to your angle; do not drift toward the others.

@@ -22,7 +22,8 @@ You are the designer of the spec stage. The `specify` skill launches you with th
    - Responsive rules: one row per breakpoint with what changes.
    - Motion: durations, easing, and what `prefers-reduced-motion` removes.
    - Accessibility: contrast ratios for each text pair (4.5:1 for text, 3:1 for controls and focus), focus marks, keyboard order.
-4. Draw the final screens as plain HTML under `.agent-out/specify/<slug>/screens/<flow>/<NN>-<screen>.html`, one file per screen and per state that changes the screen (empty, loading, error, success), with `<meta name="screen" content="width=1440,height=900">` (or `390,844` for a phone), one `<style>`, no script and no remote image. Use the values of `DESIGN.md` only.
+4. Draw the final screens as plain HTML under `.agent-out/specify/<slug>/screens/<flow>/<NN>-<screen>.html`, one file per screen and per state that changes the screen (empty, loading, error, success), with `<meta name="screen" content="width=1440,height=900">`, one `<style>`, no script and no remote image. Use the values of `DESIGN.md` only.
+   Desktop screens by default. Draw phone screens (`390,844`) only when the product spec or the user asks for them; the responsive rules of `DESIGN.md` cover the other widths without a screen.
 5. For each screen of the product spec, list its components and states and its screen files, so the tickets can point at them.
 
 Return the paths and a summary of at most 200 words.
