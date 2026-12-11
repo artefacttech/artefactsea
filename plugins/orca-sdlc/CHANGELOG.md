@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.0 (2026-12-11)
+
+- Spec stage before the build: skill `specify` and the agents `spec-requirements`, `spec-ux` and `spec-review`. In a normal Claude chat it turns a request, rough tickets or a rebuild target into a product spec, one `DESIGN.md` and tickets split into waves with contracts. The user answers the open questions once and approves once; an independent reviewer checks coverage, testable criteria, decisions, design, contracts, split and format. It writes `docs/specs/`, `DESIGN.md` and `docs/tickets/` after the approval and prints the batch prompt. In the pilot dry run, gaps such as missing width rules and font and colour conflicts surfaced at plan gates in the middle of the run.
+
 ## 1.3.0 (2026-12-11)
 
 - Wave preview `templates/waves.mjs`: reads the frontmatter of tickets or story files and prints the waves (stories that run together), each held-back reason and each hot file. Works on plain ticket files, with no Orca run.

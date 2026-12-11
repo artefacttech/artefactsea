@@ -40,6 +40,7 @@ The team's own work, with no third-party text:
 - sdlc-coordinator
 - batch
 - init
+- specify, and the agents spec-requirements, spec-ux and spec-review
 - criteria-testing
 - architecture-note
 - acceptance-check
