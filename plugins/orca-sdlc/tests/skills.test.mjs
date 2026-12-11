@@ -191,9 +191,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.2.0', () => {
+test('plugin.json has version 1.2.1', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.2.0');
+  assert.equal(plugin.version, '1.2.1');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -270,4 +270,12 @@ test('ponytail is wired to the coder: agent skills, procedure, code spec, licenc
   for (const name of ['architect', 'planner', 'qa', 'reviewer', 'security', 'po']) {
     assert.doesNotMatch(frontmatter(join(root, 'agents', `${name}.md`)).skills ?? '', /ponytail/, `${name} does not load ponytail`);
   }
+});
+
+test('init turns attribution off, and the hook that enforces it is registered', () => {
+  const init = readFileSync(join(root, 'skills', 'init', 'SKILL.md'), 'utf8');
+  assert.ok(init.includes('"attribution": {"commit": "", "pr": ""}'));
+  assert.match(init, /Add the attribution setting of Step 3 item 8 when it is missing/);
+  const hooks = readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8');
+  assert.ok(hooks.includes('hooks/orca-no-attribution.sh'));
 });

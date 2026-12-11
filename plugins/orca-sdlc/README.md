@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.2.0.
+Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.2.1.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -268,6 +268,8 @@ node story-check.mjs --action memcheck --memory-dir docs/agent-memory
 ## Hook
 
 `hooks/orca-readonly.sh` runs before every Bash call. In an Orca worktree named `design-*`, `qa-*` or `gate-*` it denies `git commit` and `git push` as git subcommands. It does nothing elsewhere. It needs `jq`.
+
+`hooks/orca-no-attribution.sh` runs before every Bash call too. In any Orca worktree it denies a `git commit`, `gh pr create` or `gh pr edit` whose message, body, or message file named with `-F`, `--file` or `--body-file`, carries a Co-Authored-By trailer or a Generated with Claude Code line. The agent then runs the command again without it. It does nothing outside Orca worktrees. It needs `jq`. `init` also turns attribution off in the project's Claude settings, so the lines are not written in the first place.
 
 ## Release a version
 

@@ -47,7 +47,8 @@ In committed mode, create the branch first: `git switch -c orca-sdlc/init`. In l
 5. An existing repository: `node "${CLAUDE_PLUGIN_ROOT}/templates/standard-check.mjs" --root . --write-baseline`, which writes `.orca-sdlc/standard-baseline.json`.
 6. Project memory: the folder `docs/agent-memory/` with `INDEX.md`, only when `INDEX.md` is missing. The file holds the heading `# Agent memory` and, below it, one line per note: `- [[topic]]: what it covers`. It starts with no note line. Check it: `node "${CLAUDE_PLUGIN_ROOT}/templates/story-check.mjs" --action memcheck --memory-dir docs/agent-memory`.
 7. Orca's own skills, when `.claude/skills/orchestration/` is missing: `orca skills install`. They are Orca's files and stay git-ignored.
-8. In committed mode in a private repository, add the plugin to `enabledPlugins` and its marketplace to `extraKnownMarketplaces` in `.claude/settings.json`, so teammates are offered it. Never write the marketplace name into a public repository.
+8. Attribution off: merge `"attribution": {"commit": "", "pr": ""}` into `.claude/settings.json` in committed mode, or into `.claude/settings.local.json` in local mode, and keep every other key. Claude sessions in this repository then add no Co-Authored-By trailer to commits and no Generated with line to pull requests.
+9. In committed mode in a private repository, add the plugin to `enabledPlugins` and its marketplace to `extraKnownMarketplaces` in `.claude/settings.json`, so teammates are offered it. Never write the marketplace name into a public repository.
 
 ## Step 4: Report
 
@@ -55,4 +56,4 @@ List every file written, with its mode (committed or local). Run the standard ch
 
 ## --upgrade
 
-Compare `.orca-sdlc/VERSION` with the installed plugin version. Show the `CHANGELOG.md` entries in between. Refresh `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. Keep `.orca-sdlc/standard.json`, the baseline, `AGENTS.md` and every memory note. Create `docs/agent-memory/INDEX.md` as in Step 3 when it is missing. Write the new version.
+Compare `.orca-sdlc/VERSION` with the installed plugin version. Show the `CHANGELOG.md` entries in between. Refresh `docs/conventions/code-standard.md` and `.claude/rules/code-standard.md`. Add the attribution setting of Step 3 item 8 when it is missing. Keep `.orca-sdlc/standard.json`, the baseline, `AGENTS.md` and every memory note. Create `docs/agent-memory/INDEX.md` as in Step 3 when it is missing. Write the new version.
