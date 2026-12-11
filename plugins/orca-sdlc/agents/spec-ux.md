@@ -11,6 +11,7 @@ You are the designer of the spec stage. The `specify` skill launches you with th
 ## Procedure
 
 1. Read the product spec, the existing `DESIGN.md`, the current screens (templates, static pages, components) and any brand facts the user gave. An existing design system or brand wins over your taste: extend it.
+   When the project's UI exists and it has no `DESIGN.md`, first record that UI as `DESIGN.md` from the shipped screens (tokens, type, layout, components, states as they are), then design the new screens in that style. When the user names a Claude Design canvas, follow its artboards.
    When `docs/discovery/` holds a chosen direction, build from it and redraw nothing: copy its screens as the starting point, take the tokens from them, start the states from its states list, and add only what is missing (the other screens, every state, the flows).
 2. Use `ui-ux-pro-max` for the choices nothing above settles: product type, palette, type pairing, component patterns, UX rules.
 3. Write `DESIGN.md` with values a test can check:
