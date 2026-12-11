@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 (2026-12-11)
+
+- No AI attribution in commits and pull requests. New hook `orca-no-attribution.sh`: in any Orca worktree it denies a `git commit`, `gh pr create` or `gh pr edit` whose message, body or message file carries a Co-Authored-By trailer or a Generated with Claude Code line, and the agent retries without it. `init` (and `init --upgrade`) merges `"attribution": {"commit": "", "pr": ""}` into the project's Claude settings, so the lines are not written in the first place. In the pilot dry run, 71 of 82 commits on the working branch carried the trailer.
+
 ## 1.2.0 (2026-12-11)
 
 - New skill `ponytail` (DietrichGebert/ponytail 5.3.3, MIT): the coder makes every change, fix rounds included, the smallest complete one, and names what it skipped and any risk in the Work log and `worker_done`. It is in the coder's skills, the coordinator's code spec and the code action of `story-next.mjs`. The story's criteria, the Plan and test-first-coding still decide what must exist and be tested. In the pilot dry run the coder's pull requests ran to 1,343 added lines for one ticket.

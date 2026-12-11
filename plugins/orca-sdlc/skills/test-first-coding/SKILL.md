@@ -197,9 +197,10 @@ Run the full test command after each change. Keep the suite green. Add no behavi
 
 ### 6. Commit
 
-No hook guards the commit. Run the fast test command from `AGENTS.md` before each commit and commit only on green. The one exception is a `test(red):` commit, which holds a failing test on purpose.
+No hook runs the tests for you. Run the fast test command from `AGENTS.md` before each commit and commit only on green. The one exception is a `test(red):` commit, which holds a failing test on purpose.
 
 - Pass the message with `-m`.
+- Leave out the Co-Authored-By trailer and any tool attribution line. In an Orca worktree the plugin's hook denies a commit that carries one.
 - Follow the commit message format in `repo-conventions`.
 - Commit one cycle at a time: the test and the code that passes it.
 - A red suite means no commit. Fix the failure. Never skip the run.
