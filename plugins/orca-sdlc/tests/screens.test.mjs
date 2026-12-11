@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { boardName, canvas, imageBoard, screenSize, toDc } from '../templates/screens.mjs';
+import { inflateSync } from 'node:zlib';
+import { boardName, canvas, frameHtml, imageBoard, MIN_WINDOW, screenSize, toDc } from '../templates/screens.mjs';
 
 const script = join(import.meta.dirname, '..', 'templates', 'screens.mjs');
 const SCREEN = `<!doctype html><html><head><meta name="screen" content="width=1280,height=800"><link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet"><style>.x{color:#0E1737}</style><script>alert(1)</script></head><body><main class="x"><h1>Claims</h1><button>Download</button></main><script>window.y=1</script></body></html>`;
@@ -83,3 +84,37 @@ test('image artboards show the uploaded preview at the screen size, and dc uses 
   writeFileSync(join(dir, 'empty.json'), '{}');
   assert.equal(spawnSync('node', [script, 'dc', join(dir, 'screens'), join(dir, 'out2'), '--page', 'd', '--page-name', 'D', '--images', join(dir, 'empty.json')], { encoding: 'utf8' }).status, 2);
 });
+
+test('a phone screen renders in an iframe of its own width, since headless Chrome lays out at least 500px', () => {
+  assert.equal(MIN_WINDOW, 500);
+  const html = frameHtml('file:///s/A/03-review-390.html', 390, 844);
+  assert.match(html, /<iframe src="file:\/\/\/s\/A\/03-review-390\.html">/);
+  assert.match(html, /iframe\{display:block;border:0;width:390px;height:844px\}/);
+  assert.match(html, /html,body\{margin:0;overflow:hidden\}/);
+});
+
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+test('render lays a 390px screen out at 390px', { skip: !existsSync(CHROME) && 'no local Chrome' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'screens-render-'));
+  mkdirSync(join(dir, 'A'));
+  // The page is 390px wide only when its media query sees 390: then the bar is navy, else coral.
+  writeFileSync(join(dir, 'A', '01-phone.html'), '<!doctype html><html><head><meta name="screen" content="width=390,height=844"><style>body{margin:0}div{height:844px;background:#FF6436}@media (max-width:400px){div{background:#0E1737}}</style></head><body><div></div></body></html>');
+  const r = spawnSync(process.execPath, [script, 'render', dir], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const png = readFileSync(join(dir, 'A', '01-phone.png'));
+  assert.equal(png.readUInt32BE(16), 390);
+  assert.equal(png.readUInt32BE(20), 844);
+  assert.deepEqual(firstPixel(png), [0x0e, 0x17, 0x37]);
+});
+
+// The top-left pixel of a PNG: on the first row every filter adds zero to the first pixel.
+function firstPixel(png) {
+  const idat = [];
+  for (let i = 8; i < png.length;) {
+    const len = png.readUInt32BE(i);
+    if (png.toString('ascii', i + 4, i + 8) === 'IDAT') idat.push(png.subarray(i + 8, i + 8 + len));
+    i += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat));
+  return [raw[1], raw[2], raw[3]];
+}

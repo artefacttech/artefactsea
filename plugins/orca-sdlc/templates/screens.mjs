@@ -10,8 +10,9 @@
 //
 // Exit 0: done. Exit 1: a screen failed. Exit 2: usage error.
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -119,6 +120,17 @@ function chrome() {
   return found;
 }
 
+// Headless Chrome lays a page out at least 500px wide whatever --window-size says, and the
+// screenshot then cuts that layout at the window width. A narrower screen (a phone) is drawn in
+// an iframe of its own size, so its media queries and its fixed bars see the phone width.
+// A framed screen is shot at the load event, which waits for the iframe: with a virtual-time
+// budget Chrome left parts of a fixed bar unpainted inside the iframe.
+export const MIN_WINDOW = 500;
+
+export function frameHtml(src, w, h) {
+  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;overflow:hidden}iframe{display:block;border:0;width:${w}px;height:${h}px}</style></head><body><iframe src="${src}"></iframe></body></html>`;
+}
+
 function render(dir) {
   const bin = chrome();
   let failed = 0;
@@ -126,7 +138,16 @@ function render(dir) {
     for (const file of screens) {
       const { w, h } = screenSize(readFileSync(file, 'utf8'));
       const png = file.replace(/\.html$/, '.png');
-      const r = spawnSync(bin, ['--headless=new', '--disable-gpu', '--hide-scrollbars', `--window-size=${w},${h}`, '--virtual-time-budget=4000', `--screenshot=${png}`, pathToFileURL(resolve(file)).href], { encoding: 'utf8' });
+      let url = pathToFileURL(resolve(file)).href;
+      let tmp;
+      if (w < MIN_WINDOW) {
+        tmp = mkdtempSync(join(tmpdir(), 'screens-'));
+        writeFileSync(join(tmp, 'frame.html'), frameHtml(url, w, h));
+        url = pathToFileURL(join(tmp, 'frame.html')).href;
+      }
+      const wait = tmp ? [] : ['--virtual-time-budget=4000'];
+      const r = spawnSync(bin, ['--headless=new', '--disable-gpu', '--hide-scrollbars', `--window-size=${w},${h}`, ...wait, `--screenshot=${png}`, url], { encoding: 'utf8' });
+      if (tmp) rmSync(tmp, { recursive: true, force: true });
       if (!existsSync(png)) { failed++; console.error(`render failed: ${file}: ${(r.stderr || '').trim().split('\n').pop()}`); } else console.log(png);
     }
   }
