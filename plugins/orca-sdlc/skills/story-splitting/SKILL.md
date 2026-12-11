@@ -48,6 +48,7 @@ Look for prefactoring: make the change easy, then make the easy change. A prefac
 - Each story fits one coder worker. That worker sees the story file and the code. It sees nothing from this conversation.
 - Prefactoring comes first.
 - Do not over-split. When one coder worker can finish the whole request, write one story. Merge stories that cannot be verified apart.
+- Split at the contract when an endpoint and the page that calls it would chain several stories: the endpoint story writes the request and the response it serves under a `### Contract` heading, and the page story names that contract and depends on the endpoint story only. Use it only when the endpoint story stays verifiable on its own, through a test that calls the endpoint.
 
 **Wide refactors are the one exception.** A wide refactor is one mechanical change, such as renaming a column or retyping a shared symbol, that breaks call sites across the whole codebase. No vertical slice of it can pass the tests. Sequence it in three steps:
 
@@ -125,6 +126,18 @@ Set `exclusive: true` when the story does any of these:
 
 Otherwise set `exclusive: false`. The coordinator runs one exclusive story at a time.
 
+### 9a. Check the waves
+
+Run the wave preview on the drafts' frontmatter, or on the story files:
+`node "${CLAUDE_PLUGIN_ROOT}/templates/waves.mjs" <folder> --limit <N>`
+
+It prints which stories run together, why a story is held back, and each hot file: a file 3 or more stories name. Then:
+
+- A hot file that holds stories back: propose a prefactor story first that splits it by area (one module or route file per area), point each later story at its own file, and run the preview again.
+- A story held back only by a file it does not need: drop that file from its `files_expected`.
+- Tickets that arrive written, one story per ticket: run the preview on them as given and show the result, the hot files and the prefactor you would propose. Change no ticket unless the user says so.
+- Keep the printed waves for step 11.
+
 ### 10. Fill Knowledge used
 
 - From the notes the coordinator read, copy each rule that applies to this story. Write the note link and the rule line: `[[currency]]: Convert SGD and USD receipts to IDR at the rate on the receipt date.` This step is the outer loop: a rule the retro of one story wrote reaches the next story here.
@@ -139,6 +152,7 @@ The coordinator prints the story table and asks the user to confirm before it wr
 
 - Is the granularity right, or is it too coarse or too fine?
 - Is each `depends_on` a real gate?
+- The waves from step 9a: which stories run together, each held-back reason, each hot file and the prefactor you propose for it.
 - Should any stories merge or split?
 - For each criterion flagged in step 7: keep it with a named command, move it to a follow-up story marked `needs-human`, or drop it?
 

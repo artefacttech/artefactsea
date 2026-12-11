@@ -191,9 +191,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.3.0', () => {
+test('plugin.json has version 1.4.0', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.3.0');
+  assert.equal(plugin.version, '1.4.0');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -290,4 +290,12 @@ test('the autonomous flag is documented where each actor reads it', () => {
   const hooks = readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8');
   assert.ok(hooks.includes('hooks/orca-merge-guard.sh'));
   assert.match(readFileSync(join(root, 'templates', 'story.md'), 'utf8'), /^autonomous: off$/m);
+});
+
+test('story-splitting and batch run the wave preview, and the script exists', () => {
+  assert.ok(existsSync(join(root, 'templates', 'waves.mjs')));
+  const split = readFileSync(join(root, 'skills', 'story-splitting', 'SKILL.md'), 'utf8');
+  for (const part of ['### 9a. Check the waves', 'templates/waves.mjs', 'prefactor story first that splits it by area', 'Split at the contract']) assert.ok(split.includes(part), part);
+  const batch = readFileSync(join(root, 'skills', 'batch', 'SKILL.md'), 'utf8');
+  assert.ok(batch.includes('templates/waves.mjs" .agent-out --limit <N>'));
 });

@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.3.0.
+Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.4.0.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -140,6 +140,10 @@ Agents never call other agents. The main session of a worker launches them. Code
 ## Several stories at once
 
 The `batch` skill runs a list of stories with a limit of 3 running at once (the user can name another number). It writes each story file, orders the stories by `depends_on`, shared files and the `exclusive` flag, and shows the order for a yes. On each wake it runs `story-next.mjs --batch`, starts the stories the view prints, writes the view to `.agent-out/batch-<run>.md`, shows the summary and ends its turn. A story starts only when `story-check.mjs --action start` exits 0. It starts one story coordinator per story as a nested Orca coordinator. A story stops counting as running at `pr-open`, `needs-human` or `done`, and the next story starts. It never merges.
+
+### Waves
+
+`templates/waves.mjs <folder|files> [--limit N]` reads the frontmatter of tickets or story files (`key`, `depends_on`, `files_expected`, `exclusive`) and prints which of them run together. Two stories share a wave when neither waits for the other and they name no common file. It also prints why a story is held back and each hot file, a file 3 or more stories name. `story-splitting` runs it before the user confirms a split and proposes a prefactor story that splits a hot file by area; `batch` shows the wave of each story in its start table. On the pilot's tickets it found the two hot files (`app/main.py`, `app/static/index.html`) that made six tickets run one after another; after the split by area they run in four waves.
 
 ## Automatic dispatch
 

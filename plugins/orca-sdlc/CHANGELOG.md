@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 (2026-12-11)
+
+- Wave preview `templates/waves.mjs`: reads the frontmatter of tickets or story files and prints the waves (stories that run together), each held-back reason and each hot file. Works on plain ticket files, with no Orca run.
+- `story-splitting` step 9a: runs the preview, proposes a prefactor story that splits a hot file by area, and drops files a story does not need; tickets that arrive written get the preview and a proposal, unchanged. New rule: split at the contract when an endpoint and its page would chain several stories.
+- `batch` shows the wave of each story and the hot files in its start table.
+- In the pilot, two hot files made six tickets run one after another; split by area they run in four waves.
+
 ## 1.3.0 (2026-12-11)
 
 - Autonomous runs: `Autonomous: on|full|off` and `Max stories: <N>` in the batch prompt, story field `autonomous`. With the flag the batch starts without the yes and turns the watchdog on; each coordinator answers its plan gate by rule (`[auto]` assumptions), merges its PR into the working branch after a passed gate and merges its retro PR before record; a story that needs a person is parked while independent stories go on; the batch ends with `.agent-out/autonomous-report.md` and one PR from the working branch to the default branch. In the pilot dry run the person's merge waits added up to more than 6 hours.
