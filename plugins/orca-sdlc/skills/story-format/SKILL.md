@@ -43,7 +43,7 @@ The story file grows by appending, section by section. Nobody rewrites an earlie
 - Keep the YAML valid. Write lists in flow style: `depends_on: [PROJ-101, PROJ-103]`.
 - `line` is one of `feature`, `small`, `bug`.
 - `architecture` is `true` when the story changes module boundaries, the data model or public interfaces. The `design-<KEY>` worker runs the architect agent only then.
-- `ui` is `true` when the story changes what a user sees. On the feature line the design worker writes the UI note before the plan. qa checks each UI criterion and the UI note in Orca's embedded browser and records a screenshot path per criterion.
+- `ui` is `true` when the story changes what a user sees. On the feature line the design worker writes the UI note before the plan. qa checks each UI criterion and the UI note in Orca's embedded browser and records a screenshot path per criterion, in the browser pass of a round where reviewer, security and the test checks pass.
 - `files_expected` and `files_changed` hold repository-relative paths.
 - `base` is the ref the diff is taken against, for example `origin/main`.
 - `branch` is `agent/<KEY>-<slug>`.
@@ -161,7 +161,7 @@ Findings:
 - A gate agent returns its verdict and findings in exactly this format to the gate worker's main session. The gate worker assembles the round, posts it as one PR comment and returns it in `worker_done`. The coordinator copies it into the story unchanged.
 - With no findings, an agent writes the line `Findings: none`.
 - qa and po add a `Criteria:` list after their verdict line: one line per criterion with its test or its evidence. The coordinator copies it with the rest of the reply.
-- On a story with `ui: true`, each qa line of a UI criterion ends with `screenshot <absolute path>`, the file `orca screenshot` saved for that criterion.
+- On a story with `ui: true`, each qa line of a UI criterion ends with `screenshot <absolute path>`, the file `orca screenshot` saved for that criterion. A round that failed before its browser pass shows `browser pending` on those lines; a passed round never does.
 
 ## Assumptions
 

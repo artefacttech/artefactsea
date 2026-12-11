@@ -191,9 +191,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.1.0', () => {
+test('plugin.json has version 1.1.1', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.1.0');
+  assert.equal(plugin.version, '1.1.1');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -210,6 +210,15 @@ test('the UI note is in the template, story-format, the coordinator, the planner
   const qa = read('skills', 'criteria-testing', 'SKILL.md');
   for (const part of ['orca skills get orca-cli --reference references/browser.md', 'orca screenshot --page <id> --json', '`## UI note`', 'screenshot <absolute path>']) assert.ok(qa.includes(part), `criteria-testing names ${part}`);
   assert.match(read('agents', 'qa.md'), /screenshot <absolute path>/);
+});
+
+test('the browser pass runs only after reviewer, security and qa pass in the round', () => {
+  const qa = read('skills', 'criteria-testing', 'SKILL.md');
+  for (const part of ['Web UI (browser pass)', 'only after reviewer, security and your first launch all returned PASS', '`browser pending`', 'run no test command again']) assert.ok(qa.includes(part), `criteria-testing names ${part}`);
+  const coordinator = read('skills', 'sdlc-coordinator', 'SKILL.md');
+  for (const part of ['Launch qa first without the browser pass', 'Only when reviewer, security and qa all return PASS', 'launch no browser pass']) assert.ok(coordinator.includes(part), `the coordinator names ${part}`);
+  assert.match(read('agents', 'qa.md'), /browser pending/);
+  assert.match(read('skills', 'story-format', 'SKILL.md'), /a passed round never does/);
 });
 
 test('the cleanup, cost and stall scripts exist and the skills call them with their real flags', () => {

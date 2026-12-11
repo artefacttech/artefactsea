@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 (2026-12-11)
+
+- Browser pass: on a story with `ui: true` the gate worker launches qa for the embedded-browser checks only after reviewer, security and qa's test checks returned PASS in that round. A round that fails earlier runs no browser check and marks the UI criterion lines `browser pending`. The first UI story of the pilot spent 74 minutes in a failed round that ran 20 browser checks.
+
 ## 1.1.0 (2026-12-10)
 
 - Automatic dispatch: skill `dispatch` creates one Orca automation (`orca automations create` with a precheck) that lists the stories marked ready on the code host and hands them to `batch`. A story with a story file in any status but `ready` is never started again. The batch order confirmation is skipped only for labelled stories that pass the Definition of Ready. The merge gate stays with the person.
