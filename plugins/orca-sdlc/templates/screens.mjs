@@ -28,10 +28,11 @@ export function screenSize(html) {
   return m ? { w: Number(m[1]), h: Number(m[2]) } : { w: 1440, h: 900 };
 }
 
+// A variant follows its screen: 03-review before 03-review-1024 (with .html, '-' sorts before '.').
 export function groups(dir) {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new UsageError(`${dir} is no folder`);
   return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort()
-    .map((g) => ({ group: g, screens: readdirSync(join(dir, g)).filter((f) => f.endsWith('.html')).sort().map((f) => join(dir, g, f)) }))
+    .map((g) => ({ group: g, screens: readdirSync(join(dir, g)).filter((f) => f.endsWith('.html')).map((f) => f.slice(0, -5)).sort().map((f) => join(dir, g, `${f}.html`)) }))
     .filter((g) => g.screens.length);
 }
 

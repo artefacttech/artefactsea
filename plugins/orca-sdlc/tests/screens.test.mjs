@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
-import { boardName, canvas, frameHtml, imageBoard, MIN_WINDOW, screenSize, toDc } from '../templates/screens.mjs';
+import { boardName, canvas, frameHtml, groups, imageBoard, MIN_WINDOW, screenSize, toDc } from '../templates/screens.mjs';
 
 const script = join(import.meta.dirname, '..', 'templates', 'screens.mjs');
 const SCREEN = `<!doctype html><html><head><meta name="screen" content="width=1280,height=800"><link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet"><style>.x{color:#0E1737}</style><script>alert(1)</script></head><body><main class="x"><h1>Claims</h1><button>Download</button></main><script>window.y=1</script></body></html>`;
@@ -118,3 +118,10 @@ function firstPixel(png) {
   const raw = inflateSync(Buffer.concat(idat));
   return [raw[1], raw[2], raw[3]];
 }
+
+test('a screen variant follows its screen: 03-review, then 03-review-1024, then 04-ready', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'screens-order-'));
+  mkdirSync(join(dir, 'claim'));
+  for (const f of ['04-ready.html', '03-review-1024.html', '03-review.html', 'notes.md']) writeFileSync(join(dir, 'claim', f), '<html></html>');
+  assert.deepEqual(groups(dir)[0].screens.map((f) => f.split('/').pop()), ['03-review.html', '03-review-1024.html', '04-ready.html']);
+});
