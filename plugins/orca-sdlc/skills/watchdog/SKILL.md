@@ -40,7 +40,7 @@ It prints `nothing stalled` when all three are empty. It writes nothing and send
    ```
    With `--precheck` the view exits 0 when it lists something and 4 when nothing is stalled. Orca continues the run on exit 0 and lists every other tick as `skipped_precheck`.
 4. Test it once: `orca automations run <id> --json`, then `orca automations runs --id <id> --json`. A run started by hand skips the precheck.
-5. Show the user the automation id and the commands that control it: `orca automations edit <id> --disabled`, `orca automations remove <id>`. Enable it only after the user's yes: `orca automations edit <id> --enabled`.
+5. Show the user the automation id and the commands that control it: `orca automations edit <id> --disabled`, `orca automations remove <id>`. Enable it only after the user's yes: `orca automations edit <id> --enabled`. In an autonomous batch run the prompt's `Autonomous:` words are that yes: skip step 1 (10 minutes), enable it at once, and let the batch remove it at its finish.
 6. After a plugin update the plugin folder has a new path: set the precheck again with `orca automations edit <id> --precheck "<the same command with the new folder>"`.
 
 ## Run (the automation's prompt, or the user says a run stalled)

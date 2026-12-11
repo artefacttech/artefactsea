@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, twelve agents and a code standard for stories run through the Orca app: two for the discover stage and three for the spec stage before the build, and seven for the build. Version 1.5.0.
+Claude Code plugin that standardises skills, twelve agents and a code standard for stories run through the Orca app: two for the discover stage and three for the spec stage before the build, and seven for the build. Version 1.6.0.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -202,6 +202,22 @@ orca automations create --name "orca-sdlc dispatch" --trigger "*/30 * * * *" --p
 - The merge gate stays with the person. Dispatch never merges.
 - Control: `orca automations list`, `orca automations runs --id <id>`, `orca automations edit <id> --enabled|--disabled`, `orca automations remove <id>`.
 
+## Autonomous runs
+
+Add `Autonomous: on` to the batch prompt, and optionally `Max stories: <N>`. The batch writes `autonomous: on` in every story file, and the run needs no person until it ends:
+
+| Stop | Flag off (default) | `Autonomous: on` |
+|---|---|---|
+| Story order | the user says yes | shown, then started |
+| Plan gate | the user answers | the story's words decide, else the recommended option; a risky option parks the story; each pick is an `[auto]` assumption |
+| Merge gate and merge | the user answers and merges | after a passed gate the coordinator merges into the working branch (`gh pr merge --squash --match-head-commit`) |
+| Retro PR | the user merges | the coordinator merges it before the next dependent story starts |
+| needs-human | the user answers | the story is parked; independent stories go on |
+| Dead worker | the user types `continue` | the watchdog automation sends the wake |
+| End | — | `.agent-out/autonomous-report.md` and one PR from the working branch to the default branch for a person |
+
+`Autonomous: full` takes the recommended option of every plan decision and parks only on failed rounds, rebases or a refused merge. Guards: `story-check --action auto-merge` refuses a merge into the repository's default branch; `hooks/orca-merge-guard.sh` denies `gh pr merge` in every worker worktree and `--admin` in the repository; the gate runs every round with its 3-round limit. Keep a branch rule on the default branch that requires a review, so a person merges there.
+
 ## When a run stalls
 
 Orca wakes a coordinator on `worker_done`, an escalation or a question. It sends nothing when a worker dies or when a coordinator ends its turn with work open.
@@ -315,6 +331,8 @@ node story-check.mjs --action memcheck --memory-dir docs/agent-memory
 ## Hook
 
 `hooks/orca-readonly.sh` runs before every Bash call. In an Orca worktree named `design-*`, `qa-*` or `gate-*` it denies `git commit` and `git push` as git subcommands. It does nothing elsewhere. It needs `jq`.
+
+`hooks/orca-merge-guard.sh` runs before every Bash call too. In every Orca worktree it denies `gh pr merge`: workers never merge. In a repository with `.orca-sdlc/` it denies `gh pr merge --admin`, which would bypass the protection of the default branch. It does nothing elsewhere. It needs `jq`.
 
 `hooks/orca-no-attribution.sh` runs before every Bash call too. In any Orca worktree it denies a `git commit`, `gh pr create` or `gh pr edit` whose message, body, or message file named with `-F`, `--file` or `--body-file`, carries a Co-Authored-By trailer or a Generated with Claude Code line. The agent then runs the command again without it. It does nothing outside Orca worktrees. It needs `jq`. `init` also turns attribution off in the project's Claude settings, so the lines are not written in the first place.
 

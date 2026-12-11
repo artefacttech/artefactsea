@@ -765,3 +765,54 @@ test('stalls: the view writes nothing and sends nothing', () => {
   stalls(dir, []);
   assert.equal(readFileSync(join(dir, 'PROJ-1', 'story.md'), 'utf8'), before);
 });
+
+// autonomous: on or full answers the gates by rule and merges into a working branch
+
+test('autonomous plan-gate: answered by the coordinator, logged as approve, no user wait', () => {
+  const r = next(storyFile({ line: 'feature', autonomous: 'on' }, { ...designed, Plan: OPEN_PLAN }));
+  assert.deepEqual(r.ids, ['plan-gate']);
+  assert.match(r.run[0].action, /Autonomous \(on\)/);
+  assert.match(r.run[0].action, /\[auto\] plan decision/);
+  assert.match(r.run[0].action, /park the story/);
+  assert.doesNotMatch(r.run[0].action, /gate-create/);
+  assert.match(r.run[0].log, /plan-gate completed .* approve \(autonomous/);
+  assert.deepEqual(r.user, []);
+  const done = next(storyFile({ line: 'feature', autonomous: 'on' }, { ...designed, Plan: OPEN_PLAN, Steps: [`- plan-gate completed ${T} approve (autonomous: 1 = A)`] }));
+  assert.deepEqual(done.ids, ['code']);
+});
+
+test('autonomous full plan-gate: takes the recommended option and never parks', () => {
+  const r = next(storyFile({ line: 'feature', autonomous: 'full' }, { ...designed, Plan: OPEN_PLAN }));
+  assert.match(r.run[0].action, /Autonomous \(full\)/);
+  assert.doesNotMatch(r.run[0].action, /park the story/);
+});
+
+test('autonomous merge-gate: checks auto-merge and merges at the gated head, no question', () => {
+  const r = next(storyFile({ ...withPr, status: 'qc-gate', autonomous: 'on' }, { 'Gate results': round(1) }), ...still, '--pr-head', HEAD);
+  assert.deepEqual(r.ids, ['merge-gate']);
+  const a = r.run[0].action;
+  assert.match(a, new RegExp(`story-check --to pr-open --action merge-gate --head ${HEAD}`));
+  assert.match(a, /story-check --action auto-merge --default-branch <branch>/);
+  assert.match(a, new RegExp(`gh pr merge 12 --squash --match-head-commit ${HEAD}`));
+  assert.doesNotMatch(a, /gate-create/);
+  assert.match(r.run[0].log, /merge-gate completed .* merge \(autonomous\)/);
+  assert.deepEqual(r.user, []);
+});
+
+test('autonomous merge-gate: a pr-open story without its completed line gets the step again', () => {
+  const r = next(storyFile({ ...withPr, status: 'pr-open', autonomous: 'on' }, { 'Gate results': round(1) }), ...still, '--pr-head', HEAD);
+  assert.deepEqual(r.ids, ['merge-gate']);
+});
+
+test('autonomous: after the merge the retro runs, and its report merges the retro PR', () => {
+  const merged = next(storyFile({ ...withPr, status: 'pr-open', autonomous: 'on' }, { 'Gate results': round(1), Steps: [`- merge-gate completed ${T} merge (autonomous)`] }), '--pr-state', 'merged');
+  assert.deepEqual(merged.ids, ['retro']);
+  const retro = next(storyFile({ ...withPr, status: 'merged', autonomous: 'on' }, { 'Gate results': round(1), Steps: [`- retro started ${T}`] }));
+  assert.match(retro.running[0].on_report, /auto-merge --default-branch <branch>.*gh pr merge <retro PR> --squash/);
+});
+
+test('autonomous off: the gates still ask the user', () => {
+  const r = next(storyFile({ ...withPr, status: 'qc-gate', autonomous: 'off' }, { 'Gate results': round(1) }), ...still, '--pr-head', HEAD);
+  assert.match(r.run[0].action, /--options '\["merge","revise"\]'/);
+  assert.match(r.run[0].action, /Never merge/);
+});

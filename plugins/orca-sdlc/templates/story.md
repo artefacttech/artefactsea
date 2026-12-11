@@ -7,6 +7,7 @@ ui: false
 status: ready | running | qc-gate | pr-open | stale | needs-human | merged | done
 depends_on: []
 exclusive: false
+autonomous: off
 files_expected: []
 files_changed: []
 base: origin/main
