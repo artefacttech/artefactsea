@@ -23,6 +23,7 @@ The coordinator writes everything except the Work log and `files_changed`, which
 | Field or section | Written by |
 |---|---|
 | `key`, `title`, `line`, `architecture`, `ui`, `depends_on`, `exclusive`, `files_expected`, `base`, `created` | coordinator |
+| `autonomous` | batch, from the prompt's `Autonomous:` words; the user may change it on one story |
 | Request, Acceptance criteria, Knowledge used | coordinator, from the `story-splitting` output |
 | `branch`, `pr`, `head`, `run`, `dispatches` | coordinator |
 | Architecture note | coordinator, from the `design-<KEY>` worker's report file |
@@ -43,6 +44,7 @@ The story file grows by appending, section by section. Nobody rewrites an earlie
 - Keep the YAML valid. Write lists in flow style: `depends_on: [PROJ-101, PROJ-103]`.
 - `line` is one of `feature`, `small`, `bug`.
 - `architecture` is `true` when the story changes module boundaries, the data model or public interfaces. The `design-<KEY>` worker runs the architect agent only then.
+- `autonomous` is `off` (default), `on` or `full`. With `on` or `full` the coordinator answers the plan gate by rule, merges the story's PR and its retro PR into the working branch after a passed gate, and parks what needs a person. `full` takes the recommended option of every plan decision and parks only on failed rounds, rebases or a refused merge. `story-check --action auto-merge` refuses a merge into the repository's default branch.
 - `ui` is `true` when the story changes what a user sees. On the feature line the design worker writes the UI note before the plan. qa checks each UI criterion and the UI note in Orca's embedded browser and records a screenshot path per criterion, in the browser pass of a round where reviewer, security and the test checks pass.
 - `files_expected` and `files_changed` hold repository-relative paths.
 - `base` is the ref the diff is taken against, for example `origin/main`.
@@ -172,6 +174,7 @@ A choice the coordinator made on its own, instead of asking, is one line under "
 ```
 
 - The first line replaces the template's placeholder. Write nothing else in the section.
+- In an autonomous story the coordinator's own picks carry the tag `[auto]` after the time: `- A3 <time>: [auto] plan decision 1: ...`. The batch report lists every such line.
 - Ids run A1, A2, ... in the story. The time is UTC, from `date -u +%Y-%m-%dT%H:%M:%SZ`.
 - The question holds the facts a person needs to answer it without the code.
 - `State:` is one of:

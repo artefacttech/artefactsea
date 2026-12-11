@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 (2026-12-11)
+
+- Autonomous runs: `Autonomous: on|full|off` and `Max stories: <N>` in the batch prompt, story field `autonomous`. With the flag the batch starts without the yes and turns the watchdog on; each coordinator answers its plan gate by rule (`[auto]` assumptions), merges its PR into the working branch after a passed gate and merges its retro PR before record; a story that needs a person is parked while independent stories go on; the batch ends with `.agent-out/autonomous-report.md` and one PR from the working branch to the default branch. In the pilot dry run the person's merge waits added up to more than 6 hours.
+- `story-check --action auto-merge --default-branch <branch>`: allows an autonomous merge only at `pr-open` with a passed round on the current head (or for the retro PR of a merged story), and never into the default branch. A story that depends on an autonomous story starts when that story is `done`.
+- Hook `orca-merge-guard.sh`: denies `gh pr merge` in every Orca worker worktree and `--admin` in a repository with `.orca-sdlc/`.
+- Flag off: unchanged.
+
 ## 1.2.1 (2026-12-11)
 
 - No AI attribution in commits and pull requests. New hook `orca-no-attribution.sh`: in any Orca worktree it denies a `git commit`, `gh pr create` or `gh pr edit` whose message, body or message file carries a Co-Authored-By trailer or a Generated with Claude Code line, and the agent retries without it. `init` (and `init --upgrade`) merges `"attribution": {"commit": "", "pr": ""}` into the project's Claude settings, so the lines are not written in the first place. In the pilot dry run, 71 of 82 commits on the working branch carried the trailer.

@@ -564,3 +564,50 @@ test('a sibling note without frontmatter is no story and blocks no start', () =>
   writeFileSync(join(dir, 'OLD-1', 'story.md'), '# OLD-1: an older note\n\nNo frontmatter here.\n');
   assert.equal(check(join(dir, 'PROJ-1', 'story.md'), '--action', 'start', '--stories-dir', dir).code, 0);
 });
+
+// autonomous
+
+test('autonomous accepts on, full and off, and refuses other values', () => {
+  for (const v of ['on', 'full', 'off']) assert.equal(check(storyFile({ autonomous: v })).code, 0, v);
+  const r = check(storyFile({ autonomous: 'yes' }));
+  assert.equal(r.code, 1);
+  assert.match(r.out, /autonomous is "yes", allowed: on, full, off/);
+});
+
+test('auto-merge: allowed for an autonomous story at pr-open with a passed round on a working branch', () => {
+  const r = check(storyFile({ status: 'pr-open', pr: '12', head: HEAD, autonomous: 'on', base: 'origin/pilot/andri' }, { 'Gate results': round(1) }), '--action', 'auto-merge', '--default-branch', 'main', '--head', HEAD);
+  assert.equal(r.code, 0, r.out + r.err);
+});
+
+test('auto-merge: refused into the default branch, when the flag is off, and without a passed round', () => {
+  const intoMain = check(storyFile({ status: 'pr-open', pr: '12', head: HEAD, autonomous: 'on', base: 'origin/main' }, { 'Gate results': round(1) }), '--action', 'auto-merge', '--default-branch', 'main');
+  assert.equal(intoMain.code, 1);
+  assert.match(intoMain.out, /base main is the repository's default branch/);
+  const off = check(storyFile({ status: 'pr-open', pr: '12', head: HEAD, base: 'origin/pilot/andri' }, { 'Gate results': round(1) }), '--action', 'auto-merge', '--default-branch', 'main');
+  assert.match(off.out, /autonomous is off: only the user merges this story/);
+  const failed = check(storyFile({ status: 'pr-open', pr: '12', head: HEAD, autonomous: 'on', base: 'origin/pilot/andri', loop_count: '1' }, { 'Gate results': round(1, { reviewer: 'FAIL' }) }), '--action', 'auto-merge', '--default-branch', 'main');
+  assert.match(failed.out, /reviewer is "FAIL"/);
+});
+
+test('auto-merge: the retro PR of a merged story may merge; other statuses are refused', () => {
+  assert.equal(check(storyFile({ status: 'merged', pr: '12', head: HEAD, autonomous: 'full', base: 'origin/pilot/andri' }), '--action', 'auto-merge', '--default-branch', 'main').code, 0);
+  const running = check(storyFile({ status: 'running', pr: '12', head: HEAD, autonomous: 'on', base: 'origin/pilot/andri' }), '--action', 'auto-merge', '--default-branch', 'main');
+  assert.match(running.out, /status is running: an autonomous merge needs pr-open/);
+});
+
+test('auto-merge needs --default-branch', () => {
+  const r = check(storyFile({ status: 'pr-open', autonomous: 'on' }), '--action', 'auto-merge');
+  assert.equal(r.code, 2);
+  assert.match(r.err, /--default-branch/);
+});
+
+test('start: a story that depends on an autonomous story waits until that story is done', () => {
+  const dir = stories({ 'PROJ-1': { depends_on: '[PROJ-2]' }, 'PROJ-2': { status: 'merged', autonomous: 'on' } });
+  const r = check(join(dir, 'PROJ-1', 'story.md'), '--action', 'start', '--stories-dir', dir);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /in an autonomous run a dependent story starts when PROJ-2 is done/);
+  const done = stories({ 'PROJ-1': { depends_on: '[PROJ-2]' }, 'PROJ-2': { status: 'done', autonomous: 'on' } });
+  assert.equal(check(join(done, 'PROJ-1', 'story.md'), '--action', 'start', '--stories-dir', done).code, 0);
+  const human = stories({ 'PROJ-1': { depends_on: '[PROJ-2]' }, 'PROJ-2': { status: 'merged' } });
+  assert.equal(check(join(human, 'PROJ-1', 'story.md'), '--action', 'start', '--stories-dir', human).code, 0);
+});
