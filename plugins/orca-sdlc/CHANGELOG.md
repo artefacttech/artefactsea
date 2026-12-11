@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0 (2026-12-11)
+
+- New skill `ponytail` (DietrichGebert/ponytail 5.3.3, MIT): the coder makes every change, fix rounds included, the smallest complete one, and names what it skipped and any risk in the Work log and `worker_done`. It is in the coder's skills, the coordinator's code spec and the code action of `story-next.mjs`. The story's criteria, the Plan and test-first-coding still decide what must exist and be tested. In the pilot dry run the coder's pull requests ran to 1,343 added lines for one ticket.
+- Update an installed copy with `claude plugin update orca-sdlc`.
+
 ## 1.1.1 (2026-12-11)
 
 - Browser pass: on a story with `ui: true` the gate worker launches qa for the embedded-browser checks only after reviewer, security and qa's test checks returned PASS in that round. A round that fails earlier runs no browser check and marks the UI criterion lines `browser pending`. The first UI story of the pilot spent 74 minutes in a failed round that ran 20 browser checks.

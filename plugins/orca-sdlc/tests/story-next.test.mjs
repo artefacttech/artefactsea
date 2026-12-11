@@ -123,6 +123,7 @@ test('small line: code is offered right after the run, with no design step', () 
   assert.deepEqual(r.ids, ['code']);
   assert.match(r.run[0].action, /--name agent-PROJ-1 /);
   assert.match(r.run[0].action, /orca-sdlc:test-first-coding/);
+  assert.match(r.run[0].action, /orca-sdlc:ponytail/);
 });
 
 test('bug line: code is offered right after the run, and the graph has no extra step', () => {

@@ -191,9 +191,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.1.1', () => {
+test('plugin.json has version 1.2.0', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.1.1');
+  assert.equal(plugin.version, '1.2.0');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -253,4 +253,21 @@ test('the README has the sections of 1.1.0', () => {
   const text = read('README.md');
   for (const heading of ['## When a run stalls', '## Automatic dispatch', '## Cleanup after the merge', '## Cost and tokens']) assert.ok(text.includes(`\n${heading}\n`), heading);
   assert.match(text, /cost: no source/);
+});
+
+test('ponytail is wired to the coder: agent skills, procedure, code spec, licence and sources', () => {
+  const coder = frontmatter(join(root, 'agents', 'coder.md'));
+  assert.match(coder.skills, /orca-sdlc:ponytail/);
+  const coderText = readFileSync(join(root, 'agents', 'coder.md'), 'utf8');
+  assert.match(coderText, /smallest complete one with `ponytail` at the full level/);
+  const coordinator = readFileSync(join(root, 'skills', 'sdlc-coordinator', 'SKILL.md'), 'utf8');
+  assert.match(coordinator, /Load and follow `orca-sdlc:test-first-coding`, `orca-sdlc:ponytail`/);
+  const skill = readFileSync(join(root, 'skills', 'ponytail', 'SKILL.md'), 'utf8');
+  for (const part of ['## In orca-sdlc', '## Provenance', '96608e078b2d5ea607c5c3b8b5a54d1c1fba6846', 'licenses/dietrichgebert-ponytail-LICENSE']) assert.ok(skill.includes(part), part);
+  assert.ok(existsSync(join(root, 'licenses', 'dietrichgebert-ponytail-LICENSE')));
+  const sources = readFileSync(join(root, 'SOURCES.md'), 'utf8');
+  assert.match(sources, /\| ponytail \| https:\/\/github\.com\/DietrichGebert\/ponytail \|/);
+  for (const name of ['architect', 'planner', 'qa', 'reviewer', 'security', 'po']) {
+    assert.doesNotMatch(frontmatter(join(root, 'agents', `${name}.md`)).skills ?? '', /ponytail/, `${name} does not load ponytail`);
+  }
 });

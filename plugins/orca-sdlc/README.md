@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.1.1.
+Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.2.0.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -96,7 +96,7 @@ node story-next.mjs --stalls <stories-dir> --workers <file|-> [--among <KEY,KEY>
 |---|---|---|---|---|
 | architect | Architecture note for feature stories | Read, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | architecture-note, code-standard, story-format |
 | planner | Ordered plan with files and a proving test per step | Read, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | task-planning, code-standard, story-format |
-| coder | The only agent that changes code, commits and pushes | Read, Edit, Write, Bash, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | test-first-coding, code-standard, systematic-debugging, verification-before-completion, receiving-code-review, pr-writing, story-format |
+| coder | The only agent that changes code, commits and pushes | Read, Edit, Write, Bash, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | test-first-coding, ponytail, code-standard, systematic-debugging, verification-before-completion, receiving-code-review, pr-writing, story-format |
 | reviewer | Gate review of the round diff | Read, Grep, Glob, mcp__codegraph__* | claude-sonnet-5-5 | code-review, standard-review, code-standard, story-format |
 | security | Gate security check | Read, Grep, Glob, Bash, mcp__codegraph__* | claude-sonnet-5-5 | security-scan, story-format |
 | qa | Held-out tests, then the run phase at the PR head | Read, Write, Bash, Grep, Glob | claude-sonnet-5-5 | criteria-testing, story-format |
@@ -119,6 +119,7 @@ Agents never call other agents. The main session of a worker launches them. Code
 | task-planning | planner | Third party (obra/superpowers) |
 | architecture-note | architect | Team |
 | test-first-coding | coder | Third party (obra/superpowers) |
+| ponytail | coder, every code change and fix round | Third party (DietrichGebert/ponytail) |
 | systematic-debugging | coder | Third party (obra/superpowers) |
 | verification-before-completion | coder | Third party (obra/superpowers) |
 | receiving-code-review | coder | Third party (obra/superpowers) |
