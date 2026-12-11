@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 (2026-12-11)
+
+- Wave preview `templates/waves.mjs`: reads the frontmatter of tickets or story files and prints the waves (stories that run together), each held-back reason and each hot file. Works on plain ticket files, with no Orca run.
+- `story-splitting` step 9a: runs the preview, proposes a prefactor story that splits a hot file by area, and drops files a story does not need; tickets that arrive written get the preview and a proposal, unchanged. New rule: split at the contract when an endpoint and its page would chain several stories.
+- `batch` shows the wave of each story and the hot files in its start table.
+- In the pilot, two hot files made six tickets run one after another; split by area they run in four waves.
+
 ## 1.2.1 (2026-12-11)
 
 - No AI attribution in commits and pull requests. New hook `orca-no-attribution.sh`: in any Orca worktree it denies a `git commit`, `gh pr create` or `gh pr edit` whose message, body or message file carries a Co-Authored-By trailer or a Generated with Claude Code line, and the agent retries without it. `init` (and `init --upgrade`) merges `"attribution": {"commit": "", "pr": ""}` into the project's Claude settings, so the lines are not written in the first place. In the pilot dry run, 71 of 82 commits on the working branch carried the trailer.
