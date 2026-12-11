@@ -30,8 +30,8 @@ function walk(dir) {
   return files;
 }
 
-test('there are 10 agents: 7 for the build and 3 for the spec stage', () => {
-  assert.deepEqual(agentNames.sort(), ['architect', 'coder', 'planner', 'po', 'qa', 'reviewer', 'security', 'spec-requirements', 'spec-review', 'spec-ux']);
+test('there are 12 agents: 7 for the build, 3 for the spec stage and 2 for discover', () => {
+  assert.deepEqual(agentNames.sort(), ['architect', 'coder', 'discover-directions', 'discover-research', 'planner', 'po', 'qa', 'reviewer', 'security', 'spec-requirements', 'spec-review', 'spec-ux']);
 });
 
 test('every skill has frontmatter with name equal to its folder and a description', () => {
@@ -153,8 +153,8 @@ test('the Steps section is in the template and in story-format, and every spec c
   const report = 'return at most 300 words plus that path in worker_done';
   assert.ok(readFileSync(join(root, 'skills', 'sdlc-coordinator', 'SKILL.md'), 'utf8').includes(report), 'coordinator');
   // Build agents run inside Orca workers and report through worker_done; the spec agents run as plain subagents of the specify chat.
-  for (const file of agentFiles.filter((f) => !f.startsWith('spec-'))) assert.ok(readFileSync(join(root, 'agents', file), 'utf8').includes('at most 300 words plus that path in worker_done') || readFileSync(join(root, 'agents', file), 'utf8').includes('round block in full in worker_done'), file);
-  for (const file of agentFiles.filter((f) => f.startsWith('spec-'))) assert.match(readFileSync(join(root, 'agents', file), 'utf8'), /at most [23]00 words/, file);
+  for (const file of agentFiles.filter((f) => !f.startsWith('spec-') && !f.startsWith('discover-'))) assert.ok(readFileSync(join(root, 'agents', file), 'utf8').includes('at most 300 words plus that path in worker_done') || readFileSync(join(root, 'agents', file), 'utf8').includes('round block in full in worker_done'), file);
+  for (const file of agentFiles.filter((f) => f.startsWith('spec-') || f.startsWith('discover-'))) assert.match(readFileSync(join(root, 'agents', file), 'utf8'), /at most [23]00 words/, file);
 });
 
 test('the round format carries the Head line in the template and in story-format', () => {
@@ -193,9 +193,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.4.0', () => {
+test('plugin.json has version 1.5.0', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.4.0');
+  assert.equal(plugin.version, '1.5.0');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -301,4 +301,16 @@ test('specify runs the three spec agents, writes only after approval and prints 
   }
   assert.match(readFileSync(join(root, 'agents', 'spec-requirements.md'), 'utf8'), /templates\/waves\.mjs/);
   assert.match(frontmatter(join(root, 'agents', 'spec-ux.md')).skills, /orca-sdlc:ui-ux-pro-max/);
+});
+
+test('discover runs research and three directions, publishes as the only writer, and specify reuses it', () => {
+  const skill = readFileSync(join(root, 'skills', 'discover', 'SKILL.md'), 'utf8');
+  for (const part of ['orca-sdlc:discover-research', 'Launch three `orca-sdlc:discover-directions` agents in one message', 'You are the only writer of the canvas', 'templates/screens.mjs\" dc', 'Client material stays local', 'docs/discovery/<slug>.md']) assert.ok(skill.includes(part), part);
+  const directions = readFileSync(join(root, 'agents', 'discover-directions.md'), 'utf8');
+  assert.match(directions, /publish nothing: the skill renders the previews of all three directions and alone writes the canvas/);
+  assert.match(frontmatter(join(root, 'agents', 'discover-research.md')).tools, /WebSearch, WebFetch/);
+  const specify = readFileSync(join(root, 'skills', 'specify', 'SKILL.md'), 'utf8');
+  for (const part of ['Discover switch', 'Never ask again what `docs/discovery/` already decided', '--page final --page-name Final --merge', 'docs/design/screens/<flow>/']) assert.ok(specify.includes(part), part);
+  assert.match(readFileSync(join(root, 'agents', 'spec-ux.md'), 'utf8'), /build from it and redraw nothing/);
+  assert.match(readFileSync(join(root, 'agents', 'spec-review.md'), 'utf8'), /8\. No rework/);
 });

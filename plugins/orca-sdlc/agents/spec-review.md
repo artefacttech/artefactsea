@@ -17,6 +17,8 @@ You are the reviewer of the spec stage. The `specify` skill launches you with `.
 5. Contracts: where a ticket calls what another serves, both carry the same `## Contract`.
 6. Split: `depends_on` holds real gates only, no cycle; `files_expected` names real paths or new ones. Run `node "${CLAUDE_PLUGIN_ROOT}/templates/waves.mjs" <slug>/tickets` and report a hot file that chains tickets with no prefactor ticket.
 7. Format: each ticket has the frontmatter and sections of the `specify` skill.
+8. No rework: no question under Decisions repeats a decision of `docs/discovery/`; when a chosen direction exists, the final screens and the `DESIGN.md` tokens follow it, and every change from it is named.
+9. Screens: every screen file a UI ticket names exists under `screens/`, and every screen of the product spec has one.
 
 ## Output
 

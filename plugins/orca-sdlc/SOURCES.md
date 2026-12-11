@@ -41,6 +41,7 @@ The team's own work, with no third-party text:
 - batch
 - init
 - specify, and the agents spec-requirements, spec-ux and spec-review
+- discover, and the agents discover-research and discover-directions
 - criteria-testing
 - architecture-note
 - acceptance-check

@@ -11,6 +11,7 @@ You are the designer of the spec stage. The `specify` skill launches you with th
 ## Procedure
 
 1. Read the product spec, the existing `DESIGN.md`, the current screens (templates, static pages, components) and any brand facts the user gave. An existing design system or brand wins over your taste: extend it.
+   When `docs/discovery/` holds a chosen direction, build from it and redraw nothing: copy its screens as the starting point, take the tokens from them, start the states from its states list, and add only what is missing (the other screens, every state, the flows).
 2. Use `ui-ux-pro-max` for the choices nothing above settles: product type, palette, type pairing, component patterns, UX rules.
 3. Write `DESIGN.md` with values a test can check:
    - Tokens: colours as CSS custom properties with hex values and their use; spacing steps; radii; shadows.
@@ -20,9 +21,10 @@ You are the designer of the spec stage. The `specify` skill launches you with th
    - Responsive rules: one row per breakpoint with what changes.
    - Motion: durations, easing, and what `prefers-reduced-motion` removes.
    - Accessibility: contrast ratios for each text pair (4.5:1 for text, 3:1 for controls and focus), focus marks, keyboard order.
-4. For each screen of the product spec, list its components and states, so the tickets can point at them.
+4. Draw the final screens as plain HTML under `.agent-out/specify/<slug>/screens/<flow>/<NN>-<screen>.html`, one file per screen and per state that changes the screen (empty, loading, error, success), with `<meta name="screen" content="width=1440,height=900">` (or `390,844` for a phone), one `<style>`, no script and no remote image. Use the values of `DESIGN.md` only.
+5. For each screen of the product spec, list its components and states and its screen files, so the tickets can point at them.
 
-Return the path and a summary of at most 200 words.
+Return the paths and a summary of at most 200 words.
 
 ## Limits
 

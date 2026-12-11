@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0 (2026-12-11)
+
+- Discover stage: skill `discover` and the agents `discover-research` and `discover-directions`. Research of products, patterns, personas, journeys, friction and states; three design directions drawn at once as screens; published to a Claude Design canvas when the chat has the claude-artifacts tools, else local previews; the user picks once and the stage writes `docs/discovery/<slug>.md` and the chosen screens.
+- `templates/screens.mjs`: `render` makes PNG previews with a local Chrome; `dc` turns screens into canvas artboards and `canvas.json`, merging a new page into an existing canvas.
+- `specify`: switch `Discover: auto|on|off`; never asks again what discovery decided; `spec-ux` builds the final screens from the chosen direction and publishes them on the canvas page Final; approval writes `docs/design/screens/`; UI tickets name their screens; `spec-review` checks no rework and that every named screen exists.
+
 ## 1.4.0 (2026-12-11)
 
 - Spec stage before the build: skill `specify` and the agents `spec-requirements`, `spec-ux` and `spec-review`. In a normal Claude chat it turns a request, rough tickets or a rebuild target into a product spec, one `DESIGN.md` and tickets split into waves with contracts. The user answers the open questions once and approves once; an independent reviewer checks coverage, testable criteria, decisions, design, contracts, split and format. It writes `docs/specs/`, `DESIGN.md` and `docs/tickets/` after the approval and prints the batch prompt. In the pilot dry run, gaps such as missing width rules and font and colour conflicts surfaced at plan gates in the middle of the run.
