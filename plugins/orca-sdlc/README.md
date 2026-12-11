@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, seven agents and a code standard for stories run through the Orca app. Version 1.3.0.
+Claude Code plugin that standardises skills, ten agents and a code standard for stories run through the Orca app: three for the spec stage before the build and seven for the build. Version 1.4.0.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -33,6 +33,25 @@ claude plugin install orca-sdlc@artefactsea
 ```
 
 Then run `/orca-sdlc:init` once per project, in the project root. It runs the doctor, shows one screen, asks once and writes `AGENTS.md`, the ignore lines, the code standard files and the project memory folder `docs/agent-memory/` with `INDEX.md`. Run `/orca-sdlc:init --upgrade` after a new plugin version.
+
+## Specify: the stage before the build
+
+`/orca-sdlc:specify <request | ticket files | rebuild <path>>` runs in a normal Claude chat, with no Orca run. People decide here; the agents build afterwards from what it writes.
+
+```
+/orca-sdlc:specify  ->  product spec + DESIGN.md + tickets  ->  batch / dispatch  ->  merged code
+```
+
+| Step | Who | Output |
+|---|---|---|
+| Product spec and open questions | `spec-requirements` | problem, users, scope, requirements R1..Rn, questions with a recommended answer each |
+| Answers | the user, once | decisions, marked user or recommended |
+| Design, when there is UI | `spec-ux` with `ui-ux-pro-max` | one `DESIGN.md` for the app, with testable values |
+| Tickets | `spec-requirements` with `story-splitting` and `waves.mjs` | tickets with criteria, contracts, files and waves; a prefactor ticket for a hot file |
+| Review | `spec-review`, never the writer | PASS or FAIL per check: coverage, testable criteria, decisions, design, contracts, split, format |
+| Approval | the user, once | `docs/specs/<slug>.md`, `DESIGN.md`, `docs/tickets/*.md`, and the batch prompt to run them |
+
+The agents write drafts only under `.agent-out/specify/`; the chat writes the final files after the approval. The build then skips the split (one story per ticket), and each story's UI note follows `DESIGN.md`.
 
 ## Workflow
 
@@ -98,6 +117,9 @@ node story-next.mjs --stalls <stories-dir> --workers <file|-> [--among <KEY,KEY>
 | planner | Ordered plan with files and a proving test per step | Read, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | task-planning, code-standard, story-format |
 | coder | The only agent that changes code, commits and pushes | Read, Edit, Write, Bash, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | test-first-coding, ponytail, code-standard, systematic-debugging, verification-before-completion, receiving-code-review, pr-writing, story-format |
 | reviewer | Gate review of the round diff | Read, Grep, Glob, mcp__codegraph__* | claude-sonnet-5-5 | code-review, standard-review, code-standard, story-format |
+| spec-requirements | Spec stage: product spec, open questions, tickets with contracts and waves | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | story-splitting, code-standard |
+| spec-ux | Spec stage: one DESIGN.md for the app | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | ui-ux-pro-max |
+| spec-review | Spec stage: independent readiness check | Read, Grep, Glob, Bash | claude-sonnet-5-5 | story-format |
 | security | Gate security check | Read, Grep, Glob, Bash, mcp__codegraph__* | claude-sonnet-5-5 | security-scan, story-format |
 | qa | Held-out tests, then the run phase at the PR head | Read, Write, Bash, Grep, Glob | claude-sonnet-5-5 | criteria-testing, story-format |
 | po | Accepts or rejects per acceptance criterion | Read | claude-sonnet-5-5 | acceptance-check, story-format |
@@ -133,7 +155,8 @@ Agents never call other agents. The main session of a worker launches them. Code
 | retro-notes | Retro worker | Team |
 | scaffold | init, new repositories | Team |
 | audit | The user, on request | Third party (cloudflare/security-audit-skill) |
-| ui-ux-pro-max | design worker (the UI note) and coder, on stories with `ui: true` | Third party (nextlevelbuilder/ui-ux-pro-max-skill) |
+| specify | The user, before the build | Team |
+| ui-ux-pro-max | spec-ux (DESIGN.md), design worker (the UI note) and coder, on stories with `ui: true` | Third party (nextlevelbuilder/ui-ux-pro-max-skill) |
 
 `SOURCES.md` lists the repository, path, commit, licence and changes of each third-party skill.
 

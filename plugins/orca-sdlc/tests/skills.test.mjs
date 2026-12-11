@@ -30,8 +30,8 @@ function walk(dir) {
   return files;
 }
 
-test('there are 7 agents', () => {
-  assert.deepEqual(agentNames.sort(), ['architect', 'coder', 'planner', 'po', 'qa', 'reviewer', 'security']);
+test('there are 10 agents: 7 for the build and 3 for the spec stage', () => {
+  assert.deepEqual(agentNames.sort(), ['architect', 'coder', 'planner', 'po', 'qa', 'reviewer', 'security', 'spec-requirements', 'spec-review', 'spec-ux']);
 });
 
 test('every skill has frontmatter with name equal to its folder and a description', () => {
@@ -152,7 +152,9 @@ test('the Steps section is in the template and in story-format, and every spec c
   assert.ok(format.includes('- <step id> completed <UTC time> [<result path>]'));
   const report = 'return at most 300 words plus that path in worker_done';
   assert.ok(readFileSync(join(root, 'skills', 'sdlc-coordinator', 'SKILL.md'), 'utf8').includes(report), 'coordinator');
-  for (const file of agentFiles) assert.ok(readFileSync(join(root, 'agents', file), 'utf8').includes('at most 300 words plus that path in worker_done') || readFileSync(join(root, 'agents', file), 'utf8').includes('round block in full in worker_done'), file);
+  // Build agents run inside Orca workers and report through worker_done; the spec agents run as plain subagents of the specify chat.
+  for (const file of agentFiles.filter((f) => !f.startsWith('spec-'))) assert.ok(readFileSync(join(root, 'agents', file), 'utf8').includes('at most 300 words plus that path in worker_done') || readFileSync(join(root, 'agents', file), 'utf8').includes('round block in full in worker_done'), file);
+  for (const file of agentFiles.filter((f) => f.startsWith('spec-'))) assert.match(readFileSync(join(root, 'agents', file), 'utf8'), /at most [23]00 words/, file);
 });
 
 test('the round format carries the Head line in the template and in story-format', () => {
@@ -191,9 +193,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.3.0', () => {
+test('plugin.json has version 1.4.0', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.3.0');
+  assert.equal(plugin.version, '1.4.0');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -286,4 +288,17 @@ test('story-splitting and batch run the wave preview, and the script exists', ()
   for (const part of ['### 9a. Check the waves', 'templates/waves.mjs', 'prefactor story first that splits it by area', 'Split at the contract']) assert.ok(split.includes(part), part);
   const batch = readFileSync(join(root, 'skills', 'batch', 'SKILL.md'), 'utf8');
   assert.ok(batch.includes('templates/waves.mjs" .agent-out --limit <N>'));
+});
+
+test('specify runs the three spec agents, writes only after approval and prints the batch prompt', () => {
+  const skill = readFileSync(join(root, 'skills', 'specify', 'SKILL.md'), 'utf8');
+  for (const part of ['orca-sdlc:spec-requirements', 'orca-sdlc:spec-ux', 'orca-sdlc:spec-review', 'docs/specs/<slug>.md', 'docs/tickets/<KEY>-<slug>.md', 'On approval write', 'Use the orca-sdlc batch skill.', 'No Orca run', '.agent-out/specify/<slug>/']) assert.ok(skill.includes(part), part);
+  const review = frontmatter(join(root, 'agents', 'spec-review.md'));
+  assert.doesNotMatch(review.tools, /\b(Write|Edit)\b/, 'spec-review writes nothing');
+  for (const name of ['spec-requirements', 'spec-ux']) {
+    const text = readFileSync(join(root, 'agents', `${name}.md`), 'utf8');
+    assert.match(text, /\.agent-out\/specify\//, `${name} writes drafts under .agent-out/specify/`);
+  }
+  assert.match(readFileSync(join(root, 'agents', 'spec-requirements.md'), 'utf8'), /templates\/waves\.mjs/);
+  assert.match(frontmatter(join(root, 'agents', 'spec-ux.md')).skills, /orca-sdlc:ui-ux-pro-max/);
 });

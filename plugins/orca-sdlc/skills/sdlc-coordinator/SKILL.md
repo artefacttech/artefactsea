@@ -39,6 +39,8 @@ A worker that finds its change outside its line asks through `orca orchestration
 
 ## Procedure
 
+Work whose requirements or UI are still open goes through `orca-sdlc:specify` first: its tickets come here as finished stories, one story per ticket.
+
 1. **Story, once.** Read it with `orca jira issue <KEY> --json` (Orca's `orca-jira` skill) or from the user's text. Read `docs/agent-memory/INDEX.md` when it exists, then at most 5 notes that match the request. Follow `story-splitting`: Definition of Ready, the line, `architecture`, `ui`, 2 to 5 testable criteria (a bug story: 1 to 5), `files_expected`. An unclear request: follow `grill-me` with the user first. A story too large for one PR: propose the split to the user and stop. Write `.agent-out/<KEY>/story.md` from `${CLAUDE_PLUGIN_ROOT}/templates/story.md` with status `ready`, and the matching rule lines of the notes under "Knowledge used", each with its `[[note]]` link. Check the file: `story-check` with no flag.
 2. **Every turn and every wake.** Do these four things in order, then end your turn.
    1. Handle each message. A `worker_done`: do what the script printed under "on its report" for that step, which ends with the `completed` line in `## Steps`. A user's answer to a gate: append the `completed` line with the answer. A message with the subject `Stalled <KEY> <step>`, `Idle <KEY>` or `Merged <KEY>` comes from the watchdog (`orca-sdlc:watchdog`): it asks for the next two steps and nothing else. A worker's question: show it to the user, then `orca orchestration reply --id <message_id> --body-file <file>`.
