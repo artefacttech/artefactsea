@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFi
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { boardName, canvas, screenSize, toDc } from '../templates/screens.mjs';
+import { boardName, canvas, imageBoard, screenSize, toDc } from '../templates/screens.mjs';
 
 const script = join(import.meta.dirname, '..', 'templates', 'screens.mjs');
 const SCREEN = `<!doctype html><html><head><meta name="screen" content="width=1280,height=800"><link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet"><style>.x{color:#0E1737}</style><script>alert(1)</script></head><body><main class="x"><h1>Claims</h1><button>Download</button></main><script>window.y=1</script></body></html>`;
@@ -65,4 +65,21 @@ test('dc writes artboards, a Main cover and canvas.json from a screens folder', 
 test('dc refuses a page id the canvas cannot hold', () => {
   const r = spawnSync('node', [script, 'dc', '/tmp', '/tmp/x', '--page', 'bad page!', '--page-name', 'X'], { encoding: 'utf8' });
   assert.equal(r.status, 2);
+});
+
+test('image artboards show the uploaded preview at the screen size, and dc uses them with --images', () => {
+  const board = imageBoard('/_blob/abc', 'A · review', 390, 844);
+  assert.match(board, /<img src="\/_blob\/abc" alt="A · review" style="width: 390px; height: 844px; display: block">/);
+  assert.match(board, /"\$preview":\{"width":390,"height":844\}/);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-screens-')));
+  mkdirSync(join(dir, 'screens', 'A'), { recursive: true });
+  writeFileSync(join(dir, 'screens', 'A', 'review.html'), SCREEN);
+  writeFileSync(join(dir, 'map.json'), JSON.stringify({ 'A/review.html': '/_blob/xyz' }));
+  const r = spawnSync('node', [script, 'dc', join(dir, 'screens'), join(dir, 'out'), '--page', 'directions', '--page-name', 'Directions', '--images', join(dir, 'map.json')], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const art = readFileSync(join(dir, 'out', 'project', 'A-review.dc.html'), 'utf8');
+  assert.ok(art.includes('/_blob/xyz'));
+  assert.doesNotMatch(art, /<main class="x">/, 'the image board carries no screen HTML');
+  writeFileSync(join(dir, 'empty.json'), '{}');
+  assert.equal(spawnSync('node', [script, 'dc', join(dir, 'screens'), join(dir, 'out2'), '--page', 'd', '--page-name', 'D', '--images', join(dir, 'empty.json')], { encoding: 'utf8' }).status, 2);
 });

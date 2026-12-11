@@ -2,7 +2,9 @@
 // Screens for the discover and specify stages. Agents write plain HTML screens; this script
 //   render: screenshots each screen with a local Chrome (headless, file:// only) into <name>.png
 //   dc:     turns the screens into Claude Design canvas artboards (project/<Name>.dc.html) and
-//           project/canvas.json, one row per group (a design direction or a flow), on one page
+//           project/canvas.json, one row per group (a design direction or a flow), on one page.
+//           With --images <map.json> each artboard shows the screen's uploaded preview image: the
+//           publishing chat must read every file it publishes, and a picture is read by looking at it.
 // It calls no network itself and never publishes: the specify or discover chat publishes the folder.
 // Screen convention: <dir>/<group>/<name>.html, optional <meta name="screen" content="width=1440,height=900">.
 //
@@ -14,7 +16,8 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const USAGE = `usage: node screens.mjs render <screens-dir>
-       node screens.mjs dc <screens-dir> <out-root> --page <id> --page-name <name> [--title <canvas title>] [--merge <canvas.json>] [--note <group>=<text> ...]
+       node screens.mjs dc <screens-dir> <out-root> --page <id> --page-name <name> [--title <canvas title>] [--merge <canvas.json>] [--note <group>=<text> ...] [--images <map.json>]
+       map.json: {"<group>/<name>.html": "/_blob/<id>", ...}, the url upload_asset returned for each screen's PNG
        <screens-dir> holds one folder per group (a direction or a flow) with <name>.html screens.`;
 
 class UsageError extends Error {}
@@ -32,6 +35,12 @@ export function groups(dir) {
 }
 
 // A canvas path segment starts with a letter, digit or _, then only those and . - ; stems are unique.
+// An artboard that shows a screen's uploaded preview image at the screen's size.
+export function imageBoard(url, title, w, h) {
+  const safe = String(url).replace(/"/g, '');
+  return toDc(`<html><head><meta name="screen" content="width=${w},height=${h}"></head><body><div style="width: ${w}px; height: ${h}px; overflow: hidden; background: #ffffff"><img src="${safe}" alt="${title.replace(/"/g, '')}" style="width: ${w}px; height: ${h}px; display: block"></div></body></html>`, title);
+}
+
 export function boardName(group, file) {
   const stem = `${group}-${basename(file, '.html')}`.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^[^A-Za-z0-9_]+/, '');
   return `${stem}.dc.html`;
@@ -133,8 +142,11 @@ function dc(dir, outRoot, opts) {
       const html = readFileSync(file, 'utf8');
       const path = boardName(group, file);
       const title = `${group} · ${basename(file, '.html')}`;
-      writeFileSync(join(proj, path), toDc(html, title));
-      return { path, title, ...screenSize(html) };
+      const size = screenSize(html);
+      const url = opts.imageMap?.[`${group}/${basename(file)}`];
+      if (opts.imageMap && !url) throw new UsageError(`--images has no url for ${group}/${basename(file)}`);
+      writeFileSync(join(proj, path), url ? imageBoard(url, title, size.w, size.h) : toDc(html, title));
+      return { path, title, ...size };
     });
     rows.push({ group, boards });
   }
@@ -160,6 +172,7 @@ function main() {
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (['--page', '--page-name', '--title', '--merge'].includes(a)) opts[a.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = rest[++i];
+    else if (a === '--images') opts.imageMap = JSON.parse(readFileSync(rest[++i], 'utf8'));
     else if (a === '--note') { const [g, ...t] = String(rest[++i]).split('='); opts.notes[g] = t.join('='); }
     else if (a.startsWith('--')) throw new UsageError(`unknown flag ${a}`);
     else pos.push(a);

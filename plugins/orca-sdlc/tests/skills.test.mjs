@@ -305,7 +305,7 @@ test('specify runs the three spec agents, writes only after approval and prints 
 
 test('discover runs research and three directions, publishes as the only writer, and specify reuses it', () => {
   const skill = readFileSync(join(root, 'skills', 'discover', 'SKILL.md'), 'utf8');
-  for (const part of ['orca-sdlc:discover-research', 'Launch three `orca-sdlc:discover-directions` agents in one message', 'You are the only writer of the canvas', 'templates/screens.mjs\" dc', 'Client material stays local', 'docs/discovery/<slug>.md']) assert.ok(skill.includes(part), part);
+  for (const part of ['orca-sdlc:discover-research', 'Launch three `orca-sdlc:discover-directions` agents in one message', 'You are the only writer of the canvas', 'templates/screens.mjs\" dc', 'Client material stays local', 'docs/discovery/<slug>.md', 'you may publish only what you have read', '--images .agent-out/discover/<slug>/images.json']) assert.ok(skill.includes(part), part);
   const directions = readFileSync(join(root, 'agents', 'discover-directions.md'), 'utf8');
   assert.match(directions, /publish nothing: the skill renders the previews of all three directions and alone writes the canvas/);
   assert.match(frontmatter(join(root, 'agents', 'discover-research.md')).tools, /WebSearch, WebFetch/);
