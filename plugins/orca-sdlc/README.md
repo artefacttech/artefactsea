@@ -1,6 +1,6 @@
 # orca-sdlc
 
-Claude Code plugin that standardises skills, ten agents and a code standard for stories run through the Orca app: three for the spec stage before the build and seven for the build. Version 1.4.0.
+Claude Code plugin that standardises skills, twelve agents and a code standard for stories run through the Orca app: two for the discover stage and three for the spec stage before the build, and seven for the build. Version 1.5.0.
 
 A coordinator chat in the main checkout takes one story through design, test-first coding and a QC gate (reviewer, security and QA in parallel, then PO) to a pull request. A person merges it. Ready stories can start on a schedule, a watchdog wakes stalled runs, and a finished story removes its own worktrees.
 
@@ -34,6 +34,20 @@ claude plugin install orca-sdlc@artefactsea
 
 Then run `/orca-sdlc:init` once per project, in the project root. It runs the doctor, shows one screen, asks once and writes `AGENTS.md`, the ignore lines, the code standard files and the project memory folder `docs/agent-memory/` with `INDEX.md`. Run `/orca-sdlc:init --upgrade` after a new plugin version.
 
+## Discover: the optional design stage
+
+`/orca-sdlc:discover <brief>` runs in a normal Claude chat. It decides the look once, before `specify`:
+
+| Step | Who | Output |
+|---|---|---|
+| Questions | the user, once | who uses it, platforms, brand, references, client work or not |
+| Research | `discover-research` (web) | products and patterns, personas, journeys with friction, states, key screens, three angles |
+| Directions | three `discover-directions` at once, each checking its screens with `design-critique` | the same 3 to 4 key screens per direction, as HTML with PNG previews |
+| Publish | the chat, the only writer | a Claude Design canvas, page Directions (when the chat has the claude-artifacts tools and the work is no client's), else the local previews |
+| Pick | the user, once | `docs/discovery/<slug>.md` and the chosen screens |
+
+`templates/screens.mjs` renders previews with a local Chrome and turns screens into canvas artboards. `screens.mjs check` runs Impeccable's detector (`impeccable detect`) on the screens when Impeccable is installed in the project, in `~/.claude/skills/impeccable/` or on PATH, and prints `skipped` otherwise. `specify` runs `discover` first under `Discover: on`, skips it under `off`, and under `auto` (the default) asks once when the work has UI and the project has no `DESIGN.md` and no `docs/discovery/`. The canvas tools exist only in a chat connected to claude.ai: Orca workers and `claude -p` sessions have none, so the build reads the exported screens in the repository.
+
 ## Specify: the stage before the build
 
 `/orca-sdlc:specify <request | ticket files | rebuild <path>>` runs in a normal Claude chat, with no Orca run. People decide here; the agents build afterwards from what it writes.
@@ -44,11 +58,11 @@ Then run `/orca-sdlc:init` once per project, in the project root. It runs the do
 
 | Step | Who | Output |
 |---|---|---|
-| Product spec and open questions | `spec-requirements` | problem, users, scope, requirements R1..Rn, questions with a recommended answer each |
-| Answers | the user, once | decisions, marked user or recommended |
-| Design, when there is UI | `spec-ux` with `ui-ux-pro-max` | one `DESIGN.md` for the app, with testable values |
+| Product spec and open questions | `spec-requirements` with `spec-clarify` | problem, users, scope, requirements R1..Rn; at most 5 questions with a recommended answer each, and every other gap as an assumption with its default |
+| Answers | the user, once | decisions, marked user, recommended, discover or assumed, written into the requirements they change |
+| Design, when there is UI | `spec-ux` with `ui-ux-pro-max` and `design-critique` | one `DESIGN.md` for the app, with testable values, and final screens checked with the heuristics, the craft floor and Impeccable's detector |
 | Tickets | `spec-requirements` with `story-splitting` and `waves.mjs` | tickets with criteria, contracts, files and waves; a prefactor ticket for a hot file |
-| Review | `spec-review`, never the writer | PASS or FAIL per check: coverage, testable criteria, decisions, design, contracts, split, format |
+| Review | `spec-review`, never the writer | PASS or FAIL per check: coverage, testable criteria, decisions, design, contracts, split, format, consistency across the files (`spec-analyze`) and design quality (`design-critique`) |
 | Approval | the user, once | `docs/specs/<slug>.md`, `DESIGN.md`, `docs/tickets/*.md`, and the batch prompt to run them |
 
 The agents write drafts only under `.agent-out/specify/`; the chat writes the final files after the approval. The build then skips the split (one story per ticket), and each story's UI note follows `DESIGN.md`.
@@ -117,9 +131,11 @@ node story-next.mjs --stalls <stories-dir> --workers <file|-> [--among <KEY,KEY>
 | planner | Ordered plan with files and a proving test per step | Read, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | task-planning, code-standard, story-format |
 | coder | The only agent that changes code, commits and pushes | Read, Edit, Write, Bash, Grep, Glob, mcp__codegraph__* | claude-opus-5-5 | test-first-coding, ponytail, code-standard, systematic-debugging, verification-before-completion, receiving-code-review, pr-writing, story-format |
 | reviewer | Gate review of the round diff | Read, Grep, Glob, mcp__codegraph__* | claude-sonnet-5-5 | code-review, standard-review, code-standard, story-format |
-| spec-requirements | Spec stage: product spec, open questions, tickets with contracts and waves | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | story-splitting, code-standard |
-| spec-ux | Spec stage: one DESIGN.md for the app | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | ui-ux-pro-max |
-| spec-review | Spec stage: independent readiness check | Read, Grep, Glob, Bash | claude-sonnet-5-5 | story-format |
+| spec-requirements | Spec stage: product spec, open questions, tickets with contracts and waves | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | story-splitting, code-standard, spec-clarify |
+| spec-ux | Spec stage: one DESIGN.md for the app | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | ui-ux-pro-max, design-critique |
+| spec-review | Spec stage: independent readiness check | Read, Grep, Glob, Bash | claude-sonnet-5-5 | story-format, spec-analyze, design-critique |
+| discover-research | Discover stage: products, patterns, personas, journeys, states, three angles | Read, Grep, Glob, Write (drafts only), WebSearch, WebFetch | claude-sonnet-5-5 | ui-ux-pro-max |
+| discover-directions | Discover stage: one design direction as screens; three run at once | Read, Grep, Glob, Write (drafts only), Bash | claude-opus-5-5 | ui-ux-pro-max, design-critique |
 | security | Gate security check | Read, Grep, Glob, Bash, mcp__codegraph__* | claude-sonnet-5-5 | security-scan, story-format |
 | qa | Held-out tests, then the run phase at the PR head | Read, Write, Bash, Grep, Glob | claude-sonnet-5-5 | criteria-testing, story-format |
 | po | Accepts or rejects per acceptance criterion | Read | claude-sonnet-5-5 | acceptance-check, story-format |
@@ -155,8 +171,12 @@ Agents never call other agents. The main session of a worker launches them. Code
 | retro-notes | Retro worker | Team |
 | scaffold | init, new repositories | Team |
 | audit | The user, on request | Third party (cloudflare/security-audit-skill) |
+| discover | The user, before specify, for a new product or a redesign | Team |
 | specify | The user, before the build | Team |
 | ui-ux-pro-max | spec-ux (DESIGN.md), design worker (the UI note) and coder, on stories with `ui: true` | Third party (nextlevelbuilder/ui-ux-pro-max-skill) |
+| design-critique | discover-directions and spec-ux (self-check), spec-review (independent check) | Third party (pbakaus/impeccable, method only) |
+| spec-clarify | spec-requirements, specify (the questions) | Third party (github/spec-kit, method only) |
+| spec-analyze | spec-review | Third party (github/spec-kit, method only) |
 
 `SOURCES.md` lists the repository, path, commit, licence and changes of each third-party skill.
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 (2026-12-11)
+
+- Discover stage: skill `discover` and the agents `discover-research` and `discover-directions`. Research of products, patterns, personas, journeys, friction and states; three design directions drawn at once as screens; published to a Claude Design canvas when the chat has the claude-artifacts tools, else local previews; the user picks once and the stage writes `docs/discovery/<slug>.md` and the chosen screens.
+- `templates/screens.mjs`: `render` makes PNG previews with a local Chrome; `dc` turns screens into canvas artboards and `canvas.json`, merging a new page into an existing canvas.
+- Desktop screens by default: `discover` and `spec-ux` draw phone screens only when the user asks for a phone view; `DESIGN.md`'s responsive rules cover the other widths.
+- `screens.mjs render` draws a screen narrower than 500px (a phone) in an iframe of its own width. Headless Chrome lays a page out at least 500px wide, so the first live run's 390px previews were drawn at 500px and cut, and all three directions looked as if they overflowed sideways.
+- Design and spec checks from the most-starred skill repositories, written in our words with provenance and licences: `design-critique` (pbakaus/impeccable: heuristics, craft floor, refuse list, detector), `spec-clarify` and `spec-analyze` (github/spec-kit: clarify and analyze). `discover-directions` and `spec-ux` check their screens before they return; `spec-review` adds a consistency pass across the product spec, `DESIGN.md`, screens and tickets, and a design-quality pass. `specify` asks at most 5 questions and shows every other gap as an assumption marked `assumed`. In the first live run `spec-review` passed final screens on which Impeccable's detector found 20 findings, low-contrast text among them, and the product spec asked 9 questions.
+- `screens.mjs check`: runs Impeccable's detector on the screens when it is installed and prints one line per distinct finding per screen and a total; prints `skipped` when it is not installed.
+- `specify`: switch `Discover: auto|on|off`; never asks again what discovery decided; `spec-ux` builds the final screens from the chosen direction and publishes them on the canvas page Final; approval writes `docs/design/screens/`; UI tickets name their screens; `spec-review` checks no rework and that every named screen exists.
+
 ## 1.4.0 (2026-12-11)
 
 - Spec stage before the build: skill `specify` and the agents `spec-requirements`, `spec-ux` and `spec-review`. In a normal Claude chat it turns a request, rough tickets or a rebuild target into a product spec, one `DESIGN.md` and tickets split into waves with contracts. The user answers the open questions once and approves once; an independent reviewer checks coverage, testable criteria, decisions, design, contracts, split and format. It writes `docs/specs/`, `DESIGN.md` and `docs/tickets/` after the approval and prints the batch prompt. In the pilot dry run, gaps such as missing width rules and font and colour conflicts surfaced at plan gates in the middle of the run.
