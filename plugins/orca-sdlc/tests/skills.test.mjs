@@ -332,3 +332,31 @@ test('screens are desktop by default; discover and spec-ux draw a phone screen o
   assert.ok(ux.includes('Draw phone screens (`390,844`) only when the product spec or the user asks for them'));
   assert.doesNotMatch(ux, /or `390,844` for a phone\)/);
 });
+
+test('design-critique, spec-clarify and spec-analyze are wired, with provenance, licences and sources', () => {
+  const wired = [['discover-directions', 'design-critique'], ['spec-ux', 'design-critique'], ['spec-review', 'design-critique'], ['spec-review', 'spec-analyze'], ['spec-requirements', 'spec-clarify']];
+  for (const [agent, skill] of wired) assert.match(frontmatter(join(root, 'agents', `${agent}.md`)).skills, new RegExp(`orca-sdlc:${skill}\\b`), `${agent} loads ${skill}`);
+  for (const agent of ['discover-directions', 'spec-ux', 'spec-review']) assert.ok(readFileSync(join(root, 'agents', `${agent}.md`), 'utf8').includes('templates/screens.mjs" check'), `${agent} runs the design check`);
+  const sources = readFileSync(join(root, 'SOURCES.md'), 'utf8');
+  const origin = {
+    'design-critique': ['https://github.com/pbakaus/impeccable', 'b1f13fb119aae2a19c84545bc2f57d71c6cd2a20', 'licenses/pbakaus-impeccable-LICENSE'],
+    'spec-clarify': ['https://github.com/github/spec-kit', '425e9b14305d3e19547f36b9371c849c96fe6a74', 'licenses/github-spec-kit-LICENSE'],
+    'spec-analyze': ['https://github.com/github/spec-kit', '425e9b14305d3e19547f36b9371c849c96fe6a74', 'licenses/github-spec-kit-LICENSE'],
+  };
+  for (const [skill, [repo, commit, licence]] of Object.entries(origin)) {
+    const text = readFileSync(join(root, 'skills', skill, 'SKILL.md'), 'utf8');
+    for (const part of ['## Provenance', repo, commit, licence]) assert.ok(text.includes(part), `${skill}: ${part}`);
+    assert.ok(existsSync(join(root, licence)), licence);
+    assert.ok(sources.includes(`| ${skill} | ${repo} |`), `SOURCES.md row for ${skill}`);
+  }
+  const clarify = readFileSync(join(root, 'skills', 'spec-clarify', 'SKILL.md'), 'utf8');
+  assert.match(clarify, /at most 5 questions/i);
+  assert.match(clarify, /\(assumed\)/);
+  assert.match(clarify, /leaves to a person, such as editing an existing test or adding a dependency, is always one of the questions and never an assumption/);
+  const specify = readFileSync(join(root, 'skills', 'specify', 'SKILL.md'), 'utf8');
+  assert.match(specify, /\(user \| recommended \| discover \| assumed\)/);
+  assert.match(specify, /at most 5/);
+  const review = readFileSync(join(root, 'agents', 'spec-review.md'), 'utf8');
+  for (const part of ['10. Consistency', '11. Design quality']) assert.ok(review.includes(part), part);
+  assert.match(readFileSync(join(root, 'agents', 'spec-requirements.md'), 'utf8'), /spec-clarify/);
+});

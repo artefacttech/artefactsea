@@ -5,19 +5,22 @@
 //           project/canvas.json, one row per group (a design direction or a flow), on one page.
 //           With --images <map.json> each artboard shows the screen's uploaded preview image: the
 //           publishing chat must read every file it publishes, and a picture is read by looking at it.
+//   check:  runs Impeccable's detector (`impeccable detect`) on each screen when it is installed, and
+//           prints its findings per screen. Without the detector it prints `skipped` and exits 0.
 // It calls no network itself and never publishes: the specify or discover chat publishes the folder.
 // Screen convention: <dir>/<group>/<name>.html, optional <meta name="screen" content="width=1440,height=900">.
 //
-// Exit 0: done. Exit 1: a screen failed. Exit 2: usage error.
+// Exit 0: done (check: findings included). Exit 1: a screen or the detector failed. Exit 2: usage error.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, join, relative, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const USAGE = `usage: node screens.mjs render <screens-dir>
        node screens.mjs dc <screens-dir> <out-root> --page <id> --page-name <name> [--title <canvas title>] [--merge <canvas.json>] [--note <group>=<text> ...] [--images <map.json>]
+       node screens.mjs check <screens-dir or screen.html> ...   (SCREENS_DETECTOR names the detector)
        map.json: {"<group>/<name>.html": "/_blob/<id>", ...}, the url upload_asset returned for each screen's PNG
        <screens-dir> holds one folder per group (a direction or a flow) with <name>.html screens.`;
 
@@ -187,6 +190,72 @@ function dc(dir, outRoot, opts) {
   console.log(`${Object.keys(c.boards).length} artboards in ${join(proj, 'canvas.json')}; this call wrote ${rows.flatMap((r) => r.boards).length} on page ${opts.page}`);
 }
 
+// Impeccable's detector: SCREENS_DETECTOR when set (and then only it), else the project's copy, the
+// user's copy, then an `impeccable` on PATH. Null when none is executable. The name differs from the
+// launcher's own IMPECCABLE_BIN, which names the engine binary: pointing that at the launcher loops.
+export function findDetector({ env = process.env, home = homedir(), cwd = process.cwd() } = {}) {
+  const runnable = (p) => {
+    try { accessSync(p, constants.X_OK); return statSync(p).isFile(); } catch { return false; }
+  };
+  if (env.SCREENS_DETECTOR) return runnable(env.SCREENS_DETECTOR) ? env.SCREENS_DETECTOR : null;
+  const tail = ['.claude', 'skills', 'impeccable', 'scripts', 'impeccable'];
+  const paths = [join(cwd, ...tail), join(home, ...tail), ...String(env.PATH ?? '').split(delimiter).filter(Boolean).map((d) => join(d, 'impeccable'))];
+  return paths.find(runnable) ?? null;
+}
+
+function htmlFiles(target) {
+  if (!existsSync(target)) throw new UsageError(`${target} does not exist`);
+  if (!statSync(target).isDirectory()) return target.endsWith('.html') ? [resolve(target)] : [];
+  return readdirSync(target, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap((e) => (e.isDirectory() ? htmlFiles(join(target, e.name)) : e.name.endsWith('.html') ? [resolve(target, e.name)] : []));
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+export function summarize({ version, base, files, findings }) {
+  const lines = [`design check: Impeccable detector ${version} on ${files.length} screens`];
+  let flagged = 0, total = 0, advisories = 0;
+  for (const file of files) {
+    const mine = findings.filter((f) => resolve(f.file ?? '') === file);
+    const adv = mine.filter((f) => f.advisory).length;
+    const name = relative(base, file) || basename(file);
+    if (!mine.length) { lines.push(`${name}: clean`); continue; }
+    flagged++; total += mine.length - adv; advisories += adv;
+    lines.push(`${name}: ${plural(mine.length - adv, 'finding')}, ${plural(adv, 'advisory').replace(/advisorys$/, 'advisories')}`);
+    // One line per distinct finding: a rule that hits eight identical rows prints once, with its count.
+    const seen = new Map();
+    for (const f of mine) {
+      const snippet = String(f.snippet ?? f.description ?? '').replace(/\s+/g, ' ');
+      const line = `  ${f.advisory ? 'advisory' : f.severity ?? 'finding'} ${f.antipattern}: ${snippet.length > 160 ? `${snippet.slice(0, 157)}...` : snippet}`;
+      seen.set(line, (seen.get(line) ?? 0) + 1);
+    }
+    for (const [line, n] of seen) lines.push(n > 1 ? `${line} (${n} times)` : line);
+  }
+  lines.push(`total: ${plural(total, 'finding')} and ${plural(advisories, 'advisory').replace(/advisorys$/, 'advisories')} in ${flagged} of ${files.length} screens`);
+  return lines.join('\n');
+}
+
+export function check(targets) {
+  const files = targets.flatMap(htmlFiles);
+  if (!files.length) throw new UsageError(`no .html screen in ${targets.join(' ')}`);
+  const bin = findDetector();
+  if (!bin) {
+    console.log("design check: skipped, Impeccable's detector is not installed (https://github.com/pbakaus/impeccable). Check the screens by hand with the design-critique skill.");
+    return 0;
+  }
+  const version = spawnSync(bin, ['--version'], { encoding: 'utf8' }).stdout?.trim() || 'unknown';
+  // --no-config: the result depends on the screens alone, never on the caller's folder or ignore rules.
+  const r = spawnSync(bin, ['detect', '--json', '--no-config', ...files], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0 && r.status !== 2) {
+    console.error(`design check: the detector failed (exit ${r.status}): ${(r.stderr || r.error?.message || '').trim().slice(0, 500)}`);
+    return 1;
+  }
+  const findings = r.stdout.trim() ? JSON.parse(r.stdout) : [];
+  const base = targets.length === 1 && statSync(targets[0]).isDirectory() ? resolve(targets[0]) : process.cwd();
+  console.log(summarize({ version, base, files, findings }));
+  return 0;
+}
+
 function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const opts = { notes: {} };
@@ -200,6 +269,7 @@ function main() {
     else pos.push(a);
   }
   if (cmd === 'render' && pos.length === 1) process.exit(render(pos[0]) ? 1 : 0);
+  if (cmd === 'check' && pos.length >= 1) process.exit(check(pos));
   if (cmd === 'dc' && pos.length === 2) {
     if (!opts.page || !opts.pageName) throw new UsageError('dc needs --page <id> and --page-name <name>');
     if (!/^[A-Za-z0-9_-]{1,40}$/.test(opts.page)) throw new UsageError('--page: 1 to 40 of A-Z a-z 0-9 _ -');

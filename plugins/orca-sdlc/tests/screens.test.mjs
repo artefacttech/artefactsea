@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
-import { boardName, canvas, frameHtml, groups, imageBoard, MIN_WINDOW, screenSize, toDc } from '../templates/screens.mjs';
+import { boardName, canvas, findDetector, frameHtml, groups, imageBoard, MIN_WINDOW, screenSize, summarize, toDc } from '../templates/screens.mjs';
 
 const script = join(import.meta.dirname, '..', 'templates', 'screens.mjs');
 const SCREEN = `<!doctype html><html><head><meta name="screen" content="width=1280,height=800"><link href="https://fonts.googleapis.com/css2?family=Geist" rel="stylesheet"><style>.x{color:#0E1737}</style><script>alert(1)</script></head><body><main class="x"><h1>Claims</h1><button>Download</button></main><script>window.y=1</script></body></html>`;
@@ -124,4 +124,81 @@ test('a screen variant follows its screen: 03-review, then 03-review-1024, then 
   mkdirSync(join(dir, 'claim'));
   for (const f of ['04-ready.html', '03-review-1024.html', '03-review.html', 'notes.md']) writeFileSync(join(dir, 'claim', f), '<html></html>');
   assert.deepEqual(groups(dir)[0].screens.map((f) => f.split('/').pop()), ['03-review.html', '03-review-1024.html', '04-ready.html']);
+});
+
+// A stand-in for Impeccable's detector: prints its version, or two findings for the first screen and exits 2.
+function fakeDetector(dir) {
+  const bin = join(dir, 'impeccable');
+  writeFileSync(bin, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo 9.9.9; exit 0; fi
+[ "$1" = detect ] && [ "$2" = --json ] && [ "$3" = --no-config ] || { echo "bad args: $*" >&2; exit 1; }
+f="$4"
+printf '[{"antipattern":"low-contrast","severity":"warning","file":"%s","snippet":"2.1:1 (need 4.5:1)"},{"antipattern":"repeating-stripes-gradient","severity":"advisory","advisory":true,"file":"%s","snippet":"decorative stripes"}]' "$f" "$f"
+exit 2
+`);
+  chmodSync(bin, 0o755);
+  return bin;
+}
+
+test('findDetector takes SCREENS_DETECTOR, then the project copy, then the user copy, then PATH', () => {
+  const t = mkdtempSync(join(tmpdir(), 'det-'));
+  const make = (p) => { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, '#!/bin/sh\n'); chmodSync(p, 0o755); return p; };
+  const proj = join(t, 'proj'), home = join(t, 'home'), bin = join(t, 'bin');
+  assert.equal(findDetector({ env: { PATH: bin }, home, cwd: proj }), null);
+  const onPath = make(join(bin, 'impeccable'));
+  assert.equal(findDetector({ env: { PATH: bin }, home, cwd: proj }), onPath);
+  const user = make(join(home, '.claude', 'skills', 'impeccable', 'scripts', 'impeccable'));
+  assert.equal(findDetector({ env: { PATH: bin }, home, cwd: proj }), user);
+  const project = make(join(proj, '.claude', 'skills', 'impeccable', 'scripts', 'impeccable'));
+  assert.equal(findDetector({ env: { PATH: bin }, home, cwd: proj }), project);
+  assert.equal(findDetector({ env: { PATH: bin, SCREENS_DETECTOR: onPath }, home, cwd: proj }), onPath);
+  assert.equal(findDetector({ env: { PATH: bin, SCREENS_DETECTOR: join(t, 'missing') }, home, cwd: proj }), null, 'a set SCREENS_DETECTOR is the only place looked at');
+});
+
+test('summarize counts findings and advisories per screen, and lists clean screens', () => {
+  const out = summarize({ version: '9.9.9', base: '/s', files: ['/s/a/01-x.html', '/s/a/02-y.html', '/s/b/03-z.html'], findings: [
+    { antipattern: 'low-contrast', severity: 'warning', file: '/s/a/01-x.html', snippet: '2.1:1' },
+    { antipattern: 'stripes', severity: 'advisory', advisory: true, file: '/s/a/01-x.html', snippet: 's'.repeat(300) },
+    { antipattern: 'cramped-padding', severity: 'warning', file: '/s/b/03-z.html', snippet: '<li>' },
+    { antipattern: 'cramped-padding', severity: 'warning', file: '/s/b/03-z.html', snippet: '<li>' },
+  ] });
+  assert.match(out, /^design check: Impeccable detector 9\.9\.9 on 3 screens$/m);
+  assert.match(out, /^a\/01-x\.html: 1 finding, 1 advisory$/m);
+  assert.match(out, /^  warning low-contrast: 2\.1:1$/m);
+  assert.match(out, /^  advisory stripes: s{157}\.\.\.$/m);
+  assert.match(out, /^a\/02-y\.html: clean$/m);
+  assert.match(out, /^b\/03-z\.html: 2 findings, 0 advisories$/m);
+  assert.match(out, /^  warning cramped-padding: <li> \(2 times\)$/m, 'identical findings print once with a count');
+  assert.match(out, /^total: 3 findings and 1 advisory in 2 of 3 screens$/m);
+});
+
+test('check runs the detector on every screen and exits 0 with its findings', () => {
+  const t = mkdtempSync(join(tmpdir(), 'chk-'));
+  const dir = join(t, 'screens');
+  mkdirSync(join(dir, 'claim'), { recursive: true });
+  writeFileSync(join(dir, 'claim', '01-start.html'), SCREEN);
+  writeFileSync(join(dir, 'claim', 'README.md'), '# not a screen');
+  const r = spawnSync(process.execPath, [script, 'check', dir], { encoding: 'utf8', env: { ...process.env, SCREENS_DETECTOR: fakeDetector(t) } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Impeccable detector 9\.9\.9 on 1 screens/);
+  assert.match(r.stdout, /claim\/01-start\.html: 1 finding, 1 advisory/);
+  assert.match(r.stdout, /total: 1 finding and 1 advisory in 1 of 1 screens/);
+});
+
+test('check says skipped and exits 0 when no detector is installed', () => {
+  const t = mkdtempSync(join(tmpdir(), 'chk-'));
+  mkdirSync(join(t, 's'));
+  writeFileSync(join(t, 's', '01-a.html'), SCREEN);
+  const r = spawnSync(process.execPath, [script, 'check', join(t, 's')], { encoding: 'utf8', env: { ...process.env, SCREENS_DETECTOR: join(t, 'none') } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^design check: skipped, Impeccable's detector is not installed/m);
+});
+
+const realDetector = findDetector({ env: { PATH: process.env.PATH } });
+test('check finds low-contrast text with the installed detector', { skip: !realDetector && 'Impeccable is not installed' }, () => {
+  const t = mkdtempSync(join(tmpdir(), 'chk-'));
+  writeFileSync(join(t, '01-grey.html'), '<!doctype html><html><head><style>body{background:#888;margin:0}p{color:#777;font-size:14px;padding:24px}</style></head><body><main><p>Total claimed SGD 1,284.50 across 12 receipts.</p></main></body></html>');
+  const r = spawnSync(process.execPath, [script, 'check', t], { encoding: 'utf8', env: { ...process.env, SCREENS_DETECTOR: realDetector } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /low-contrast/);
 });
