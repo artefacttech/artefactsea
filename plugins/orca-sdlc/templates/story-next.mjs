@@ -210,6 +210,11 @@ function describe(kind, n, c) {
       };
     }
     case 'plan-gate':
+      if (c.auto) return {
+        id: 'plan-gate', workers: [],
+        action: `Autonomous (${c.auto}): answer the plan gate yourself by the rule of the reference (plan-gate, autonomous). Per open decision take the option the story's words describe${c.auto === 'on' ? '; else the recommended option, unless it edits or deletes an existing test the story does not allow, adds a dependency, an outside service, a secret or a cost, deletes data, or goes against the story\'s words. When every option of a decision does one of these, park the story: \`story-check --to needs-human\`, set status \`needs-human\` and write the decision under "Needs human"' : '; else the recommended option'}. Write one line per decision under "Assumptions" in the story-format form, tagged: \`- A<n> <UTC time>: [auto] plan decision <n>: <question> Assumed: <option>. Why: <rule>. If wrong: <what changes>. State: open\`. ${again}`,
+        log: completed('plan-gate', 'approve (autonomous: <n> = <option>, ...)'),
+      };
       return {
         id: 'plan-gate', workers: [],
         action: `Run \`orca orchestration gate-create --question "Approve the plan for ${key}?" --options '["approve","revise"]'\` and show the user the Plan (reference: plan-gate). End the turn.`,
@@ -265,10 +270,15 @@ function describe(kind, n, c) {
     case 'needs-human':
       return {
         id: 'needs-human', workers: [],
-        action: `\`story-check --to needs-human\` and set status \`needs-human\`. Write the "Needs human" line (Question, Recommended, Other options). Run \`orca orchestration task-update --status blocked\` and ask the user (reference: needs-human). End the turn.`,
+        action: `\`story-check --to needs-human\` and set status \`needs-human\`. Write the "Needs human" line (Question, Recommended, Other options). Run \`orca orchestration task-update --status blocked\` and ask the user (reference: needs-human).${c.auto ? ' Autonomous run: the story is parked; report it to the batch in worker_done and stop working on it. Stories that do not depend on it go on.' : ''} End the turn.`,
         log: started('needs-human', false),
       };
     case 'merge-gate':
+      if (c.auto) return {
+        id: 'merge-gate', workers: [],
+        action: `Autonomous (${c.auto}): \`story-check --to pr-open --action merge-gate --head ${c.head}\` and set status \`pr-open\`. Then \`story-check --action auto-merge --default-branch <branch> --head ${c.head}\` with the branch from \`gh repo view --json defaultBranchRef -q .defaultBranchRef.name\`. On exit 0: \`gh pr merge ${pr} --squash --match-head-commit ${c.head}\`, append \`${completed('merge-gate', 'merge (autonomous)')}\`, and run story-next with \`--pr-state merged\` in the same turn. On exit 1: merge nothing, \`story-check --to needs-human\`, set status \`needs-human\` and write the refusal under "Needs human" (reference: merge-gate, autonomous).`,
+        log: completed('merge-gate', 'merge (autonomous)'),
+      };
       return {
         id: 'merge-gate', workers: [],
         action: `\`story-check --to pr-open --action merge-gate --head ${c.head}\` and set status \`pr-open\`. Run \`orca orchestration task-create "Merge ${key}"\`, then \`orca orchestration gate-create --task <mergeTask> --question "Is PR ${key} ready to merge?" --options '["merge","revise"]'\`. Summarise for the user: the PR link, the last round block, \`loop_count\` and each open assumption (reference: merge-gate).${c.ui ? ' Add the [UI] lines of the reference: the running app, the screenshot report and the browser tab.' : ''} End the turn. Never merge.`,
@@ -277,6 +287,12 @@ function describe(kind, n, c) {
         onReport: `On the user's answer, append \`${completed('merge-gate', 'merge|revise')}\`. ${again}`,
       };
     case 'wait-merge':
+      if (c.auto) return {
+        id: 'wait-merge', workers: [],
+        action: `Autonomous (${c.auto}): read \`gh pr view ${pr} --json state,mergedAt\`. MERGED: run story-next with \`--pr-state merged\` in the same turn. OPEN: do the autonomous merge of the merge-gate step again.`,
+        log: started('wait-merge', false),
+        onReport: `Pass the state as --pr-state.`,
+      };
       return {
         id: 'wait-merge', workers: [],
         action: `Say in one line: "Merge PR ${pr} on the host; I continue when it is merged". End the turn. Never merge, and never ask a worker to merge.`,
@@ -290,7 +306,7 @@ function describe(kind, n, c) {
         id: 'retro', workers: [`retro-${key}`],
         action: `\`story-check --to merged\` and set status \`merged\`. Mark every other \`pr-open\` story of this repository \`stale\` (\`story-check --to stale\` on its file). Write the spec ${dir}/retro.md (reference: retro) and start worker retro-${key} from the base: \`${cmd}\`. The worker follows \`orca-sdlc:retro-notes\`. Record the dispatch id, then \`orca orchestration worker-release --dispatch <id>\` for every other dispatch of the story.`,
         log: [completed('wait-merge'), started('retro')].join(' and '),
-        onReport: `Append \`${completed('retro', '<report path>')}\`. ${again}`,
+        onReport: `${c.auto ? `Autonomous (${c.auto}): when the report names a retro PR, run \`story-check --action auto-merge --default-branch <branch>\` and on exit 0 \`gh pr merge <retro PR> --squash\`; on exit 1 leave the PR open and note it in the report line. ` : ''}Append \`${completed('retro', '<report path>')}\`. ${again}`,
         recovery: `Restart the worker for retro with the same spec: \`${cmd}\`. Record the new dispatch id and append \`${started('retro')}\`.`,
       };
     }
@@ -334,6 +350,7 @@ function evaluate(path, facts) {
   const c = {
     key, title: f.title ?? '', dir: `.agent-out/${key}`, branch: f.branch, base: f.base || 'origin/main', pr: f.pr ?? '', head,
     architecture: f.architecture === 'true', ui: f.ui === 'true', dispatches, next: rounds.length + 1, pushed: Boolean(f.pr), revise: false,
+    auto: ['on', 'full'].includes(f.autonomous) ? f.autonomous : '',
   };
 
   const last = (id, after = -1) => events.findLast((e) => e.id === id && e.idx > after);
@@ -482,7 +499,8 @@ function evaluate(path, facts) {
     wait('retro', [facts.prState ? `--pr-state is ${facts.prState}` : 'pass --pr-state: `gh pr view <number> --json state,mergedAt`']);
     return out;
   }
-  if (gate?.kind === 'started' || (!gate && f.status === 'pr-open')) { busy('merge-gate'); return out; }
+  // An autonomous merge gate runs in one turn: a pr-open story without its completed line gets the step again.
+  if (!c.auto && (gate?.kind === 'started' || (!gate && f.status === 'pr-open'))) { busy('merge-gate'); return out; }
 
   if (facts.baseMoved === undefined) { wait('merge-gate', [baseFact]); return out; }
   if (!['qc-gate', 'pr-open'].includes(f.status)) { wantRound(`round ${R} passed and status is ${f.status}: the merge gate opens from qc-gate`); return out; }
