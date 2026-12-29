@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 (2026-12-12)
+
+- Autonomous runs: `Autonomous: on|full|off` and `Max stories: <N>` in the batch prompt, story field `autonomous`. With the flag the batch starts without the yes and turns the watchdog on; each coordinator answers its plan gate by rule (`[auto]` assumptions), merges its PR into the working branch after a passed gate and merges its retro PR before record; a story that needs a person is parked while independent stories go on; the batch ends with `.agent-out/autonomous-report.md` and one PR from the working branch to the default branch. In the pilot dry run the person's merge waits added up to more than 6 hours.
+- `story-check --action auto-merge --default-branch <branch>`: allows an autonomous merge only at `pr-open` with a passed round on the current head (or for the retro PR of a merged story), and never into the default branch. A story that depends on an autonomous story starts when that story is `done`.
+- Hook `orca-merge-guard.sh`: denies `gh pr merge` in every Orca worker worktree and `--admin` in a repository with `.orca-sdlc/`.
+- Flag off: unchanged.
+
 ## 1.5.0 (2026-12-11)
 
 - Discover stage: skill `discover` and the agents `discover-research` and `discover-directions`. Research of products, patterns, personas, journeys, friction and states; three design directions drawn at once as screens; published to a Claude Design canvas when the chat has the claude-artifacts tools, else local previews; the user picks once and the stage writes `docs/discovery/<slug>.md` and the chosen screens.

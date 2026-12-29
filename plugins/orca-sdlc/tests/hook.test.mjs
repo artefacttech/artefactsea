@@ -99,3 +99,34 @@ test('allows a clean commit and pull request, and other commands', () => {
 test('changes nothing outside an Orca workspace', () => {
   assert.equal(runAttribution('/x/code/app', `git commit -m "feat: x\n\n${trailer}"`), '');
 });
+
+const mergeGuard = join(import.meta.dirname, '..', 'hooks', 'orca-merge-guard.sh');
+
+function runGuard(dir, command) {
+  const r = spawnSync(mergeGuard, [], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
+    encoding: 'utf8',
+    env: { ...process.env, CLAUDE_PROJECT_DIR: dir },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+test('merge guard: every Orca worker worktree is denied gh pr merge', () => {
+  for (const dir of ['/x/orca/workspaces/r/agent-K', '/x/orca/workspaces/r/retro-K', '/x/orca/workspaces/r/gate-K-1']) {
+    assert.ok(runGuard(dir, 'gh pr merge 12 --squash').includes(DENY), dir);
+    assert.equal(runGuard(dir, 'gh pr view 12'), '', dir);
+  }
+});
+
+test('merge guard: the main checkout of an orca-sdlc repo may merge, but never with --admin', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-repo-'));
+  mkdirSync(join(dir, '.orca-sdlc'));
+  assert.equal(runGuard(dir, 'gh pr merge 12 --squash --match-head-commit abc1234'), '');
+  assert.ok(runGuard(dir, 'gh pr merge 12 --squash --admin').includes(DENY));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('merge guard: changes nothing in a repository without .orca-sdlc', () => {
+  assert.equal(runGuard('/x/code/app', 'gh pr merge 12 --admin'), '');
+});

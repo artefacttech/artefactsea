@@ -18,7 +18,7 @@ You schedule stories. Each story runs under its own `sdlc-coordinator`. You neve
 
 1. **Collect.** Read the stories: `orca jira issue <KEY> --json` per key, a JQL search through Orca's `orca-jira` skill, or the user's list.
 2. **Prepare.** For each story follow `story-splitting` and write `.agent-out/<KEY>/story.md` with status `ready`, `files_expected`, `depends_on` and `exclusive`. A story that fails the Definition of Ready stays out of the batch: list it with its question. A story that already has a story file keeps that file unchanged.
-3. **Order.** Set `depends_on` between two stories when one needs the other's result or both name the same file in `files_expected`: the smaller story first. Run the wave preview: `node "${CLAUDE_PLUGIN_ROOT}/templates/waves.mjs" .agent-out --limit <N>`. Show the user one table: key, line, depends_on, exclusive, the wave and the start order, then the preview's held-back and hot-file lines. A hot file that chains several stories: name the prefactor story that would split it, and let the user decide. Wait for the user's yes or corrections. When `orca-sdlc:dispatch` started this batch, every story carries the ready label and passed the Definition of Ready: write the table to `.agent-out/batch-<run>.md`, show it, and go on without the yes.
+3. **Order.** Set `depends_on` between two stories when one needs the other's result or both name the same file in `files_expected`: the smaller story first. Run the wave preview: `node "${CLAUDE_PLUGIN_ROOT}/templates/waves.mjs" .agent-out --limit <N>`. Show the user one table: key, line, depends_on, exclusive, the wave and the start order, then the preview's held-back and hot-file lines. A hot file that chains several stories: name the prefactor story that would split it, and let the user decide. Wait for the user's yes or corrections. In an autonomous run (below) write the table to `.agent-out/batch-<run>.md`, show it, and go on without the yes. When `orca-sdlc:dispatch` started this batch, every story carries the ready label and passed the Definition of Ready: write the table to `.agent-out/batch-<run>.md`, show it, and go on without the yes.
 4. **Run.** `orca orchestration run-create --objective "Batch: <n> stories" --json`. Then do step 5.
 5. **On each wake.** Handle each message, then run the batch view:
    `node "${CLAUDE_PLUGIN_ROOT}/templates/story-next.mjs" --batch .agent-out --among <KEY,KEY> --limit <N> --alive <name,name>`
@@ -31,6 +31,17 @@ You schedule stories. Each story runs under its own `sdlc-coordinator`. You neve
 6. **Finish.** The batch ends when the view prints "no story runs and none may start". Show the summary once more, then the cost view: `node "${CLAUDE_PLUGIN_ROOT}/templates/story-cost.mjs" --batch .agent-out --among <KEY,KEY> --track-log .agent-out/track-log.csv --transcripts "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"`. Append nothing to `.agent-out/track-log.csv`: each story coordinator writes its own line.
 
 The start check holds the start rules: the status is `ready`; every story in `depends_on` is `merged` or `done`; no running story shares a file in `files_expected` or `files_changed`; for an `exclusive` story, no other `exclusive` story runs; and fewer than N stories run. The view runs it for every ready story and counts the stories it starts in the same call.
+
+## Autonomous run
+
+The user turns it on in the prompt with `Autonomous: on` or `Autonomous: full` and may cap it with `Max stories: <N>`. Without those words, or with `Autonomous: off`, everything above holds unchanged.
+
+- Before each start, write `autonomous: on` (or `full`) in the story file. Leave `off` on a story the user names as human.
+- `Max stories: N`: keep the first N keys of the start order in `--among`. List the others in the report as not started.
+- At the start, set up `orca-sdlc:watchdog` with a 10-minute interval and enable it: the prompt's `Autonomous:` words are the user's yes for it. Remove the automation at the finish.
+- Each story coordinator answers its plan gate by rule, merges its PR and its retro PR into the working branch after a passed gate, and parks what needs a person (`sdlc-coordinator`, the autonomous lines of plan-gate, merge-gate and retro). A parked story stays `needs-human`. Keep starting the stories that do not depend on it. A story that depends on an autonomous story starts when that story is `done`, so its retro notes are merged first.
+- A worker's permission prompt: `orca orchestration deny --dispatch <id> --prompt <approval_id> --reason "autonomous run: no prompt answers; continue without it or report"`, and list it in the report. Commands the stories need belong in the repository's `.claude/settings.json` allow list before the run.
+- Finish: write `.agent-out/autonomous-report.md`. Per story: key, status, PR and merge commit, gate rounds and `loop_count`, the `[auto]` lines under Assumptions, and for a parked story its Needs human line. Then: the stories not started, each denied permission prompt, and each wake the watchdog sent. Open one PR from the working branch to the repository's default branch with that report as its description: `gh pr create --base <default branch> --head <working branch> --title "Autonomous run <date>: <n> stories" --body-file .agent-out/autonomous-report.md`. Never merge it: a person reviews and decides.
 
 ## Limits
 

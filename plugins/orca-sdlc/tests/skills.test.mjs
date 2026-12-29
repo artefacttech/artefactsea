@@ -193,9 +193,9 @@ test('hooks.json parses and points at an existing executable script', () => {
   }
 });
 
-test('plugin.json has version 1.5.0', () => {
+test('plugin.json has version 1.6.0', () => {
   const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8'));
-  assert.equal(plugin.version, '1.5.0');
+  assert.equal(plugin.version, '1.6.0');
   assert.equal(plugin.name, 'orca-sdlc');
 });
 
@@ -240,11 +240,11 @@ test('dispatch creates one automation, keeps the story file as the lock and leav
   assert.match(read('skills', 'batch', 'SKILL.md'), /When `orca-sdlc:dispatch` started this batch[^\n]*go on without the yes/);
 });
 
-test('no skill or agent text tells an agent to merge', () => {
+test('no skill or agent text tells an agent to merge, except the autonomous merge behind story-check --action auto-merge', () => {
   const hits = [];
   for (const file of [...walk(join(root, 'skills')), ...walk(join(root, 'agents'))].filter((f) => f.endsWith('.md') && !f.includes(join('skills', 'audit', 'security-audit')))) {
     readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
-      if (/\b(gh pr merge|glab mr merge)\b/.test(line) && !/\b(never|no|not)\b/i.test(line)) hits.push(`${relative(root, file)}:${i + 1}`);
+      if (/\b(gh pr merge|glab mr merge)\b/.test(line) && !/\b(never|no|not)\b/i.test(line) && !/story-check --action auto-merge/.test(line)) hits.push(`${relative(root, file)}:${i + 1}`);
     });
   }
   assert.deepEqual(hits, []);
@@ -359,4 +359,17 @@ test('design-critique, spec-clarify and spec-analyze are wired, with provenance,
   const review = readFileSync(join(root, 'agents', 'spec-review.md'), 'utf8');
   for (const part of ['10. Consistency', '11. Design quality']) assert.ok(review.includes(part), part);
   assert.match(readFileSync(join(root, 'agents', 'spec-requirements.md'), 'utf8'), /spec-clarify/);
+});
+
+test('the autonomous flag is documented where each actor reads it', () => {
+  const batch = readFileSync(join(root, 'skills', 'batch', 'SKILL.md'), 'utf8');
+  for (const part of ['## Autonomous run', '`Autonomous: on`', '`Max stories: <N>`', 'autonomous-report.md', 'Never merge it']) assert.ok(batch.includes(part), part);
+  const coordinator = readFileSync(join(root, 'skills', 'sdlc-coordinator', 'SKILL.md'), 'utf8');
+  for (const part of ['story-check --action auto-merge', 'gh pr merge <number> --squash --match-head-commit <head>', '[auto]']) assert.ok(coordinator.includes(part), part);
+  const format = readFileSync(join(root, 'skills', 'story-format', 'SKILL.md'), 'utf8');
+  assert.match(format, /`autonomous` is `off` \(default\), `on` or `full`/);
+  const hooks = readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8');
+  assert.ok(hooks.includes('hooks/orca-merge-guard.sh'));
+  assert.match(readFileSync(join(root, 'templates', 'story.md'), 'utf8'), /^autonomous: off$/m);
+  assert.ok(readFileSync(join(root, 'skills', 'specify', 'SKILL.md'), 'utf8').includes('the user adds `Autonomous: on`'));
 });

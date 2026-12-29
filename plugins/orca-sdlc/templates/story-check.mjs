@@ -9,6 +9,7 @@ import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, st
 import { join } from 'node:path';
 
 const USAGE = `usage: node story-check.mjs <story.md> [--to <status>] [--action merge-gate|gate-round|start] [--head <sha>] [--json]
+       node story-check.mjs <story.md> --action auto-merge --default-branch <branch> [--head <sha>]   (autonomous story: may the coordinator merge?)
        node story-check.mjs <story.md> --to running|qc-gate --reset-loops   (from needs-human, after the user's answer)
        node story-check.mjs <story.md> --action start [--stories-dir <dir>] [--limit <N>] [--among <KEY,KEY>]
        node story-check.mjs --action memcheck --memory-dir <dir>
@@ -16,7 +17,9 @@ const USAGE = `usage: node story-check.mjs <story.md> [--to <status>] [--action 
 
 const LINES = ['feature', 'small', 'bug'];
 const STATUSES = ['ready', 'running', 'qc-gate', 'pr-open', 'stale', 'needs-human', 'merged', 'done'];
-const ACTIONS = ['merge-gate', 'gate-round', 'start', 'memcheck'];
+const ACTIONS = ['merge-gate', 'gate-round', 'start', 'memcheck', 'auto-merge'];
+// The autonomous flag of a story: on or full lets the coordinator answer the gates and merge into a working branch.
+const AUTONOMOUS = ['on', 'full'];
 const MOVES = {
   ready: ['running'],
   running: ['qc-gate', 'needs-human'],
@@ -33,7 +36,7 @@ const MAX_ROUNDS = 3;
 // A split story has 2 to 5 criteria. A ticket run whole, with its own numbered criteria, may hold up to 30.
 const MAX_CRITERIA = 30;
 const WANTED = { reviewer: ['PASS'], security: ['PASS'], qa: ['PASS'], po: ['ACCEPT'], ci: ['PASS', 'NONE'] };
-const VALUE_FLAGS = ['--to', '--action', '--head', '--stories-dir', '--limit', '--among', '--memory-dir', '--record'];
+const VALUE_FLAGS = ['--to', '--action', '--head', '--stories-dir', '--limit', '--among', '--memory-dir', '--record', '--default-branch'];
 
 class UsageError extends Error {}
 
@@ -58,6 +61,7 @@ function parseArgs(argv) {
   if (!/^[1-9]\d*$/.test(String(opts.limit))) throw new UsageError(`--limit ${opts.limit}: a whole number from 1`);
   opts.limit = Number(opts.limit);
   if (typeof opts.among === 'string') opts.among = opts.among.split(',').map((k) => k.trim()).filter(Boolean);
+  if (opts.action === 'auto-merge' && !opts.defaultBranch) throw new UsageError('--action auto-merge needs --default-branch <branch>: `gh repo view --json defaultBranchRef -q .defaultBranchRef.name`');
   if (opts.action === 'memcheck') {
     if (!opts.memoryDir) throw new UsageError('--action memcheck needs --memory-dir <dir>');
   } else if (positional.length !== 1) throw new UsageError('give one story file');
@@ -114,6 +118,7 @@ function fieldReasons(f) {
   if (!key) reasons.push('key is empty');
   if (!LINES.includes(f.line)) reasons.push(`line is "${f.line ?? ''}", allowed: ${LINES.join(', ')}`);
   if (!STATUSES.includes(f.status)) reasons.push(`status is "${f.status ?? ''}", allowed: ${STATUSES.join(', ')}`);
+  if (f.autonomous !== undefined && ![...AUTONOMOUS, 'off', ''].includes(f.autonomous)) reasons.push(`autonomous is "${f.autonomous}", allowed: on, full, off`);
   if (!/^[0-3]$/.test(String(f.loop_count ?? ''))) reasons.push(`loop_count is "${f.loop_count ?? ''}", allowed: a whole number from 0 to ${MAX_ROUNDS}`);
   const branch = typeof f.branch === 'string' ? f.branch : '';
   const prefix = `agent/${key}-`;
@@ -222,6 +227,7 @@ function startReasons(story, opts) {
   for (const dep of list(f.depends_on)) {
     const other = others.find((o) => o.key === dep);
     if (!other) reasons.push(`depends on ${dep}, and ${join(opts.storiesDir, dep, 'story.md')} does not exist`);
+    else if (AUTONOMOUS.includes(other.autonomous) && other.status !== 'done') reasons.push(`depends on ${dep}, which is ${other.status}: in an autonomous run a dependent story starts when ${dep} is done, after its retro PR is merged`);
     else if (!FINISHED.includes(other.status)) reasons.push(`depends on ${dep}, which is ${other.status} (needs merged or done)`);
   }
   const running = others.filter((o) => RUNNING.includes(o.status));
@@ -233,6 +239,19 @@ function startReasons(story, opts) {
   }
   const counted = opts.among ? running.filter((o) => opts.among.includes(o.key)) : running;
   if (counted.length >= opts.limit) reasons.push(`${counted.length} stories run already (${counted.map((o) => o.key).join(', ')}), the limit is ${opts.limit}`);
+  return reasons;
+}
+
+// The coordinator of an autonomous story merges only into a working branch, never into the repository's default branch.
+function autoMergeReasons(story, opts) {
+  const f = story.fields;
+  const reasons = [];
+  if (!AUTONOMOUS.includes(f.autonomous)) reasons.push(`autonomous is ${f.autonomous || 'off'}: only the user merges this story`);
+  const base = String(f.base || 'origin/main').replace(/^origin\//, '');
+  if (base === opts.defaultBranch) reasons.push(`base ${base} is the repository's default branch: an autonomous merge goes only into a working branch, and a person merges into ${base}`);
+  if (!f.pr) reasons.push('pr is empty');
+  if (f.status === 'pr-open') reasons.push(...mergeGateReasons(story, opts.head));
+  else if (f.status !== 'merged') reasons.push(`status is ${f.status}: an autonomous merge needs pr-open (the story PR) or merged (its retro PR)`);
   return reasons;
 }
 
@@ -294,6 +313,7 @@ function main() {
   if (opts.action === 'gate-round') reasons.push(...gateRoundReasons(story, opts));
   if (opts.action === 'merge-gate' || opts.to === 'pr-open') reasons.push(...mergeGateReasons(story, opts.head));
   if (opts.action === 'start') reasons.push(...startReasons(story, opts));
+  if (opts.action === 'auto-merge') reasons.push(...autoMergeReasons(story, opts));
   finish(opts, story, [...new Set(reasons)]);
 }
 
